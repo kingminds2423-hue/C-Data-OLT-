@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="bn" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OLT Manager - Fiber Audit</title>
+    <meta name="description" content="Interactive GPON/EPON OLT network management console featuring live hardware chassis telemetry, ONU provisioning, optical diagnostics, VLAN switching configuration, and alarm monitoring." />
+    <meta property="og:title" content="OLT Manager - Fiber Audit" />
+    <meta property="og:description" content="Interactive GPON/EPON OLT network management console featuring live hardware chassis telemetry, ONU provisioning, optical diagnostics, VLAN switching configuration, and alarm monitoring." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0C0926" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="OLT Sync" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('olt_ui_theme_v1');
+          var theme = t === 'light' ? 'light' : 'dark';
+          var root = document.documentElement;
+          root.setAttribute('data-theme', theme);
+          root.classList.add(theme);
+          root.style.colorScheme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#F4F7FC' : '#0C0926');
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      :root {
+        --boot-bg: #0C0926;
+        --boot-fg: #f1f5f9;
+        --boot-sub: #94a3b8;
+      }
+      html[data-theme="light"] {
+        --boot-bg: #F4F7FC;
+        --boot-fg: #0F172A;
+        --boot-sub: #475569;
+      }
+      html, body {
+        margin: 0;
+        padding: 0;
+        min-height: 100%;
+        background-color: var(--boot-bg);
+        color: var(--boot-fg);
+        font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      }
+      @keyframes oltBootSpin {
+        to { transform: rotate(360deg); }
+      }
+    </style>
+  </head>
+  <body class="antialiased selection:bg-violet-500/30 selection:text-white" style="background-color:var(--boot-bg);color:var(--boot-fg);margin:0;min-height:100vh;">
+    <div id="root">
+      <div id="olt-boot-shell" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;background:var(--boot-bg);color:var(--boot-fg);text-align:center;">
+        <div style="width:40px;height:40px;border-radius:9999px;border:3px solid rgba(56,189,248,0.22);border-top-color:#0ea5e9;animation:oltBootSpin 0.85s linear infinite;margin-bottom:16px;"></div>
+        <div style="font-size:15px;font-weight:700;letter-spacing:0.01em;color:var(--boot-fg);">OLT Manager &amp; Billing Sync</div>
+        <div id="olt-boot-status" style="font-size:12px;color:var(--boot-sub);margin-top:6px;max-width:320px;line-height:1.5;">
+          অ্যাপ চালু হচ্ছে... অনুগ্রহ করে অপেক্ষা করুন
+        </div>
+        <div id="olt-boot-actions" style="display:none;margin-top:18px;gap:10px;flex-wrap:wrap;justify-content:center;">
+          <button type="button" onclick="location.reload()" style="background:#2563eb;color:#ffffff;border:none;border-radius:10px;padding:10px 16px;font-size:12px;font-weight:600;cursor:pointer;">
+            Reload
+          </button>
+          <button type="button" onclick="window.__oltRepairAndReload &amp;&amp; window.__oltRepairAndReload()" style="background:#1e1b4b;color:#cbd5e1;border:1px solid #4338ca;border-radius:10px;padding:10px 16px;font-size:12px;font-weight:600;cursor:pointer;">
+            Repair Cache &amp; Reload
+          </button>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var SOFT_RELOAD_KEY = 'olt_soft_reload_once_v1';
+        var assetFailureDetected = false;
+
+        window.__oltRepairAndReload = function () {
+          var finish = function () {
+            try { sessionStorage.removeItem(SOFT_RELOAD_KEY); } catch (e) {}
+            window.location.replace(window.location.pathname + window.location.search);
+          };
+          var tasks = [];
+          try {
+            if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+              tasks.push(
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(regs.map(function (reg) { return reg.unregister(); }));
+                })
+              );
+            }
+          } catch (e) {}
+          try {
+            if ('caches' in window && caches.keys) {
+              tasks.push(
+                caches.keys().then(function (keys) {
+                  return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                })
+              );
+            }
+          } catch (e) {}
+          if (tasks.length > 0) {
+            Promise.allSettled(tasks).then(finish, finish);
+          } else {
+            finish();
+          }
+        };
+
+        var showBootRecoveryActions = function (reason) {
+          if (window.__OLT_APP_MOUNTED__) return;
+          var statusEl = document.getElementById('olt-boot-status');
+          var actionsEl = document.getElementById('olt-boot-actions');
+          if (statusEl) {
+            statusEl.textContent = reason || 'অ্যাপ লোড হতে বিলম্ব হচ্ছে। নেটওয়ার্ক ঠিক থাকলে Reload চাপুন।';
+            statusEl.style.color = '#cbd5e1';
+          }
+          if (actionsEl) {
+            actionsEl.style.display = 'flex';
+          }
+        };
+
+        var wakeProbeRunning = false;
+        var waitForHealthyBootAndReload = function () {
+          if (wakeProbeRunning || window.__OLT_APP_MOUNTED__) return;
+          wakeProbeRunning = true;
+          showBootRecoveryActions('সার্ভার স্লিপ মোড থেকে জেগে উঠছে... রেডি হওয়ার সাথে সাথেই অ্যাপ ওপেন হবে।');
+          var tries = 0;
+          var probe = function () {
+            if (window.__OLT_APP_MOUNTED__) return;
+            tries += 1;
+            fetch('/health?__boot=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' })
+              .then(function (res) {
+                var ct = ((res && res.headers && res.headers.get('content-type')) || '').toLowerCase();
+                if (!res || !res.ok || ct.indexOf('application/json') === -1) {
+                  throw new Error('Server waking');
+                }
+                return fetch('/index.html?__boot=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' });
+              })
+              .then(function (htmlRes) {
+                if (!htmlRes || !htmlRes.ok) throw new Error('HTML not ready');
+                return htmlRes.text();
+              })
+              .then(function (html) {
+                if (
+                  html &&
+                  html.indexOf('id="root"') !== -1 &&
+                  html.indexOf('Please wait while your application starts') === -1 &&
+                  html.indexOf('issue during the build process') === -1
+                ) {
+                  try { sessionStorage.setItem(SOFT_RELOAD_KEY, '1'); } catch (e) {}
+                  window.location.reload();
+                  return;
+                }
+                if (tries < 15) setTimeout(probe, 1600);
+              })
+              .catch(function () {
+                if (tries < 15) {
+                  setTimeout(probe, 1600);
+                } else {
+                  wakeProbeRunning = false;
+                  showBootRecoveryActions('নেটওয়ার্ক বা সার্ভার রেসপন্স পাওয়া যায়নি — Reload অথবা Repair Cache চাপুন।');
+                }
+              });
+          };
+          probe();
+        };
+
+        window.addEventListener('error', function (ev) {
+          if (window.__OLT_APP_MOUNTED__) return;
+          var target = ev && ev.target;
+          // Never force reload for Google Fonts or external stylesheet hiccups; only handle <script> entry failures
+          if (target && target.tagName === 'SCRIPT') {
+            assetFailureDetected = true;
+            setTimeout(function () {
+              if (window.__OLT_APP_MOUNTED__ || !assetFailureDetected) return;
+              var alreadySoftReloaded = false;
+              try {
+                alreadySoftReloaded = sessionStorage.getItem(SOFT_RELOAD_KEY) === '1';
+              } catch (e) {}
+              if (!alreadySoftReloaded && navigator.onLine !== false) {
+                waitForHealthyBootAndReload();
+                return;
+              }
+              showBootRecoveryActions('নতুন ভার্সনের ফাইল লোড হয়নি — নিচের Repair Cache & Reload চাপুন।');
+            }, 1600);
+          }
+        }, true);
+
+        setTimeout(function () {
+          if (!window.__OLT_APP_MOUNTED__) {
+            showBootRecoveryActions('অ্যাপ লোড হতে কিছুটা সময় নিচ্ছে — অপেক্ষা করুন অথবা Reload চাপুন।');
+          }
+        }, 12000);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

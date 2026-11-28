@@ -1,0 +1,32 @@
+name: OLT & Billing Auto-Sync
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Sync Worker
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          OLT_POLL_MODE: ${{ secrets.OLT_POLL_MODE }}
+          OLT_API_KEY: ${{ secrets.OLT_API_KEY }}
+          OLT_TARGET_IP: ${{ secrets.OLT_TARGET_IP }}
+          OLT_SNMP_COMMUNITY: ${{ secrets.OLT_SNMP_COMMUNITY }}
+          OLT_TELNET_USER: ${{ secrets.OLT_TELNET_USER }}
+          OLT_TELNET_PASSWORD: ${{ secrets.OLT_TELNET_PASSWORD }}
+          BILLING_URL: ${{ secrets.BILLING_URL }}
+          BILLING_USER: ${{ secrets.BILLING_USER }}
+          BILLING_PASS: ${{ secrets.BILLING_PASS }}
+        run: node scripts/sync-worker.js

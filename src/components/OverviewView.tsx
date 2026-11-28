@@ -1,0 +1,2574 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Columns2,
+  Fan,
+  FileSpreadsheet,
+  Network,
+  Radio,
+  RefreshCw,
+  Search,
+  Server,
+  Trash2,
+  UserCheck,
+  Users,
+  Wifi,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  AlarmEntry,
+  AlarmTrendPoint,
+  BillingPortalSummary,
+  CustomerProfile,
+  FiberHealthAlert,
+  OltPort,
+  OltSystemInfo,
+  OnuDevice,
+  OnuStatus,
+  PonThresholdConfig,
+  SpeedTestResult,
+  TrafficPoint,
+} from '../types/olt';
+import {
+  DEFAULT_PON_THRESHOLDS,
+  evaluatePonPort,
+  getEffectivePonThreshold,
+} from '../utils/ponThresholds';
+import {
+  analyzeUplinkPort,
+  isUplinkPort,
+  loadUplinkConfigs,
+  UplinkProbeState,
+} from '../utils/uplinkTelemetry';
+import { BillingPortalSummaryCards } from './BillingPortalSummaryCards';
+import { CustomerOltSearchPanel } from './CustomerOltSearchPanel';
+import { WhatsAppFaultShareButton } from './WhatsAppFaultShareButton';
+
+interface OverviewViewProps {
+  systemInfo: OltSystemInfo;
+  ports?: OltPort[];
+  onus: OnuDevice[];
+  customers?: CustomerProfile[];
+  billingSummary?: BillingPortalSummary | null;
+  primaryCustomerUrl?: string;
+  thresholds?: PonThresholdConfig;
+  alarms: AlarmEntry[];
+  fiberHealthAlerts?: FiberHealthAlert[];
+  trafficSeries: TrafficPoint[];
+  alarmTrend: AlarmTrendPoint[];
+  lang: 'en' | 'bn';
+  onNavigateToOnus: (filter?: OnuStatus | 'All' | 'Alarm') => void;
+  onSelectPort?: (portId: string) => void;
+  onOpenThresholdSettings?: () => void;
+  onAcknowledgeAlarm: (alarmId: string) => void;
+  onClearAlarm: (alarmId: string) => void;
+  onAcknowledgeFiberAlert?: (alertId: string) => void;
+  onSaveSpeedTestResult?: (result: SpeedTestResult) => void;
+  onUpdateCustomerSpeedLink?: (
+    customerCode: string,
+    patch: { speedTestUrl?: string; autoSpeedTestEnabled?: boolean }
+  ) => void;
+  onAuditOnu?: (onuId: string) => void;
+  onInspectLine?: (onu: OnuDevice) => void;
+  onOpenHomeSystems?: () => void;
+  onOpenCustomers?: () => void;
+  onOpenSyncModal?: () => void;
+  onTriggerSyncNow?: () => void;
+  onOpenDualPortals?: () => void;
+  onRequestClearAllData?: () => void;
+  onAutoImportCustomersFromOnus?: () => void;
+  onOpenBandwidthTab?: () => void;
+  onOpenSfpTelemetryTab?: () => void;
+  onOpenPortInsights?: (portId?: string) => void;
+  oltPortalUrl?: string;
+  autoSyncStatus?: {
+    enabled: boolean;
+    intervalSec: number;
+    lastSyncedAt?: string;
+    syncing?: boolean;
+  };
+  isDemoDataset?: boolean;
+}
+
+const CircularGauge: React.FC<{
+  percent: number;
+  label: string;
+  sublabel?: string;
+  color: string;
+}> = ({ percent, label, sublabel, color }) => {
+  const radius = 32;
+  const circumference = 2 * Math.PI * radius;
+  const clamped = Math.max(0, Math.min(100, percent));
+  const strokeDashoffset = circumference - (clamped / 100) * circumference;
+
+  return (
+    <div className="flex flex-col items-center gap-1">
+      <div className="relative w-20 h-20 flex items-center justify-center">
+        <svg className="w-20 h-20 -rotate-90" viewBox="0 0 80 80" aria-hidden="true">
+          <circle
+            cx="40"
+            cy="40"
+            r={radius}
+            fill="none"
+            stroke="#2E2569"
+            strokeWidth="7"
+          />
+          <circle
+            cx="40"
+            cy="40"
+            r={radius}
+            fill="none"
+            stroke={color}
+            strokeWidth="7"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={strokeDashoffset}
+            className="transition-all duration-500"
+          />
+        </svg>
+        <span className="absolute text-[15px] font-semibold font-mono text-white tabular-nums">
+          {Math.round(clamped)}%
+        </span>
+      </div>
+      <span className="text-xs text-[#B5AFDA]">{label}</span>
+      {sublabel && (
+        <span className="text-[10px] font-mono text-[#8D85BA] tabular-nums">{sublabel}</span>
+      )}
+    </div>
+  );
+};
+
+const ThermometerGauge: React.FC<{ tempC: number; label: string }> = ({ tempC, label }) => {
+  const fillRatio = Math.max(0.15, Math.min(1, tempC / 80));
+  const liquidHeight = Math.round(fillRatio * 40);
+
+  return (
+    <div className="flex items-center gap-3">
+      <svg width="36" height="72" viewBox="0 0 36 72" fill="none" aria-hidden="true">
+        {/* Outer glass tube */}
+        <rect x="8" y="4" width="10" height="44" rx="5" fill="#130D3A" stroke="#3B317A" strokeWidth="1.5" />
+        <circle cx="13" cy="56" r="9" fill="#130D3A" stroke="#3B317A" strokeWidth="1.5" />
+        {/* Emerald / Teal liquid */}
+        <circle cx="13" cy="56" r="6" fill="url(#thermo_grad)" />
+        <rect
+          x="10.5"
+          y={48 - liquidHeight}
+          width="5"
+          height={liquidHeight + 6}
+          rx="2.5"
+          fill="url(#thermo_grad)"
+        />
+        {/* Scale tick marks */}
+        {[10, 16, 22, 28, 34, 40, 46].map((y, idx) => (
+          <line
+            key={y}
+            x1="21"
+            y1={y}
+            x2={idx % 2 === 0 ? '29' : '26'}
+            y2={y}
+            stroke="#5D539C"
+            strokeWidth="1.2"
+          />
+        ))}
+        <defs>
+          <linearGradient id="thermo_grad" x1="13" y1="10" x2="13" y2="62" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#38BDF8" />
+            <stop offset="1" stopColor="#10B981" />
+          </linearGradient>
+        </defs>
+      </svg>
+      <div className="flex flex-col">
+        <span className="text-[22px] font-semibold font-mono text-white tabular-nums leading-tight">
+          {tempC.toFixed(1)}°C
+        </span>
+        <span className="text-xs text-[#B5AFDA] mt-1">{label}</span>
+      </div>
+    </div>
+  );
+};
+
+export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
+  systemInfo,
+  ports = [],
+  onus,
+  customers = [],
+  billingSummary = null,
+  primaryCustomerUrl = 'https://admin.bhola.net/index3.jsp',
+  thresholds = DEFAULT_PON_THRESHOLDS,
+  alarms,
+  fiberHealthAlerts = [],
+  trafficSeries,
+  alarmTrend,
+  lang,
+  onNavigateToOnus,
+  onSelectPort,
+  onOpenThresholdSettings,
+  onAcknowledgeAlarm,
+  onClearAlarm,
+  onAcknowledgeFiberAlert,
+  onSaveSpeedTestResult,
+  onUpdateCustomerSpeedLink,
+  onAuditOnu,
+  onInspectLine,
+  onOpenHomeSystems,
+  onOpenCustomers,
+  onOpenSyncModal,
+  onTriggerSyncNow,
+  onOpenDualPortals,
+  onRequestClearAllData,
+  onAutoImportCustomersFromOnus,
+  onOpenBandwidthTab,
+  onOpenSfpTelemetryTab,
+  onOpenPortInsights,
+  oltPortalUrl,
+  autoSyncStatus,
+  isDemoDataset = false,
+}) => {
+  const [hoveredRateIdx, setHoveredRateIdx] = useState<number | null>(null);
+  const [hoveredTrendIdx, setHoveredTrendIdx] = useState<number | null>(null);
+  const [selectedAlarm, setSelectedAlarm] = useState<AlarmEntry | null>(null);
+  const [showAllAlarmsModal, setShowAllAlarmsModal] = useState(false);
+  const [uplinkProbe, setUplinkProbe] = useState<UplinkProbeState | null>(null);
+  const [uplinkPinging, setUplinkPinging] = useState(false);
+
+  const runOverviewUplinkPing = useCallback(async () => {
+    setUplinkPinging(true);
+    try {
+      const targetUrl = (oltPortalUrl || '').trim() || 'http://103.158.206.4:6560';
+      const resp = await fetch(`/api/olt/probe?url=${encodeURIComponent(targetUrl)}`);
+      const data = await resp.json();
+      setUplinkProbe({
+        reachable: Boolean(data.reachable),
+        latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : 0,
+        checkedAt: new Date().toLocaleTimeString(),
+        error: data.error,
+      });
+    } catch {
+      setUplinkProbe({
+        reachable: false,
+        latencyMs: 0,
+        checkedAt: new Date().toLocaleTimeString(),
+      });
+    } finally {
+      setUplinkPinging(false);
+    }
+  }, [oltPortalUrl]);
+
+  useEffect(() => {
+    runOverviewUplinkPing();
+  }, [runOverviewUplinkPing]);
+
+  const uplinkSummaries = useMemo(() => {
+    const cfgs = loadUplinkConfigs();
+    return ports
+      .filter((p) => isUplinkPort(p))
+      .map((p) => analyzeUplinkPort(p, uplinkProbe, cfgs[p.id]));
+  }, [ports, uplinkProbe]);
+  const [quickMacQuery, setQuickMacQuery] = useState('');
+  const [lineSearch, setLineSearch] = useState('');
+  const [linePonFilter, setLinePonFilter] = useState<string>('All');
+  const [lineTechFilter, setLineTechFilter] = useState<'All' | 'XPON' | 'EPON' | 'GPON'>('All');
+  const [lineStatusFilter, setLineStatusFilter] = useState<
+    | 'All'
+    | 'ActiveOnu'
+    | 'OnlineOnu'
+    | 'OfflineOnu'
+    | 'ActiveCustomer'
+    | 'BillingActiveCustomer'
+    | 'OfflineCustomer'
+  >('All');
+  const [lineFaultOnly, setLineFaultOnly] = useState<boolean>(false);
+  const [linePage, setLinePage] = useState<number>(1);
+  const LINE_PAGE_SIZE = 15;
+
+  const onuById = useMemo(() => {
+    const map = new Map<string, OnuDevice>();
+    for (const o of onus) map.set(o.id, o);
+    return map;
+  }, [onus]);
+
+  const customerByOnuId = useMemo(() => {
+    const map = new Map<string, CustomerProfile>();
+    for (const c of customers) {
+      if (c.linkedOnuId) map.set(c.linkedOnuId, c);
+    }
+    return map;
+  }, [customers]);
+
+  const isMemberOnline = (c: CustomerProfile, linked?: OnuDevice): boolean => {
+    if (c.connectionStatus === 'Online') return true;
+    if (c.connectionStatus === 'Offline') return false;
+    if (c.billingStatus === 'Suspended') return false;
+    if (linked) return linked.status === 'Online' && linked.active;
+    return c.billingStatus === 'Active';
+  };
+
+  const filteredOverviewOnus = useMemo(() => {
+    const q = lineSearch.trim().toLowerCase();
+    return onus.filter((o) => {
+      if (linePonFilter !== 'All' && o.ponPortId !== linePonFilter) return false;
+      const tech = (o.ponTechnology || 'EPON').toUpperCase();
+      if (lineTechFilter !== 'All' && tech !== lineTechFilter) return false;
+      const linkedCust = customerByOnuId.get(o.id);
+      if (lineStatusFilter === 'ActiveOnu' && !o.active) return false;
+      if (lineStatusFilter === 'OnlineOnu' && o.status !== 'Online') return false;
+      if (lineStatusFilter === 'OfflineOnu' && o.status === 'Online') return false;
+      if (
+        lineStatusFilter === 'ActiveCustomer' &&
+        (!linkedCust || !isMemberOnline(linkedCust, o))
+      ) {
+        return false;
+      }
+      if (
+        lineStatusFilter === 'BillingActiveCustomer' &&
+        (!linkedCust || linkedCust.billingStatus !== 'Active')
+      ) {
+        return false;
+      }
+      if (
+        lineStatusFilter === 'OfflineCustomer' &&
+        (!linkedCust || isMemberOnline(linkedCust, o))
+      ) {
+        return false;
+      }
+      if (
+        lineFaultOnly &&
+        !o.hasAlarm &&
+        o.status === 'Online' &&
+        o.trafficActive &&
+        (o.rxPowerDbm === null || o.rxPowerDbm >= -25)
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        o.name.toLowerCase().includes(q) ||
+        o.mac.toLowerCase().includes(q) ||
+        o.sn.toLowerCase().includes(q) ||
+        o.location.toLowerCase().includes(q) ||
+        o.ponPortId.toLowerCase().includes(q) ||
+        tech.toLowerCase().includes(q) ||
+        (o.offlineReason?.toLowerCase().includes(q) ?? false) ||
+        (linkedCust?.fullName.toLowerCase().includes(q) ?? false) ||
+        (linkedCust?.customerCode.toLowerCase().includes(q) ?? false) ||
+        (linkedCust?.phone.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [
+    onus,
+    customerByOnuId,
+    lineSearch,
+    linePonFilter,
+    lineTechFilter,
+    lineStatusFilter,
+    lineFaultOnly,
+  ]);
+
+  const totalLinePages = Math.max(1, Math.ceil(filteredOverviewOnus.length / LINE_PAGE_SIZE));
+  const safeLinePage = Math.min(linePage, totalLinePages);
+  const pagedOverviewOnus = useMemo(() => {
+    const start = (safeLinePage - 1) * LINE_PAGE_SIZE;
+    return filteredOverviewOnus.slice(start, start + LINE_PAGE_SIZE);
+  }, [filteredOverviewOnus, safeLinePage]);
+
+  // Dynamic ONU calculations
+  const registeredCount = onus.length;
+  const onlineCount = onus.filter((o) => o.status === 'Online').length;
+  const activeCount = onus.filter((o) => o.active).length;
+  const offlineCount = Math.max(0, registeredCount - onlineCount);
+  const alarmCount = onus.filter((o) => o.hasAlarm || o.status === 'LOS' || o.status === 'Dying Gasp').length;
+
+  const onlinePct = registeredCount > 0 ? (onlineCount / registeredCount) * 100 : 0;
+  const activePct = registeredCount > 0 ? (activeCount / registeredCount) * 100 : 0;
+  const alarmPct = registeredCount > 0 ? (alarmCount / registeredCount) * 100 : 0;
+
+  // Dynamic Customer / Member calculations (distinguish Online PPPoE vs Billing Active vs Expired/Due vs Disabled)
+  const totalCustomers = billingSummary?.totalPortalCustomers ?? customers.length;
+  const activeBillingCustomersCount =
+    billingSummary?.userStatusActive ??
+    customers.filter((c) => c.billingStatus === 'Active').length;
+  const dueLinesCount = customers.filter((c) => c.billingStatus === 'Due').length;
+  const suspendedLinesCount = customers.filter((c) => c.billingStatus === 'Suspended').length;
+  const linkedCustomersCount = customers.filter(
+    (c) => Boolean(c.linkedOnuId && onuById.has(c.linkedOnuId))
+  ).length;
+  const activeOnlineLinesCount = customers.filter((c) => {
+    if (!c.linkedOnuId) return false;
+    const linked = onuById.get(c.linkedOnuId);
+    return isMemberOnline(c, linked);
+  }).length;
+  const activeLinesCount =
+    billingSummary?.userStatusOnline ??
+    customers.filter((c) => {
+      const linked = c.linkedOnuId ? onuById.get(c.linkedOnuId) : undefined;
+      return isMemberOnline(c, linked);
+    }).length;
+  const closedLinesCount =
+    billingSummary?.userStatusOffline ?? Math.max(0, totalCustomers - activeLinesCount);
+  const activeLinesPct =
+    totalCustomers > 0 ? (activeLinesCount / totalCustomers) * 100 : 0;
+
+  const ponBreakdown = useMemo(
+    () =>
+      ['PON1', 'PON2', 'PON3', 'PON4'].map((ponId) => {
+        const list = onus.filter((o) => o.ponPortId === ponId);
+        const online = list.filter((o) => o.status === 'Online').length;
+        const active = list.filter((o) => o.active).length;
+        const offline = Math.max(0, list.length - online);
+        const alarm = list.filter(
+          (o) => o.hasAlarm || o.status === 'LOS' || o.status === 'Dying Gasp'
+        ).length;
+        const xponCount = list.filter(
+          (o) => (o.ponTechnology || '').toUpperCase() === 'XPON'
+        ).length;
+        const eponCount = list.filter(
+          (o) => (o.ponTechnology || 'EPON').toUpperCase() === 'EPON'
+        ).length;
+        const gponCount = list.filter(
+          (o) => (o.ponTechnology || '').toUpperCase() === 'GPON'
+        ).length;
+        return {
+          ponId,
+          total: list.length,
+          online,
+          offline,
+          active,
+          alarm,
+          xponCount,
+          eponCount,
+          gponCount,
+        };
+      }),
+    [onus]
+  );
+
+  const techCounts = useMemo(
+    () => ({
+      xpon: onus.filter((o) => (o.ponTechnology || '').toUpperCase() === 'XPON').length,
+      epon: onus.filter((o) => (o.ponTechnology || 'EPON').toUpperCase() === 'EPON').length,
+      gpon: onus.filter((o) => (o.ponTechnology || '').toUpperCase() === 'GPON').length,
+    }),
+    [onus]
+  );
+
+  // 4x2 Grid (8 Tiles) of PON & Optical Uplink Port Status Tiles (Green -> Yellow -> Red)
+  const portDensityTiles = useMemo(() => {
+    const ponOnly = ports.filter((p) => p.group === 'PON');
+    const fiberUplinks = ports.filter((p) => p.group === 'GE_SFP' || p.group === 'XGE');
+    const copperUplinks = ports.filter((p) => p.group === 'GE_COPPER');
+    const ponAndUplink = [
+      ...ponOnly,
+      ...(fiberUplinks.length > 0 ? fiberUplinks : copperUplinks),
+    ];
+    const orderedIds = ['PON1', 'PON2', 'PON3', 'PON4', 'GE_SFP_1', 'GE_SFP_2', 'GE_SFP_3', 'GE_SFP_4'];
+    const tiles = orderedIds.map((id, idx) => {
+      const port =
+        ports.find((p) => p.id === id) ||
+        ponAndUplink[idx] || {
+          id,
+          label: id,
+          slotPort: `0/0/${idx + 1}`,
+          group: id.startsWith('PON') ? ('PON' as const) : ('GE_SFP' as const),
+          media: 'Fiber' as const,
+          status: 'Down' as const,
+          adminEnabled: true,
+          speed: id.startsWith('PON') ? '1.25G' : '1000M',
+          duplex: 'Full' as const,
+          pvid: 1,
+          description: id,
+          txPowerDbm: null,
+          rxPowerDbm: null,
+          temperatureC: null,
+          voltageV: null,
+          biasMa: null,
+          rxMbps: 0,
+          txMbps: 0,
+          packetsRx: 0,
+          packetsTx: 0,
+          crcErrors: 0,
+          dropErrors: 0,
+        };
+
+      const portOnus = onus.filter((o) => o.ponPortId === port.id);
+      const isPon = port.group === 'PON';
+      const evalInfo = isPon ? evaluatePonPort(port, portOnus, thresholds) : null;
+      const is10G = (port.speed || '').toUpperCase().includes('10G');
+      const effThreshold = isPon
+        ? getEffectivePonThreshold(thresholds, port.id).maxMbps
+        : Math.max(100, is10G ? 8000 : thresholds.defaultMaxMbps);
+
+      const liveMbps = isPon
+        ? evalInfo?.aggregateMbps ?? Number((port.rxMbps + port.txMbps).toFixed(1))
+        : Number((port.rxMbps + port.txMbps).toFixed(1));
+      const utilPct = effThreshold > 0 ? Math.min(140, Math.round((liveMbps / effThreshold) * 100)) : 0;
+
+      const isCritical =
+        port.status === 'Down' ||
+        utilPct >= 100 ||
+        (evalInfo?.mbpsExceeded ?? false) ||
+        ((evalInfo?.rxDbmBreached ?? false) && (evalInfo?.weakOnusCount ?? 0) > 0 && utilPct >= 85);
+      const isWarning =
+        !isCritical &&
+        (utilPct >= 70 || (evalInfo?.hasAlert ?? false) || (evalInfo?.hasSfpIssue ?? false));
+
+      const zone: 'green' | 'yellow' | 'red' = isCritical
+        ? 'red'
+        : isWarning
+        ? 'yellow'
+        : 'green';
+
+      return {
+        port,
+        isPon,
+        liveMbps,
+        effThreshold,
+        utilPct,
+        onuCount: portOnus.length,
+        onlineOnus: portOnus.filter((o) => o.status === 'Online').length,
+        worstRxDbm: evalInfo?.worstOnuRxDbm ?? null,
+        zone,
+      };
+    });
+    return tiles;
+  }, [ports, onus, thresholds]);
+
+  // Concentric multi-ring SVG geometry
+  const ringSpecs = [
+    { r: 54, pct: onlinePct, color: '#22C55E' },
+    { r: 44, pct: activePct, color: '#6366F1' },
+    { r: 34, pct: alarmPct, color: '#9333EA' },
+  ];
+
+  // Rate Chart Geometry
+  const rateMaxY = useMemo(() => {
+    const peak = Math.max(
+      10,
+      ...trafficSeries.map((pt) => Math.max(pt.txMbps, pt.rxMbps))
+    );
+    return Math.ceil(peak / 50) * 50;
+  }, [trafficSeries]);
+
+  const chartW = 420;
+  const chartH = 156;
+  const padL = 32;
+  const padR = 10;
+  const padT = 10;
+  const padB = 22;
+  const innerW = chartW - padL - padR;
+  const innerH = chartH - padT - padB;
+
+  const getRateCoords = (val: number, idx: number) => {
+    const x =
+      trafficSeries.length > 1
+        ? padL + (idx / (trafficSeries.length - 1)) * innerW
+        : padL;
+    const y = padT + innerH - (val / rateMaxY) * innerH;
+    return { x, y };
+  };
+
+  const rxPoints = trafficSeries.map((pt, i) => getRateCoords(pt.rxMbps, i));
+  const txPoints = trafficSeries.map((pt, i) => getRateCoords(pt.txMbps, i));
+
+  const rxLinePath = rxPoints
+    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    .join(' ');
+  const rxAreaPath =
+    rxPoints.length > 0
+      ? `${rxLinePath} L ${rxPoints[rxPoints.length - 1].x.toFixed(1)} ${(padT + innerH).toFixed(
+          1
+        )} L ${rxPoints[0].x.toFixed(1)} ${(padT + innerH).toFixed(1)} Z`
+      : '';
+  const txLinePath = txPoints
+    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    .join(' ');
+
+  // Alarm Trend Chart Geometry
+  const trendW = 420;
+  const trendH = 156;
+  const trendMaxY = 10;
+  const tInnerW = trendW - padL - padR;
+  const tInnerH = trendH - padT - padB;
+
+  const buildTrendPath = (key: 'critical' | 'major' | 'minor' | 'warning') =>
+    alarmTrend
+      .map((pt, i) => {
+        const x =
+          alarmTrend.length > 1
+            ? padL + (i / (alarmTrend.length - 1)) * tInnerW
+            : padL;
+        const y = padT + tInnerH - (Math.min(trendMaxY, pt[key]) / trendMaxY) * tInnerH;
+        return `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+      })
+      .join(' ');
+
+  const visibleAlarms = alarms.slice(0, 5);
+
+  return (
+    <div className="space-y-4">
+      {/* Data Status & Fresh Unified Web Apps Bar */}
+      <div className="rounded-xl bg-[#181242] border border-[#2C2366] px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`px-2.5 py-1 rounded-md font-semibold border ${
+              isDemoDataset
+                ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                : onus.length === 0 && customers.length === 0
+                ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-200'
+                : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+            }`}
+          >
+            {isDemoDataset
+              ? `পুরনো/স্যাম্পল ডেটা: ${onus.length} ONUs · ${customers.length} Customers`
+              : onus.length === 0 && customers.length === 0
+              ? 'ক্লিন স্টেট (০ তথ্য) — নতুন OLT ও কাস্টমার যুক্ত করার জন্য প্রস্তুত'
+              : `সিঙ্কড ডেটা: ${onus.length} ONUs · ${customers.length} Customers`}
+          </span>
+          {autoSyncStatus?.enabled && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-cyan-500/15 border border-cyan-500/35 text-cyan-200 font-mono text-[11px]">
+              <RefreshCw
+                className={`w-3 h-3 ${autoSyncStatus.syncing ? 'animate-spin' : ''}`}
+              />
+              <span>
+                Auto-Sync {autoSyncStatus.intervalSec}s
+                {autoSyncStatus.lastSyncedAt ? ` · ${autoSyncStatus.lastSyncedAt}` : ''}
+              </span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenBandwidthTab && (
+            <button
+              type="button"
+              onClick={onOpenBandwidthTab}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600/85 hover:bg-violet-500 text-white font-semibold cursor-pointer"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>PON Bandwidth, Ping & SFP</span>
+            </button>
+          )}
+          {onOpenDualPortals && (
+            <button
+              type="button"
+              onClick={onOpenDualPortals}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              <span>OLT & Customers Web একসাথে দেখুন</span>
+            </button>
+          )}
+          {onOpenSyncModal && (
+            <button
+              type="button"
+              onClick={onOpenSyncModal}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Sync OLT + Billing</span>
+            </button>
+          )}
+          {onRequestClearAllData && (onus.length > 0 || customers.length > 0) && (
+            <button
+              type="button"
+              onClick={onRequestClearAllData}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>আগের সব তথ্য মুছুন</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Unified Customer + OLT Quick Search (Instant Customer + OLT Info Card) */}
+      <CustomerOltSearchPanel
+        systemInfo={systemInfo}
+        ports={ports}
+        customers={customers}
+        onus={onus}
+        primaryCustomerUrl={primaryCustomerUrl}
+        onInspectLine={onInspectLine}
+        onOpenFiberAudit={onAuditOnu}
+        onOpenCustomersTab={onOpenCustomers}
+        onSaveSpeedTestResult={onSaveSpeedTestResult}
+        onUpdateCustomerSpeedLink={onUpdateCustomerSpeedLink}
+        compactByDefault
+      />
+
+      {/* সদস্য INFORMATION ও OLT INFORMATION (Active Lines & Active ONUs Summary) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Left: সদস্য INFORMATION (Customer & Active Lines) */}
+        <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 flex flex-col justify-between gap-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
+                <Users className="w-4.5 h-4.5 text-emerald-300" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-white">
+                  সদস্য INFORMATION (Active Lines)
+                </h2>
+                <p className="text-[11px] text-[#9E97C8]">
+                  কতগুলো গ্রাহক লাইন এক্টিভ, বকেয়া ও ONU-তে লিংকড আছে
+                </p>
+              </div>
+            </div>
+            {onOpenCustomers && (
+              <button
+                type="button"
+                onClick={onOpenCustomers}
+                className="px-2.5 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300 whitespace-nowrap cursor-pointer"
+              >
+                সদস্য তালিকা →
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            {/* Row 1: সদস্য (Members) */}
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('ActiveCustomer');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-emerald-500/10 border border-emerald-500/35 p-3 text-left hover:bg-emerald-500/15 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-[11px] text-emerald-200">
+                <span>Online সদস্য</span>
+                <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
+              </div>
+              <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                {activeLinesCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#B5AFDA] mt-0.5">
+                {activeLinesPct.toFixed(0)}% · ONU Up {activeOnlineLinesCount}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('BillingActiveCustomer');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-cyan-500/10 border border-cyan-500/35 p-3 text-left hover:bg-cyan-500/15 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-[11px] text-cyan-200">
+                <span>Active সদস্য</span>
+                <Activity className="w-3.5 h-3.5 text-cyan-300" />
+              </div>
+              <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                {activeBillingCustomersCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#B5AFDA] mt-0.5">
+                বকেয়া (Due) {dueLinesCount}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('OfflineCustomer');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-rose-500/10 border border-rose-500/35 p-3 text-left hover:bg-rose-500/15 transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-rose-200">Offline সদস্য</div>
+              <div className="text-xl font-bold font-mono text-rose-400 tabular-nums mt-1">
+                {closedLinesCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#B5AFDA] mt-0.5">
+                Disabled {suspendedLinesCount}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenCustomers?.()}
+              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-indigo-400/50 transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-[#9E97C8]">মোট সদস্য</div>
+              <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
+                {totalCustomers}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+                ONU লিংকড: {linkedCustomersCount}
+              </div>
+            </button>
+
+            {/* Row 2: অনু (ONUs) */}
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('OnlineOnu');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-emerald-500/30 p-3 text-left hover:border-emerald-400/60 transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-emerald-200">Online অনু</div>
+              <div className="text-xl font-bold font-mono text-emerald-400 tabular-nums mt-1">
+                {onlineCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+                {onlinePct.toFixed(1)}% Online
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('ActiveOnu');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-indigo-400/35 p-3 text-left hover:border-indigo-400/65 transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-indigo-200">Active অনু</div>
+              <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                {activeCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+                {activePct.toFixed(1)}% Active
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('OfflineOnu');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-rose-500/30 p-3 text-left hover:border-rose-400/60 transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-rose-200">Off-line অনু</div>
+              <div className="text-xl font-bold font-mono text-rose-400 tabular-nums mt-1">
+                {offlineCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+                Alarm {alarmCount}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigateToOnus('All')}
+              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-cyan-400/50 transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-[#9E97C8]">মোট অনু (OLT)</div>
+              <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
+                {registeredCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+                XPON {techCounts.xpon} · EPON {techCounts.epon}
+              </div>
+            </button>
+          </div>
+
+          {totalCustomers === 0 ? (
+            <div className="rounded-lg bg-[#110C2E] border border-dashed border-[#3B317A] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-[#B5AFDA]">
+                এখনো কোনো সদস্য যুক্ত করা হয়নি। Excel সিট বা Live Billing থেকে আনুন।
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {onOpenSyncModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenSyncModal}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Excel / Sync</span>
+                  </button>
+                )}
+                {onAutoImportCustomersFromOnus && registeredCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onAutoImportCustomersFromOnus}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer"
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    <span>{registeredCount}টি ONU থেকে সদস্য তৈরি করুন</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {registeredCount > 0 &&
+                (linkedCustomersCount === 0 ||
+                  totalCustomers < Math.floor(registeredCount * 0.25)) && (
+                  <div className="rounded-lg bg-amber-500/10 border border-amber-500/35 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex items-start gap-2 text-amber-100">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        OLT-তে <strong className="font-mono">{registeredCount}</strong>টি ONU আছে,
+                        কিন্তু Billing থেকে মাত্র{' '}
+                        <strong className="font-mono">{totalCustomers}</strong> জন সদস্য ও{' '}
+                        <strong className="font-mono">{linkedCustomersCount}</strong>টি ONU লিংক পাওয়া গেছে।
+                        সম্পূর্ণ কাস্টমার তালিকা পেতে Billing-এ লগইন/সিঙ্ক করুন বা ONU থেকে সদস্য তৈরি করুন।
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {onOpenSyncModal && (
+                        <button
+                          type="button"
+                          onClick={onOpenSyncModal}
+                          className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                        >
+                          Sync Billing Web
+                        </button>
+                      )}
+                      {onAutoImportCustomersFromOnus && (
+                        <button
+                          type="button"
+                          onClick={onAutoImportCustomersFromOnus}
+                          className="px-2.5 py-1 rounded bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer"
+                        >
+                          ONU থেকে সদস্য যোগ ({Math.max(0, registeredCount - linkedCustomersCount)})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+              <div className="flex items-center justify-between text-[11px] text-[#9E97C8]">
+                <span>সদস্যদের লাইভ অবস্থা (Online ও Offline)</span>
+                <span className="font-mono">
+                  <span className="text-emerald-300">{activeLinesCount} Online</span> ·{' '}
+                  <span className="text-rose-400">{closedLinesCount} Offline</span>
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {customers
+                  .slice(0, 4)
+                  .map((cust) => {
+                    const onu = cust.linkedOnuId ? onuById.get(cust.linkedOnuId) : undefined;
+                    const online = isMemberOnline(cust, onu);
+                    return (
+                      <button
+                        key={cust.id}
+                        type="button"
+                        onClick={() => {
+                          if (onu && onInspectLine) onInspectLine(onu);
+                          else onOpenCustomers?.();
+                        }}
+                        className="flex items-center justify-between gap-2 rounded-lg bg-[#110C2E] border border-[#2A2260] hover:border-cyan-400/50 px-2.5 py-1.5 text-left text-xs cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-white truncate">{cust.fullName}</div>
+                          <div className="text-[10.5px] font-mono text-[#9E97C8] truncate">
+                            {cust.customerCode} · {cust.packageName}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0 font-mono text-[10.5px]">
+                          <div
+                            className={
+                              online
+                                ? 'text-emerald-400 font-semibold'
+                                : 'text-rose-400 font-semibold'
+                            }
+                          >
+                            {onu
+                              ? `${onu.ponPortId} · ${online ? 'Online' : onu.status}`
+                              : online
+                              ? 'Online'
+                              : 'Offline'}
+                          </div>
+                          {onu?.rxPowerDbm !== null && onu?.rxPowerDbm !== undefined && (
+                            <div className="text-cyan-300">{onu.rxPowerDbm.toFixed(2)} dBm</div>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Right: OLT INFORMATION (Active ONUs & PON Ports) */}
+        <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 flex flex-col justify-between gap-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-lg bg-indigo-500/20 border border-indigo-400/35 flex items-center justify-center shrink-0">
+                <Wifi className="w-4.5 h-4.5 text-cyan-300" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-white">
+                  OLT INFORMATION (Active ONUs & PON)
+                </h2>
+                <p className="text-[11px] text-[#9E97C8]">
+                  কতগুলো অনু Active, Online, Offline ও কোন PON-এ কয়টি চালু আছে
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateToOnus('All')}
+              className="px-2.5 py-1 rounded-md bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/35 text-[11px] font-semibold text-indigo-200 whitespace-nowrap cursor-pointer"
+            >
+              সব ONU →
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('ActiveOnu');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-indigo-500/15 border border-indigo-400/40 p-3 text-left hover:bg-indigo-500/20 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-[11px] text-indigo-200">
+                <span>Active অনু</span>
+                <Activity className="w-3.5 h-3.5 text-cyan-300" />
+              </div>
+              <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                {activeCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#B5AFDA] mt-0.5">
+                {activePct.toFixed(1)}% Active
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('OnlineOnu');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-emerald-400/50 transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-[#9E97C8]">Online অনু</div>
+              <div className="text-xl font-bold font-mono text-emerald-400 tabular-nums mt-1">
+                {onlineCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+                {onlinePct.toFixed(1)}% Online
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigateToOnus('All')}
+              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-indigo-400/50 transition-colors cursor-pointer"
+            >
+              <div className="text-[11px] text-[#9E97C8]">নিবন্ধিত অনু</div>
+              <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
+                {registeredCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+                Registered Total
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('OfflineOnu');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-rose-400/50 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-[11px] text-[#9E97C8]">
+                <span>Offline / Alarm</span>
+                {alarmCount > 0 && <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />}
+              </div>
+              <div className="text-xl font-bold font-mono text-rose-400 tabular-nums mt-1">
+                {offlineCount}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+                Alarm {alarmCount} ({alarmPct.toFixed(1)}%)
+              </div>
+            </button>
+          </div>
+
+          {/* PON1 - PON4 Active, Online, Offline & XPON/EPON Breakdown */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {ponBreakdown.map((pon) => (
+              <button
+                key={pon.ponId}
+                type="button"
+                onClick={() => {
+                  setLinePonFilter((prev) => (prev === pon.ponId ? 'All' : pon.ponId));
+                  setLineStatusFilter('All');
+                  setLinePage(1);
+                }}
+                className={`rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                  linePonFilter === pon.ponId
+                    ? 'bg-cyan-500/15 border-cyan-400'
+                    : 'bg-[#110C2E] border-[#28205C] hover:border-indigo-400/50'
+                }`}
+              >
+                <div className="flex items-center justify-between text-[11px] font-mono">
+                  <span className="font-semibold text-white">{pon.ponId}</span>
+                  <span className="text-cyan-300 font-semibold">
+                    Act {pon.active}/{pon.total}
+                  </span>
+                </div>
+                <div className="text-[10px] font-mono text-[#9E97C8] mt-0.5 tabular-nums">
+                  On: <span className="text-emerald-300 font-semibold">{pon.online}</span> · Off:{' '}
+                  <span className="text-rose-400 font-semibold">{pon.offline}</span>
+                  {pon.alarm > 0 && <span className="text-amber-300"> · !{pon.alarm}</span>}
+                </div>
+                <div className="text-[9.5px] font-mono text-[#B5AFDA] mt-0.5 tabular-nums">
+                  <span className="text-cyan-300">XPON: {pon.xponCount}</span> ·{' '}
+                  <span className="text-emerald-300">EPON: {pon.eponCount}</span>
+                  {pon.gponCount > 0 && (
+                    <span className="text-violet-300"> · GPON: {pon.gponCount}</span>
+                  )}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* 4x2 Grid of PON & Uplink Port Status Tiles (Green -> Yellow -> Red vs Custom Thresholds) */}
+      <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-white">
+              PON & Uplink Port Traffic Density Grid (4×2 Status Tiles)
+            </h2>
+            <p className="text-[11px] text-[#9E97C8] mt-0.5">
+              লাইভ ট্রাফিক ঘনত্ব বনাম কাস্টম থ্রেশহোল্ড লিমিট অনুযায়ী রঙ পরিবর্তন: Green (&lt;70%) → Yellow (70–99%) → Red (≥100% / Alert)
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono">
+            <span className="inline-flex items-center gap-1 text-emerald-300">
+              <span className="w-2 h-2 rounded-full bg-emerald-400" /> Safe &lt;70%
+            </span>
+            <span className="inline-flex items-center gap-1 text-amber-300">
+              <span className="w-2 h-2 rounded-full bg-amber-400" /> Elevated 70-99%
+            </span>
+            <span className="inline-flex items-center gap-1 text-rose-300">
+              <span className="w-2 h-2 rounded-full bg-rose-500" /> Threshold Exceeded / Down
+            </span>
+            {onOpenThresholdSettings && (
+              <button
+                type="button"
+                onClick={onOpenThresholdSettings}
+                className="px-2.5 py-1 rounded-md bg-[#251E5D] hover:bg-[#31287A] text-cyan-200 border border-[#3E3394] cursor-pointer"
+              >
+                Thresholds
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {portDensityTiles.map((tile) => {
+            const tileTheme =
+              tile.zone === 'red'
+                ? 'bg-gradient-to-br from-rose-500/20 to-[#140B29] border-rose-500/60 hover:border-rose-400'
+                : tile.zone === 'yellow'
+                ? 'bg-gradient-to-br from-amber-500/18 to-[#171235] border-amber-400/55 hover:border-amber-300'
+                : 'bg-gradient-to-br from-emerald-500/15 to-[#110C2E] border-emerald-500/45 hover:border-emerald-400';
+            const barTheme =
+              tile.zone === 'red'
+                ? 'bg-rose-500'
+                : tile.zone === 'yellow'
+                ? 'bg-amber-400'
+                : 'bg-emerald-400';
+            const textTheme =
+              tile.zone === 'red'
+                ? 'text-rose-300'
+                : tile.zone === 'yellow'
+                ? 'text-amber-300'
+                : 'text-emerald-300';
+
+            return (
+              <button
+                key={tile.port.id}
+                type="button"
+                onClick={() => onSelectPort?.(tile.port.id)}
+                className={`rounded-xl border p-3 text-left transition-all duration-300 cursor-pointer ${tileTheme}`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="font-mono text-xs font-bold text-white">
+                    {tile.port.label}
+                  </span>
+                  <span className={`font-mono text-[11px] font-bold tabular-nums ${textTheme}`}>
+                    {tile.port.status === 'Down' ? 'DOWN' : `${tile.utilPct}%`}
+                  </span>
+                </div>
+
+                <div className="mt-1.5 flex items-baseline justify-between font-mono text-[11px] tabular-nums">
+                  <span className="text-white font-semibold">
+                    {tile.liveMbps.toFixed(0)} Mbps
+                  </span>
+                  <span className="text-[#9E97C8] text-[10px]">
+                    / {tile.effThreshold}M
+                  </span>
+                </div>
+
+                <div className="mt-2 h-1.5 w-full rounded-full bg-[#0D0924] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${barTheme}`}
+                    style={{ width: `${Math.min(100, Math.max(4, tile.utilPct))}%` }}
+                  />
+                </div>
+
+                <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-[#B5AFDA] tabular-nums">
+                  <span>
+                    {tile.isPon
+                      ? `ONUs: ${tile.onlineOnus}/${tile.onuCount}`
+                      : tile.port.measuredCableLengthMeters
+                      ? `Len ${tile.port.measuredCableLengthMeters}m`
+                      : tile.port.media}
+                  </span>
+                  <span>
+                    {tile.isPon && tile.worstRxDbm !== null
+                      ? `${tile.worstRxDbm.toFixed(1)} dBm`
+                      : !tile.isPon && tile.port.rxPowerDbm !== null
+                      ? `${tile.port.rxPowerDbm.toFixed(1)} dBm`
+                      : tile.port.slotPort}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* OLT Uplinks Complete Information Strip (Length, Power, Bandwidth Down/Up, Ping, TG to TG) */}
+      {uplinkSummaries.length > 0 && (
+        <div className="rounded-xl bg-[#181242] border border-cyan-500/35 p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Network className="w-4 h-4 text-cyan-400" />
+              <div>
+                <h2 className="text-sm font-semibold text-white">
+                  OLT Uplinks Information (Length · Power · Bandwidth DL/UL · Ping · TG to TG)
+                </h2>
+                <p className="text-[11px] text-[#9E97C8]">
+                  আপলিংক পোর্টের কেবল দৈর্ঘ্য, অপটিক্যাল পাওয়ার (Tx/Rx dBm), Download/Upload স্পিড, Ping এবং TG-to-TG স্প্যান অবস্থা
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenPortInsights && (
+                <button
+                  type="button"
+                  onClick={() => onOpenPortInsights()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-cyan-600 hover:bg-cyan-500 text-white border border-cyan-400/60 cursor-pointer"
+                >
+                  <Activity className="w-3 h-3" />
+                  <span>Port Insights</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={runOverviewUplinkPing}
+                disabled={uplinkPinging}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#110C2E] hover:bg-[#1E164E] text-cyan-200 border border-[#342B75] cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3 h-3 ${uplinkPinging ? 'animate-spin' : ''}`} />
+                <span>Ping Uplinks</span>
+              </button>
+              {onOpenSfpTelemetryTab && (
+                <button
+                  type="button"
+                  onClick={onOpenSfpTelemetryTab}
+                  className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-cyan-600/25 hover:bg-cyan-600/35 text-cyan-200 border border-cyan-400/45 cursor-pointer"
+                >
+                  Full Uplink &amp; TG-TG View →
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+            {uplinkSummaries
+              .filter((u) => u.isFiber || u.isUp)
+              .map((u) => (
+                <button
+                  key={u.port.id}
+                  type="button"
+                  onClick={() => onSelectPort?.(u.port.id)}
+                  className={`rounded-xl border p-3 text-left transition-colors cursor-pointer space-y-2 ${
+                    u.isUp
+                      ? 'bg-[#110C2E] border-emerald-500/40 hover:border-cyan-400/60'
+                      : 'bg-[#110C2E] border-[#2C2468] hover:border-[#4B3EA5]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-mono text-xs font-bold text-white truncate">
+                        {u.port.label} · {u.port.slotPort}
+                      </div>
+                      <div className="text-[10.5px] text-[#9E97C8] truncate">{u.peerName}</div>
+                    </div>
+                    <span
+                      className={`text-[10.5px] font-mono font-semibold shrink-0 ${
+                        u.isUp ? 'text-emerald-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {u.port.status} ({u.port.speed})
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-[#221A4E] text-[10.5px] font-mono tabular-nums">
+                    <span className="text-emerald-300">↓DL {u.downloadMbps.toFixed(1)}M</span>
+                    <span className="text-amber-300 text-right">↑UL {u.uploadMbps.toFixed(1)}M</span>
+                    <span className="text-slate-200">
+                      {u.isFiber
+                        ? `Pwr ${u.txPowerDbm !== null ? u.txPowerDbm.toFixed(1) : '--'}/${
+                            u.rxPowerDbm !== null ? u.rxPowerDbm.toFixed(1) : '--'
+                          }dBm`
+                        : 'Copper'}
+                    </span>
+                    <span className="text-cyan-200 text-right">
+                      Len {u.lengthMeters > 0 ? `${u.lengthMeters}m` : '0m'}
+                    </span>
+                    <span
+                      className={
+                        u.pingMs === null
+                          ? 'text-rose-300'
+                          : u.pingMs > 18
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                      }
+                    >
+                      Ping {u.pingMs !== null ? `${u.pingMs}ms` : 'Timeout'}
+                    </span>
+                    <span
+                      className={`text-right ${
+                        u.faultSpanCount > 0 ? 'text-rose-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      {u.tgBoxes.length > 0
+                        ? `TG -${u.totalTgLossDb.toFixed(2)}dB`
+                        : 'Standby'}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-[#9E97C8] truncate" title={u.tgPathSummary}>
+                    {u.tgPathSummary}
+                  </div>
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
+
+      {/* Auto-Synced Billing Web Portal Dashboard Cards */}
+      {(billingSummary || !isDemoDataset) && (
+        <BillingPortalSummaryCards
+          summary={billingSummary}
+          customers={customers}
+          primaryCustomerUrl={primaryCustomerUrl}
+          autoSyncEnabled={autoSyncStatus?.enabled}
+          autoSyncIntervalSec={autoSyncStatus?.intervalSec}
+          autoSyncing={autoSyncStatus?.syncing}
+          lastSyncedAt={autoSyncStatus?.lastSyncedAt}
+          onTriggerSyncNow={onTriggerSyncNow}
+          onFilterActive={onOpenCustomers}
+          onFilterOnline={onOpenCustomers}
+          onFilterOffline={onOpenCustomers}
+          onFilterDue={onOpenCustomers}
+          onFilterSuspended={onOpenCustomers}
+          onFilterAll={onOpenCustomers}
+        />
+      )}
+
+      {/* Upper 3-Column Telemetry Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        {/* Left Column: Power/FAN + CPU/Memory/Temperature */}
+        <div className="lg:col-span-4 flex flex-col gap-4">
+          {/* Power & FAN Panel */}
+          <div className="rounded-xl bg-[#181242] border border-[#2C2366] px-5 py-5 flex items-center justify-between">
+            {/* Power */}
+            <div className="flex-1 flex flex-col items-center pr-3 border-r border-[#2E2569]">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
+                  <Zap className="w-6 h-6 text-amber-400" />
+                </div>
+                <div className="text-xs space-y-1">
+                  <div className="text-[#9E97C8]">
+                    {lang === 'en' ? 'Count:' : 'সংখ্যা:'}{' '}
+                    <span className="font-mono font-semibold text-cyan-300 tabular-nums">
+                      {systemInfo.powerCount} pcs
+                    </span>
+                  </div>
+                  <div className="text-[#9E97C8]">
+                    {lang === 'en' ? 'State:' : 'অবস্থা:'}{' '}
+                    <span className="font-medium text-white">{systemInfo.powerState}</span>
+                  </div>
+                </div>
+              </div>
+              <span className="text-xs text-[#B5AFDA] mt-2.5">
+                {lang === 'en' ? 'Power' : 'পাওয়ার'}
+              </span>
+            </div>
+
+            {/* FAN */}
+            <div className="flex-1 flex flex-col items-center pl-3">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-full bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center">
+                  <Fan className="w-6 h-6 text-cyan-400 animate-spin" style={{ animationDuration: '5s' }} />
+                </div>
+                <div className="text-xs space-y-1">
+                  <div className="text-[#9E97C8]">
+                    {lang === 'en' ? 'Count:' : 'সংখ্যা:'}{' '}
+                    <span className="font-mono font-semibold text-cyan-300 tabular-nums">
+                      {systemInfo.fanCount} pcs
+                    </span>
+                  </div>
+                  <div className="text-[#9E97C8]">
+                    {lang === 'en' ? 'State:' : 'অবস্থা:'}{' '}
+                    <span className="font-medium text-white">{systemInfo.fanState}</span>
+                  </div>
+                </div>
+              </div>
+              <span className="text-xs text-[#B5AFDA] mt-2.5">
+                {lang === 'en' ? 'FAN' : 'ফ্যান'}
+              </span>
+            </div>
+          </div>
+
+          {/* CPU, Memory & Temperature Panel */}
+          <div className="flex-1 rounded-xl bg-[#181242] border border-[#2C2366] px-5 py-5 flex items-center justify-around gap-3">
+            <CircularGauge
+              percent={systemInfo.cpuPercent}
+              label="CPU"
+              color="#E2E8F0"
+            />
+            <CircularGauge
+              percent={systemInfo.memoryPercent}
+              label={lang === 'en' ? 'Memory' : 'মেমরি'}
+              sublabel={`${systemInfo.memoryFreeMb}/${systemInfo.memoryTotalMb}MB free`}
+              color="#A855F7"
+            />
+            <ThermometerGauge
+              tempC={systemInfo.temperatureC}
+              label={lang === 'en' ? 'Temperature' : 'তাপমাত্রা'}
+            />
+          </div>
+        </div>
+
+        {/* Center Column: Overview of ONU */}
+        <div className="lg:col-span-4 rounded-xl bg-[#181242] border border-[#2C2366] p-5 flex flex-col justify-between">
+          <div className="flex items-center justify-between mb-2">
+            <h2 className="text-[14.5px] font-semibold text-white">
+              {lang === 'en' ? 'Overview of ONU' : 'ওএনইউ সারসংক্ষেপ'}
+            </h2>
+            <button
+              type="button"
+              onClick={() => onNavigateToOnus('All')}
+              className="text-xs text-[#9E97C8] hover:text-white transition-colors cursor-pointer"
+            >
+              {lang === 'en' ? 'Manage →' : 'তালিকা →'}
+            </button>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-5 my-auto py-2">
+            {/* Concentric Multi-Ring Donut */}
+            <div className="relative w-36 h-36 shrink-0 flex items-center justify-center">
+              <svg className="w-36 h-36 -rotate-90" viewBox="0 0 136 136" aria-hidden="true">
+                {ringSpecs.map((ring) => {
+                  const circ = 2 * Math.PI * ring.r;
+                  const dash = circ - (Math.min(100, ring.pct) / 100) * circ;
+                  return (
+                    <g key={ring.r}>
+                      <circle
+                        cx="68"
+                        cy="68"
+                        r={ring.r}
+                        fill="none"
+                        stroke="#2A215E"
+                        strokeWidth="7"
+                      />
+                      <circle
+                        cx="68"
+                        cy="68"
+                        r={ring.r}
+                        fill="none"
+                        stroke={ring.color}
+                        strokeWidth="7"
+                        strokeLinecap="round"
+                        strokeDasharray={circ}
+                        strokeDashoffset={dash}
+                        className="transition-all duration-500"
+                      />
+                    </g>
+                  );
+                })}
+              </svg>
+              <div className="absolute text-center">
+                <div className="text-[15px] font-semibold font-mono text-white tabular-nums">
+                  {onlinePct.toFixed(2)}%
+                </div>
+              </div>
+            </div>
+
+            {/* ONU Metric Breakdown List */}
+            <div className="flex-1 w-full space-y-2 text-[13px]">
+              <button
+                type="button"
+                onClick={() => onNavigateToOnus('All')}
+                className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2 text-[#C4BEE8]">
+                  <Radio className="w-3.5 h-3.5 text-indigo-300" />
+                  <span>{lang === 'en' ? 'Registered' : 'নিবন্ধিত'}</span>
+                </span>
+                <span className="font-mono text-[#9E97C8]">-</span>
+                <span className="font-mono font-semibold text-white tabular-nums">
+                  {registeredCount}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigateToOnus('Online')}
+                className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md border border-[#5B52A3] bg-[#211A59]/70 hover:bg-[#2A226E] transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2 text-white">
+                  <span className="w-1.5 h-3.5 rounded-xs bg-emerald-400" />
+                  <span>{lang === 'en' ? 'Online' : 'অনলাইন'}</span>
+                </span>
+                <span className="font-mono text-slate-200 tabular-nums">
+                  {onlinePct.toFixed(2)}%
+                </span>
+                <span className="font-mono font-semibold text-white tabular-nums">
+                  {onlineCount}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigateToOnus('Online')}
+                className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2 text-[#C4BEE8]">
+                  <span className="w-1.5 h-3.5 rounded-xs bg-indigo-500" />
+                  <span>{lang === 'en' ? 'Active' : 'সক্রিয়'}</span>
+                </span>
+                <span className="font-mono text-[#B5AFDA] tabular-nums">
+                  {activePct.toFixed(2)}%
+                </span>
+                <span className="font-mono font-semibold text-white tabular-nums">
+                  {activeCount}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigateToOnus('Alarm')}
+                className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2 text-[#C4BEE8]">
+                  <span className="w-1.5 h-3.5 rounded-xs bg-purple-500" />
+                  <span>{lang === 'en' ? 'Alarm' : 'অ্যালার্ম'}</span>
+                </span>
+                <span className="font-mono text-[#B5AFDA] tabular-nums">
+                  {alarmPct.toFixed(2)}%
+                </span>
+                <span className="font-mono font-semibold text-white tabular-nums">
+                  {alarmCount}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-2 pt-2.5 border-t border-[#28205C] grid grid-cols-2 gap-2 text-[11px] font-mono">
+            <button
+              type="button"
+              onClick={() => onOpenCustomers?.()}
+              className="flex items-center justify-between rounded-md bg-[#110C2E] border border-[#2A2260] hover:border-emerald-400/50 px-2.5 py-1.5 text-left cursor-pointer"
+            >
+              <span className="text-[#9E97C8]">এক্টিভ লাইন (সদস্য)</span>
+              <span className="font-semibold text-emerald-300 tabular-nums">
+                {activeLinesCount}/{totalCustomers}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLineStatusFilter('ActiveOnu');
+                setLinePage(1);
+              }}
+              className="flex items-center justify-between rounded-md bg-[#110C2E] border border-[#2A2260] hover:border-cyan-400/50 px-2.5 py-1.5 text-left cursor-pointer"
+            >
+              <span className="text-[#9E97C8]">Active অনু (OLT)</span>
+              <span className="font-semibold text-cyan-300 tabular-nums">
+                {activeCount}/{registeredCount}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Right Column: Live Rate Area Chart */}
+        <div className="lg:col-span-4 rounded-xl bg-[#181242] border border-[#2C2366] p-5 flex flex-col justify-between">
+          <div className="flex items-center justify-between mb-1">
+            <h2 className="text-[14.5px] font-semibold text-white">
+              {lang === 'en' ? 'Rate' : 'ট্রাফিক রেট'}
+            </h2>
+            <div className="flex items-center gap-4 text-[11px] font-mono">
+              <span className="flex items-center gap-1.5 text-[#C4BEE8]">
+                <span className="w-3 h-0.5 bg-cyan-400 rounded-full" />
+                TX
+              </span>
+              <span className="flex items-center gap-1.5 text-[#C4BEE8]">
+                <span className="w-3 h-0.5 bg-violet-400 rounded-full" />
+                RX
+              </span>
+            </div>
+          </div>
+
+          <div className="text-[11px] font-mono text-[#9E97C8] mb-1">Unit: Mbps</div>
+
+          <div className="relative w-full">
+            <svg
+              viewBox={`0 0 ${chartW} ${chartH}`}
+              className="w-full h-44 overflow-visible"
+              onMouseLeave={() => setHoveredRateIdx(null)}
+            >
+              <defs>
+                <linearGradient id="rx_area_fill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#8B5CF6" stopOpacity="0.45" />
+                  <stop offset="100%" stopColor="#8B5CF6" stopOpacity="0.03" />
+                </linearGradient>
+              </defs>
+
+              {/* Y Grid Lines */}
+              {[0, 0.2, 0.4, 0.6, 0.8, 1].map((ratio) => {
+                const yVal = Math.round(ratio * rateMaxY);
+                const y = padT + innerH - ratio * innerH;
+                return (
+                  <g key={ratio}>
+                    <line
+                      x1={padL}
+                      y1={y}
+                      x2={chartW - padR}
+                      y2={y}
+                      stroke="#2D2468"
+                      strokeWidth="1"
+                    />
+                    <text
+                      x={padL - 5}
+                      y={y + 3}
+                      textAnchor="end"
+                      fill="#8D85BA"
+                      fontSize="9.5"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {yVal}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* RX Area & Line */}
+              <path d={rxAreaPath} fill="url(#rx_area_fill)" />
+              <path d={rxLinePath} fill="none" stroke="#A855F7" strokeWidth="1.75" />
+
+              {/* TX Line */}
+              <path d={txLinePath} fill="none" stroke="#38BDF8" strokeWidth="1.5" />
+
+              {/* X-axis sparse timestamps */}
+              {trafficSeries.map((pt, i) => {
+                if (i % 4 !== 0 && i !== trafficSeries.length - 1) return null;
+                const x = getRateCoords(0, i).x;
+                return (
+                  <text
+                    key={`${pt.time}-${i}`}
+                    x={x}
+                    y={chartH - 4}
+                    textAnchor="middle"
+                    fill="#8D85BA"
+                    fontSize="8.5"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {pt.time}
+                  </text>
+                );
+              })}
+
+              {/* Hover Crosshair & Hit Areas */}
+              {hoveredRateIdx !== null && trafficSeries[hoveredRateIdx] && (
+                <g>
+                  <line
+                    x1={rxPoints[hoveredRateIdx].x}
+                    y1={padT}
+                    x2={rxPoints[hoveredRateIdx].x}
+                    y2={padT + innerH}
+                    stroke="#6366F1"
+                    strokeDasharray="3 3"
+                  />
+                  <circle
+                    cx={rxPoints[hoveredRateIdx].x}
+                    cy={rxPoints[hoveredRateIdx].y}
+                    r="3.5"
+                    fill="#A855F7"
+                    stroke="#FFFFFF"
+                    strokeWidth="1.2"
+                  />
+                  <circle
+                    cx={txPoints[hoveredRateIdx].x}
+                    cy={txPoints[hoveredRateIdx].y}
+                    r="3.5"
+                    fill="#38BDF8"
+                    stroke="#FFFFFF"
+                    strokeWidth="1.2"
+                  />
+                </g>
+              )}
+
+              {trafficSeries.map((_, i) => {
+                const sliceW = innerW / Math.max(1, trafficSeries.length - 1);
+                const x = padL + i * sliceW - sliceW / 2;
+                return (
+                  <rect
+                    key={i}
+                    x={Math.max(padL, x)}
+                    y={padT}
+                    width={sliceW}
+                    height={innerH}
+                    fill="transparent"
+                    onMouseEnter={() => setHoveredRateIdx(i)}
+                  />
+                );
+              })}
+            </svg>
+
+            {hoveredRateIdx !== null && trafficSeries[hoveredRateIdx] && (
+              <div className="absolute top-1 right-2 rounded-lg bg-[#110C2E]/95 border border-[#3B317A] px-2.5 py-1.5 text-[11px] font-mono tabular-nums pointer-events-none shadow-lg">
+                <div className="text-slate-300">{trafficSeries[hoveredRateIdx].time}</div>
+                <div className="text-violet-300">
+                  RX: {trafficSeries[hoveredRateIdx].rxMbps.toFixed(2)} Mbps
+                </div>
+                <div className="text-cyan-300">
+                  TX: {trafficSeries[hoveredRateIdx].txMbps.toFixed(2)} Mbps
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Direct ONU MAC Quick Audit Bar */}
+      {onAuditOnu && (
+        <div className="rounded-xl bg-[#181242] border border-[#2C2366] px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs">
+            <Activity className="w-4 h-4 text-cyan-400 shrink-0" />
+            <span className="font-semibold text-white">Direct ONU MAC Auditor:</span>
+            <span className="text-[#9E97C8]">
+              যে কোনো অনুর MAC লিখে বা সিলেক্ট করে পাওয়ার, মিটার, আপ/ডাউন স্পিড ও ট্রাফিক লস অডিট করুন
+            </span>
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const q = quickMacQuery.trim().toLowerCase();
+              const matched = q
+                ? onus.find(
+                    (o) =>
+                      o.mac.toLowerCase().includes(q) ||
+                      o.name.toLowerCase().includes(q) ||
+                      o.sn.toLowerCase().includes(q)
+                  )
+                : onus[0];
+              if (matched) onAuditOnu(matched.id);
+            }}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[#8A82BA] absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={quickMacQuery}
+                onChange={(e) => setQuickMacQuery(e.target.value)}
+                placeholder="Enter ONU MAC (e.g. E0:67:B3:12:01:A4)"
+                className="w-64 rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-3 py-1.5 text-xs font-mono text-white placeholder:text-[#7870A6] focus:outline-none focus:border-cyan-400"
+              />
+            </div>
+            <select
+              value=""
+              onChange={(e) => {
+                if (e.target.value) onAuditOnu(e.target.value);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-1.5 text-xs font-mono text-cyan-300 focus:outline-none focus:border-cyan-400"
+            >
+              <option value="">Quick Pick ONU MAC...</option>
+              {onus.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.mac} ({o.ponPortId} · {o.name})
+                </option>
+              ))}
+            </select>
+            <button
+              type="submit"
+              className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white cursor-pointer"
+            >
+              Audit MAC
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* All ONUs & Lines Live Directory (Right on Overview - Tap any row for RX/TX/Length/TJ/Splitter Faults) */}
+      <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[14.5px] font-semibold text-white">
+              সকল অনুর ও লাইনের তথ্য ({onus.length} ONUs) — যে কোনো লাইনে চাপ দিন
+            </h2>
+            <p className="text-xs text-[#9E97C8]">
+              অনুর ওপর চাপ দিলে RX, TX, Length, অনুর পাওয়ার, কোথায় পাওয়ার হাই, কোন TJ ও Splitter-এ পাওয়ার কত সব দেখাবে
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenSyncModal && (
+              <button
+                type="button"
+                onClick={onOpenSyncModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/85 hover:bg-emerald-500 text-xs font-semibold text-white cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Excel / Sync OLT + Billing</span>
+              </button>
+            )}
+            {onOpenHomeSystems && (
+              <button
+                type="button"
+                onClick={onOpenHomeSystems}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white cursor-pointer"
+              >
+                <Server className="w-3.5 h-3.5" />
+                <span>Home Systems ({onus.length}) →</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigateToOnus('All')}
+              className="px-3 py-1.5 rounded-lg bg-[#251E5D] hover:bg-[#31287A] text-xs text-slate-200 border border-[#3E3394] cursor-pointer"
+            >
+              Manage ONUs
+            </button>
+          </div>
+        </div>
+
+        {/* Search, PON Filter, Status Filter & Fault Toggle */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={linePonFilter}
+              onChange={(e) => {
+                setLinePonFilter(e.target.value);
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white"
+            >
+              <option value="All">All 4 PON ({onus.length})</option>
+              {['PON1', 'PON2', 'PON3', 'PON4'].map((p) => (
+                <option key={p} value={p}>
+                  {p} ({onus.filter((o) => o.ponPortId === p).length})
+                </option>
+              ))}
+            </select>
+            <select
+              value={lineStatusFilter}
+              onChange={(e) => {
+                setLineStatusFilter(
+                  e.target.value as
+                    | 'All'
+                    | 'ActiveOnu'
+                    | 'OnlineOnu'
+                    | 'OfflineOnu'
+                    | 'ActiveCustomer'
+                    | 'BillingActiveCustomer'
+                    | 'OfflineCustomer'
+                );
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white"
+            >
+              <option value="All">সব লাইন ও অনু ({onus.length})</option>
+              <option value="ActiveOnu">Active অনু ({activeCount})</option>
+              <option value="OnlineOnu">Online অনু ({onlineCount})</option>
+              <option value="OfflineOnu">Offline / LOS অনু ({offlineCount})</option>
+              <option value="ActiveCustomer">Online সদস্য লাইন ({activeLinesCount})</option>
+              <option value="BillingActiveCustomer">Active সদস্য ({activeBillingCustomersCount})</option>
+              <option value="OfflineCustomer">Offline সদস্য লাইন ({closedLinesCount})</option>
+            </select>
+            <select
+              value={lineTechFilter}
+              onChange={(e) => {
+                setLineTechFilter(e.target.value as 'All' | 'XPON' | 'EPON' | 'GPON');
+                setLinePage(1);
+              }}
+              className="rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-cyan-200 font-mono"
+            >
+              <option value="All">All Tech (XPON {techCounts.xpon} · EPON {techCounts.epon})</option>
+              <option value="XPON">XPON ({techCounts.xpon})</option>
+              <option value="EPON">EPON ({techCounts.epon})</option>
+              {techCounts.gpon > 0 && <option value="GPON">GPON ({techCounts.gpon})</option>}
+            </select>
+            <button
+              type="button"
+              onClick={() => {
+                setLineFaultOnly((v) => !v);
+                setLinePage(1);
+              }}
+              className={`px-3 py-1.5 rounded-lg border cursor-pointer font-medium ${
+                lineFaultOnly
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                  : 'bg-[#110C2E] border-[#342B75] text-[#C4BEE8] hover:text-white'
+              }`}
+            >
+              {lineFaultOnly ? '✓ Only Problem / High Loss' : 'Show Problem Lines Only'}
+            </button>
+          </div>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[#8A82BA] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={lineSearch}
+              onChange={(e) => {
+                setLineSearch(e.target.value);
+                setLinePage(1);
+              }}
+              placeholder="Search name, MAC, area..."
+              className="w-56 rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-[#7870A6]"
+            />
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-[#2D2468] text-[#B5AFDA]">
+                <th className="py-2 pr-3 whitespace-nowrap">PON / ID</th>
+                <th className="py-2 pr-3 whitespace-nowrap">Customer & Billing</th>
+                <th className="py-2 pr-3 whitespace-nowrap">ONU & MAC</th>
+                <th className="py-2 pr-3 whitespace-nowrap">Status</th>
+                <th className="py-2 pr-3 whitespace-nowrap text-right">RX / TX (dBm)</th>
+                <th className="py-2 pr-3 whitespace-nowrap text-right">Length</th>
+                <th className="py-2 pr-3 whitespace-nowrap">Splitter / TJ</th>
+                <th className="py-2 pr-3 whitespace-nowrap text-right">Down / Up</th>
+                <th className="py-2 whitespace-nowrap text-right">Line Faults</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#251E58]">
+              {pagedOverviewOnus.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="py-8 text-center text-[#9E97C8]">
+                    {onus.length === 0
+                      ? 'কোনো ONU বা পুরনো ডেটা নেই। উপরের "Sync OLT + Billing" বা "OLT & Customers Web একসাথে দেখুন" ব্যবহার করে নতুন লাইভ তথ্য যুক্ত করুন।'
+                      : 'কোনো ONU বা লাইন ফিল্টারের সাথে মিলেনি।'}
+                  </td>
+                </tr>
+              ) : (
+                pagedOverviewOnus.map((onu) => {
+                  const cust = customerByOnuId.get(onu.id);
+                  return (
+                  <tr
+                    key={onu.id}
+                    onClick={() => (onInspectLine ? onInspectLine(onu) : onAuditOnu?.(onu.id))}
+                    className="hover:bg-white/[0.05] transition-colors cursor-pointer"
+                  >
+                    <td className="py-2.5 pr-3 font-mono text-cyan-300 whitespace-nowrap tabular-nums">
+                      <div>
+                        {onu.ponPortId} / {onu.onuIndex}
+                      </div>
+                      <span
+                        className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9.5px] font-semibold border ${
+                          (onu.ponTechnology || 'EPON').toUpperCase() === 'XPON'
+                            ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
+                            : (onu.ponTechnology || 'EPON').toUpperCase() === 'GPON'
+                            ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
+                            : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
+                        }`}
+                      >
+                        {(onu.ponTechnology || 'EPON').toUpperCase()}
+                      </span>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      {cust ? (() => {
+                        const online = isMemberOnline(cust, onu);
+                        return (
+                          <div>
+                            <div className="font-medium text-white">{cust.fullName}</div>
+                            <div className="text-[11px] font-mono text-[#9E97C8]">
+                              {cust.customerCode} · ৳{cust.monthlyFeeBdt} ·{' '}
+                              <span
+                                className={
+                                  online
+                                    ? 'text-emerald-400 font-semibold'
+                                    : cust.billingStatus === 'Due'
+                                    ? 'text-amber-300 font-semibold'
+                                    : 'text-rose-400 font-semibold'
+                                }
+                              >
+                                {online
+                                  ? 'Online'
+                                  : `Offline (${onu.status !== 'Online' ? onu.status : cust.billingStatus})`}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })() : (
+                        <span className="text-[11px] text-[#7870A6]">No Billing Linked</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <div className="font-medium text-white">{onu.name}</div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (onInspectLine) onInspectLine(onu);
+                          else onAuditOnu?.(onu.id);
+                        }}
+                        title="MAC চাপুন: Length, Power, Ping, Down/Up, TJ Power, Fiber ও Splitter সমস্যা"
+                        className="text-[11px] font-mono text-cyan-300 hover:text-cyan-200 hover:underline font-semibold cursor-pointer"
+                      >
+                        {onu.mac}
+                      </button>
+                    </td>
+                    <td className="py-2.5 pr-3 whitespace-nowrap">
+                      <div
+                        className={`font-semibold ${
+                          onu.status === 'Online'
+                            ? 'text-emerald-400'
+                            : onu.status === 'LOS'
+                            ? 'text-rose-400'
+                            : onu.status === 'Dying Gasp'
+                            ? 'text-amber-300'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {onu.status}
+                      </div>
+                      <div className="text-[10px] font-mono text-[#9E97C8]">
+                        {onu.status !== 'Online' && onu.offlineReason
+                          ? onu.offlineReason
+                          : `${onu.uptime}${onu.temperatureC !== null ? ` · ${onu.temperatureC}°C` : ''}`}
+                      </div>
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono whitespace-nowrap tabular-nums">
+                      <span
+                        className={
+                          onu.rxPowerDbm === null || onu.rxPowerDbm < -25
+                            ? 'text-rose-400 font-semibold'
+                            : 'text-emerald-300'
+                        }
+                      >
+                        {onu.rxPowerDbm !== null ? `${onu.rxPowerDbm.toFixed(2)}` : 'LOS'}
+                      </span>{' '}
+                      <span className="text-[#8D85BA]">
+                        / {onu.txPowerDbm !== null ? `${onu.txPowerDbm}` : '--'}
+                      </span>
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono text-white whitespace-nowrap tabular-nums">
+                      {Math.round(onu.distanceKm * 1000).toLocaleString()} m
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-[#C4BEE8] whitespace-nowrap tabular-nums">
+                      {onu.splitterRatio} · {onu.tjCount} TJ
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono whitespace-nowrap tabular-nums">
+                      <span className="inline-flex items-center gap-0.5 text-violet-300">
+                        <ArrowDown className="w-3 h-3" />
+                        {onu.rxMbps.toFixed(1)}
+                      </span>
+                      <span className="text-[#6F669E] mx-1">/</span>
+                      <span className="inline-flex items-center gap-0.5 text-cyan-300">
+                        <ArrowUp className="w-3 h-3" />
+                        {onu.txMbps.toFixed(1)}
+                      </span>
+                    </td>
+                    <td className="py-2.5 text-right whitespace-nowrap">
+                      <span className="px-2.5 py-1 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 font-medium">
+                        সমস্যা ও পাওয়ার →
+                      </span>
+                    </td>
+                  </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Pagination Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#251E58] text-xs text-[#9E97C8]">
+          <div className="font-mono tabular-nums">
+            Showing {filteredOverviewOnus.length === 0 ? 0 : (safeLinePage - 1) * LINE_PAGE_SIZE + 1}–
+            {Math.min(safeLinePage * LINE_PAGE_SIZE, filteredOverviewOnus.length)} of{' '}
+            <span className="text-white font-semibold">{filteredOverviewOnus.length}</span> ONUs
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={safeLinePage <= 1}
+              onClick={() => setLinePage((p) => Math.max(1, p - 1))}
+              className="px-2.5 py-1 rounded bg-[#231C5A] hover:bg-[#31287A] disabled:opacity-40 text-white cursor-pointer"
+            >
+              Prev
+            </button>
+            <span className="px-2 font-mono text-white tabular-nums">
+              {safeLinePage} / {totalLinePages}
+            </span>
+            <button
+              type="button"
+              disabled={safeLinePage >= totalLinePages}
+              onClick={() => setLinePage((p) => Math.min(totalLinePages, p + 1))}
+              className="px-2.5 py-1 rounded bg-[#231C5A] hover:bg-[#31287A] disabled:opacity-40 text-white cursor-pointer"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Fiber Health Alerts (Sudden Rx Drop > 3 dBm within 5m or Sudden LOS) */}
+      {(() => {
+        const activeFiberAlerts = fiberHealthAlerts.filter((a) => !a.acknowledged);
+        return (
+          <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle
+                  className={`w-4 h-4 ${
+                    activeFiberAlerts.length > 0 ? 'text-rose-400 animate-pulse' : 'text-emerald-400'
+                  }`}
+                />
+                <h2 className="text-[14.5px] font-semibold text-white">
+                  {lang === 'en'
+                    ? 'Fiber Health Alerts (5-Min Sudden Rx Drop > 3 dBm / LOS)'
+                    : 'ফাইবার হেলথ অ্যালার্ট (৫ মিনিটে Rx > 3 dBm ড্রপ বা LOS)'}
+                </h2>
+              </div>
+              <span
+                className={`text-[11px] font-mono px-2.5 py-0.5 rounded-md border ${
+                  activeFiberAlerts.length > 0
+                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 font-semibold'
+                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                }`}
+              >
+                {activeFiberAlerts.length > 0
+                  ? `${activeFiberAlerts.length} Active Fiber Drop Alert${
+                      activeFiberAlerts.length > 1 ? 's' : ''
+                    }`
+                  : 'All PON Fibers Stable (5-min Telemetry Monitor Active)'}
+              </span>
+            </div>
+
+            {activeFiberAlerts.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                {activeFiberAlerts.slice(0, 6).map((alert) => {
+                  const targetOnu = onus.find((o) => o.id === alert.onuId);
+                  return (
+                    <div
+                      key={alert.id}
+                      className={`rounded-xl p-3.5 border flex flex-col justify-between gap-2.5 ${
+                        alert.severity === 'critical'
+                          ? 'bg-rose-950/35 border-rose-500/45'
+                          : 'bg-amber-950/30 border-amber-500/40'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                alert.severity === 'critical'
+                                  ? 'bg-rose-500 text-white'
+                                  : 'bg-amber-500 text-slate-950'
+                              }`}
+                            >
+                              {alert.severity}
+                            </span>
+                            <span className="font-semibold text-white">{alert.onuName}</span>
+                            <span className="font-mono text-[10.5px] text-cyan-300">
+                              {alert.ponPortId}
+                            </span>
+                          </div>
+                          <div className="font-mono text-[11px] text-[#9E97C8] mt-1">
+                            MAC: {alert.onuMac} · Distance: {alert.distanceMeters} m · {alert.detectedAt}
+                          </div>
+                        </div>
+                        <div className="text-right font-mono tabular-nums shrink-0">
+                          <div className="text-rose-300 font-bold">
+                            -{alert.dropDbm.toFixed(2)} dBm drop
+                          </div>
+                          <div className="text-[10.5px] text-slate-300">
+                            {alert.previousRxDbm.toFixed(2)} →{' '}
+                            {alert.currentRxDbm <= -34 ? 'LOS' : `${alert.currentRxDbm.toFixed(2)} dBm`}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/10">
+                        <span className="text-[11px] text-amber-200">{alert.reason}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <WhatsAppFaultShareButton
+                            compact
+                            label="WhatsApp Group"
+                            reportInput={{
+                              onu: targetOnu || null,
+                              customer: targetOnu ? customerByOnuId.get(targetOnu.id) || null : null,
+                              fiberAlert: alert,
+                            }}
+                          />
+                          {targetOnu && onInspectLine && (
+                            <button
+                              type="button"
+                              onClick={() => onInspectLine(targetOnu)}
+                              className="px-2.5 py-1 rounded bg-violet-600/85 hover:bg-violet-500 text-white font-medium cursor-pointer"
+                            >
+                              Inspect Line
+                            </button>
+                          )}
+                          {onAuditOnu && (
+                            <button
+                              type="button"
+                              onClick={() => onAuditOnu(alert.onuId)}
+                              className="px-2.5 py-1 rounded bg-cyan-600/85 hover:bg-cyan-500 text-white font-medium cursor-pointer"
+                            >
+                              Fiber Audit
+                            </button>
+                          )}
+                          {onAcknowledgeFiberAlert && (
+                            <button
+                              type="button"
+                              onClick={() => onAcknowledgeFiberAlert(alert.id)}
+                              className="px-2.5 py-1 rounded bg-[#272063] hover:bg-[#342B80] text-slate-200 cursor-pointer"
+                            >
+                              Acknowledge
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Lower 2-Column Alarm Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        {/* Bottom-Left: Active Alarms Table */}
+        <div className="lg:col-span-8 rounded-xl bg-[#181242] border border-[#2C2366] p-5 flex flex-col">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-[14.5px] font-semibold text-white">
+              {lang === 'en' ? 'Alarm' : 'সক্রিয় অ্যালার্ম'}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowAllAlarmsModal(true)}
+              className="text-xs font-medium text-[#C4BEE8] hover:text-white transition-colors cursor-pointer"
+            >
+              {lang === 'en' ? 'More' : 'সব দেখুন'}
+            </button>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[#2D2468] text-[12px] font-medium text-[#D1CCEE]">
+                  <th className="py-2 pr-3 whitespace-nowrap">Level</th>
+                  <th className="py-2 pr-3 whitespace-nowrap">Alarm name</th>
+                  <th className="py-2 pr-3 whitespace-nowrap">Device type</th>
+                  <th className="py-2 pr-3 whitespace-nowrap">Alarm source</th>
+                  <th className="py-2 whitespace-nowrap text-right">Alarm time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#251E58] text-[12px]">
+                {visibleAlarms.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-[#9E97C8]">
+                      No active alarms. All GPON links and optical transceivers nominal.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleAlarms.map((alarm) => (
+                    <tr
+                      key={alarm.id}
+                      onClick={() => setSelectedAlarm(alarm)}
+                      className={`hover:bg-white/[0.04] transition-colors cursor-pointer ${
+                        alarm.acknowledged ? 'opacity-55' : ''
+                      }`}
+                    >
+                      <td className="py-2.5 pr-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1.5 font-medium ${
+                            alarm.level === 'Critical'
+                              ? 'text-rose-400'
+                              : alarm.level === 'Major'
+                              ? 'text-fuchsia-400'
+                              : alarm.level === 'Minor'
+                              ? 'text-violet-300'
+                              : 'text-amber-300'
+                          }`}
+                        >
+                          <span
+                            className={`w-2 h-2 rounded-full ${
+                              alarm.level === 'Critical'
+                                ? 'bg-rose-500'
+                                : alarm.level === 'Major'
+                                ? 'bg-fuchsia-500'
+                                : alarm.level === 'Minor'
+                                ? 'bg-violet-500'
+                                : 'bg-amber-400'
+                            }`}
+                          />
+                          <span>{alarm.level}</span>
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 text-[#DCD7F7] max-w-[230px] truncate">
+                        {alarm.name}
+                      </td>
+                      <td className="py-2.5 pr-3 text-[#B5AFDA] whitespace-nowrap">
+                        {alarm.deviceType}
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono text-[11.5px] text-[#C4BEE8] max-w-[220px] truncate tabular-nums">
+                        {alarm.source}
+                      </td>
+                      <td className="py-2.5 text-right font-mono text-[11.5px] text-[#B5AFDA] whitespace-nowrap tabular-nums">
+                        {alarm.time}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Bottom-Right: Alarm Trend Chart */}
+        <div className="lg:col-span-4 rounded-xl bg-[#181242] border border-[#2C2366] p-5 flex flex-col justify-between">
+          <div className="flex items-center justify-between mb-2">
+            <h2 className="text-[14.5px] font-semibold text-white">
+              {lang === 'en' ? 'Alarm Trend' : 'অ্যালার্ম ট্রেন্ড'}
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3.5 text-[11px] text-[#C4BEE8] mb-2">
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-0.5 bg-rose-500" /> Critical
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-0.5 bg-fuchsia-400" /> Major
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-0.5 bg-violet-400" /> Minor
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-0.5 bg-amber-400" /> Warning
+            </span>
+          </div>
+
+          <div className="relative w-full">
+            <svg
+              viewBox={`0 0 ${trendW} ${trendH}`}
+              className="w-full h-40 overflow-visible"
+              onMouseLeave={() => setHoveredTrendIdx(null)}
+            >
+              {[0, 2, 4, 6, 8, 10].map((val) => {
+                const y = padT + tInnerH - (val / trendMaxY) * tInnerH;
+                return (
+                  <g key={val}>
+                    <line
+                      x1={padL}
+                      y1={y}
+                      x2={trendW - padR}
+                      y2={y}
+                      stroke="#2D2468"
+                      strokeWidth="1"
+                    />
+                    <text
+                      x={padL - 5}
+                      y={y + 3}
+                      textAnchor="end"
+                      fill="#8D85BA"
+                      fontSize="9.5"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {val}
+                    </text>
+                  </g>
+                );
+              })}
+
+              <path d={buildTrendPath('minor')} fill="none" stroke="#A78BFA" strokeWidth="1.8" />
+              <path d={buildTrendPath('warning')} fill="none" stroke="#FBBF24" strokeWidth="1.5" />
+              <path d={buildTrendPath('major')} fill="none" stroke="#E879F9" strokeWidth="1.6" />
+              <path d={buildTrendPath('critical')} fill="none" stroke="#F43F5E" strokeWidth="1.6" />
+
+              {alarmTrend.map((pt, i) => {
+                const x =
+                  alarmTrend.length > 1
+                    ? padL + (i / (alarmTrend.length - 1)) * tInnerW
+                    : padL;
+                return (
+                  <g key={pt.date}>
+                    <text
+                      x={x}
+                      y={trendH - 4}
+                      textAnchor="middle"
+                      fill="#8D85BA"
+                      fontSize="9"
+                      fontFamily="JetBrains Mono, monospace"
+                    >
+                      {pt.date}
+                    </text>
+                    <rect
+                      x={x - 20}
+                      y={padT}
+                      width="40"
+                      height={tInnerH}
+                      fill="transparent"
+                      onMouseEnter={() => setHoveredTrendIdx(i)}
+                    />
+                  </g>
+                );
+              })}
+            </svg>
+
+            {hoveredTrendIdx !== null && alarmTrend[hoveredTrendIdx] && (
+              <div className="absolute top-0 right-2 rounded-lg bg-[#110C2E]/95 border border-[#3B317A] px-2.5 py-1.5 text-[11px] font-mono tabular-nums pointer-events-none shadow-lg">
+                <div className="text-white font-semibold">{alarmTrend[hoveredTrendIdx].date}</div>
+                <div className="text-rose-400">Critical: {alarmTrend[hoveredTrendIdx].critical}</div>
+                <div className="text-fuchsia-300">Major: {alarmTrend[hoveredTrendIdx].major}</div>
+                <div className="text-violet-300">Minor: {alarmTrend[hoveredTrendIdx].minor}</div>
+                <div className="text-amber-300">Warning: {alarmTrend[hoveredTrendIdx].warning}</div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Alarm Detail Modal */}
+      {selectedAlarm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-xl bg-[#181242] border border-[#332A73] shadow-2xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <span className="text-xs font-mono text-violet-300">
+                  {selectedAlarm.level} · {selectedAlarm.deviceType}
+                </span>
+                <h3 className="text-sm font-semibold text-white mt-1">{selectedAlarm.name}</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedAlarm(null)}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-lg bg-[#110C2E] border border-[#2A2260] p-3 space-y-1.5 text-xs">
+              <div className="text-[#9E97C8]">
+                Source: <span className="font-mono text-slate-200">{selectedAlarm.source}</span>
+              </div>
+              <div className="text-[#9E97C8]">
+                Timestamp:{' '}
+                <span className="font-mono text-slate-200 tabular-nums">{selectedAlarm.time}</span>
+              </div>
+              <p className="text-slate-300 pt-1 leading-relaxed">{selectedAlarm.details}</p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              {!selectedAlarm.acknowledged && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAcknowledgeAlarm(selectedAlarm.id);
+                    setSelectedAlarm(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#272063] hover:bg-[#342B80] text-indigo-100 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Acknowledge</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  onClearAlarm(selectedAlarm.id);
+                  setSelectedAlarm(null);
+                }}
+                className="px-3.5 py-2 rounded-lg text-xs font-medium bg-rose-600/80 hover:bg-rose-500 text-white cursor-pointer"
+              >
+                Clear Alarm
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* All Alarms Modal */}
+      {showAllAlarmsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
+          <div className="w-full max-w-4xl rounded-xl bg-[#181242] border border-[#332A73] shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-[#2B2363]">
+              <h3 className="text-base font-semibold text-white">
+                All OLT & ONU Alarms ({alarms.length})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAllAlarmsModal(false)}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 max-h-[70vh] overflow-y-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#2D2468] text-[#B5AFDA]">
+                    <th className="py-2 pr-3">Level</th>
+                    <th className="py-2 pr-3">Alarm Name</th>
+                    <th className="py-2 pr-3">Source</th>
+                    <th className="py-2 pr-3">Time</th>
+                    <th className="py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#251E58]">
+                  {alarms.map((a) => (
+                    <tr key={a.id} className="hover:bg-white/[0.03]">
+                      <td className="py-2.5 pr-3 font-medium text-violet-300">{a.level}</td>
+                      <td className="py-2.5 pr-3 text-white">{a.name}</td>
+                      <td className="py-2.5 pr-3 font-mono text-[#B5AFDA]">{a.source}</td>
+                      <td className="py-2.5 pr-3 font-mono text-[#B5AFDA] tabular-nums">{a.time}</td>
+                      <td className="py-2.5 text-right space-x-2 whitespace-nowrap">
+                        {!a.acknowledged && (
+                          <button
+                            type="button"
+                            onClick={() => onAcknowledgeAlarm(a.id)}
+                            className="text-emerald-300 hover:underline cursor-pointer"
+                          >
+                            Ack
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onClearAlarm(a.id)}
+                          className="text-rose-300 hover:underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});

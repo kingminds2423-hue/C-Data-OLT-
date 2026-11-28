@@ -1,0 +1,407 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated ISP operator profile bound to Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["operator", "admin"], "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "SyncedCustomer": {
+      "title": "SyncedCustomer",
+      "description": "Merged OLT ONU telemetry and ISP billing subscriber record matching sync-bridge schema.",
+      "type": "object",
+      "properties": {
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "mobile": { "type": "string", "maxLength": 40 },
+        "billStatus": { "type": "string", "enum": ["Active", "Due", "Suspended"], "maxLength": 24 },
+        "mac": { "type": "string", "maxLength": 32 },
+        "ponPort": { "type": "string", "maxLength": 24 },
+        "lengthMeter": { "type": "number" },
+        "rxPower": { "type": "string", "maxLength": 32 },
+        "txPower": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["Online", "Offline", "Dying Gasp", "LOS"], "maxLength": 24 },
+        "losReason": { "type": "string", "maxLength": 160 },
+        "packageName": { "type": "string", "maxLength": 100 },
+        "address": { "type": "string", "maxLength": 240 },
+        "areaZone": { "type": "string", "maxLength": 100 },
+        "downMbps": { "type": "number" },
+        "upMbps": { "type": "number" },
+        "monthlyFeeBdt": { "type": "number" },
+        "lastSynced": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "memberId",
+        "name",
+        "mobile",
+        "billStatus",
+        "mac",
+        "ponPort",
+        "lengthMeter",
+        "rxPower",
+        "txPower",
+        "status",
+        "losReason",
+        "lastSynced",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WarmRebootSchedule": {
+      "title": "WarmRebootSchedule",
+      "description": "Recurring off-peak PON warm reboot schedule to clear persistent stuck sessions.",
+      "type": "object",
+      "properties": {
+        "ponPort": { "type": "string", "enum": ["PON1", "PON2", "PON3", "PON4"], "maxLength": 16 },
+        "windowTime": { "type": "string", "minLength": 5, "maxLength": 5 },
+        "recurrence": { "type": "string", "enum": ["daily", "weekly", "custom"], "maxLength": 16 },
+        "weekdays": { "type": "array", "description": "0-6 day indices (max 7)." },
+        "onlyIfStuckSessions": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "lastExecutedAt": { "type": "string", "maxLength": 64 },
+        "note": { "type": "string", "maxLength": 200 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ponPort",
+        "windowTime",
+        "recurrence",
+        "weekdays",
+        "onlyIfStuckSessions",
+        "enabled",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FiberHealthAlert": {
+      "title": "FiberHealthAlert",
+      "description": "Critical fiber attenuation alert generated when ONU Rx power drops >3 dBm within 5 minutes or enters LOS.",
+      "type": "object",
+      "properties": {
+        "onuId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "onuName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "onuMac": { "type": "string", "maxLength": 32 },
+        "ponPort": { "type": "string", "maxLength": 24 },
+        "previousRxDbm": { "type": "number" },
+        "currentRxDbm": { "type": "number" },
+        "dropDbm": { "type": "number" },
+        "distanceMeters": { "type": "number" },
+        "severity": { "type": "string", "enum": ["critical", "warning"], "maxLength": 16 },
+        "acknowledged": { "type": "boolean" },
+        "losReason": { "type": "string", "maxLength": 160 },
+        "detectedAt": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "onuId",
+        "onuName",
+        "onuMac",
+        "ponPort",
+        "previousRxDbm",
+        "currentRxDbm",
+        "dropDbm",
+        "distanceMeters",
+        "severity",
+        "acknowledged",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SpeedTestResult": {
+      "title": "SpeedTestResult",
+      "description": "Recorded subscriber speed test snapshot with ping, jitter, optical Rx/Tx, distance, and LOS status.",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "customerCode": { "type": "string", "maxLength": 64 },
+        "ponPort": { "type": "string", "maxLength": 24 },
+        "mac": { "type": "string", "maxLength": 32 },
+        "pingMs": { "type": "number" },
+        "jitterMs": { "type": "number" },
+        "packetLossPct": { "type": "number" },
+        "downloadMbps": { "type": "number" },
+        "uploadMbps": { "type": "number" },
+        "rxPowerDbm": { "type": "number" },
+        "txPowerDbm": { "type": "number" },
+        "lengthMeters": { "type": "number" },
+        "losStatus": { "type": "string", "maxLength": 40 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "customerId",
+        "customerName",
+        "mac",
+        "pingMs",
+        "jitterMs",
+        "packetLossPct",
+        "downloadMbps",
+        "uploadMbps",
+        "rxPowerDbm",
+        "txPowerDbm",
+        "lengthMeters",
+        "losStatus",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FieldStaffMember": {
+      "title": "FieldStaffMember",
+      "description": "Joined field technician profile and live availability status.",
+      "type": "object",
+      "properties": {
+        "staffId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "phone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "role": { "type": "string", "enum": ["Technician", "Splicer", "Line Man", "Supervisor"], "maxLength": 24 },
+        "areaZone": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["online", "offline"], "maxLength": 16 },
+        "verifiedCount": { "type": "number" },
+        "lastSeenAt": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "staffId",
+        "name",
+        "phone",
+        "role",
+        "areaZone",
+        "status",
+        "verifiedCount",
+        "lastSeenAt",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FieldWorkOrder": {
+      "title": "FieldWorkOrder",
+      "description": "Dispatched field fiber repair ticket with before-fault baseline and post-fix live verification.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "issueType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "priority": { "type": "string", "enum": ["critical", "high", "normal"], "maxLength": 16 },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "in-progress", "verified-resolved", "verification-failed"],
+          "maxLength": 24
+        },
+        "ponPort": { "type": "string", "maxLength": 24 },
+        "onuMac": { "type": "string", "maxLength": 32 },
+        "customerName": { "type": "string", "maxLength": 140 },
+        "customerPhone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 240 },
+        "assignedStaffId": { "type": "string", "maxLength": 128 },
+        "assignedStaffName": { "type": "string", "maxLength": 80 },
+        "fieldNotes": { "type": "string", "maxLength": 1000 },
+        "repairAction": { "type": "string", "maxLength": 140 },
+        "beforeRxDbm": { "type": "number" },
+        "afterRxDbm": { "type": "number" },
+        "verifiedVerdict": { "type": "string", "enum": ["pending", "resolved", "partial-weak", "still-faulty"], "maxLength": 24 },
+        "verifiedAt": { "type": "string", "maxLength": 64 },
+        "checkInLat": { "type": "number" },
+        "checkInLng": { "type": "number" },
+        "checkInAccuracyM": { "type": "number" },
+        "checkedInAt": { "type": "string", "maxLength": 64 },
+        "checkedInBy": { "type": "string", "maxLength": 80 },
+        "checkInCount": { "type": "number" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderId",
+        "title",
+        "issueType",
+        "priority",
+        "status",
+        "address",
+        "fieldNotes",
+        "beforeRxDbm",
+        "verifiedVerdict",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OltBillingMerged": {
+      "title": "OltBillingMerged",
+      "description": "Merged Customer + Billing + SNMP/Telnet OLT status record saved from /api/olt-billing/merged.",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "pppoeUser": { "type": "string", "maxLength": 80 },
+        "oltIp": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "ponPort": { "type": "string", "maxLength": 40 },
+        "onuMac": { "type": "string", "maxLength": 32 },
+        "oltStatus": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "rxPowerDbm": { "type": "number" },
+        "distanceMeters": { "type": "number" },
+        "packageName": { "type": "string", "maxLength": 100 },
+        "dueAmount": { "type": "number" },
+        "billingStatus": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "lastPaidAt": { "type": "string", "maxLength": 64 },
+        "needsAttention": { "type": "boolean" },
+        "syncedAt": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "customerId",
+        "oltIp",
+        "oltStatus",
+        "billingStatus",
+        "dueAmount",
+        "needsAttention",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OltSyncMeta": {
+      "title": "OltSyncMeta",
+      "description": "Metadata snapshot for the latest OLT + Billing merged sync persisted to Firestore.",
+      "type": "object",
+      "properties": {
+        "totalRows": { "type": "integer" },
+        "attentionCount": { "type": "integer" },
+        "mode": { "type": "string", "maxLength": 16 },
+        "oltIp": { "type": "string", "maxLength": 80 },
+        "pollSource": { "type": "string", "maxLength": 32 },
+        "persistedAt": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "totalRows",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceSnapshot": {
+      "title": "WorkspaceSnapshot",
+      "description": "Persisted user OLT & Billing workspace state snapshot used for startup rehydration.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "datasetState": { "type": "string", "enum": ["demo", "custom", "cleared"], "maxLength": 24 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedAtMs": { "type": "number" },
+        "payloadJson": { "type": "string", "maxLength": 950000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "datasetState",
+        "updatedAt",
+        "updatedAtMs",
+        "payloadJson"
+      ]
+    },
+    "WorkspaceChunk": {
+      "title": "WorkspaceChunk",
+      "description": "Sharded workspace chunk storing up to 80 ONU or Customer records for resilient chunked-restore hydration.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "chunkType": { "type": "string", "enum": ["onu", "customer"], "maxLength": 24 },
+        "chunkIndex": { "type": "integer" },
+        "totalChunks": { "type": "integer" },
+        "updatedAtMs": { "type": "number" },
+        "records": { "type": "array", "description": "Bounded list (max 80) of ONU or Customer record maps." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "chunkType",
+        "chunkIndex",
+        "totalChunks",
+        "updatedAtMs",
+        "records",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Operator profile and role metadata restricted to owner or admin."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Server/Console-managed admin role registry; read-only to self, no client writes."
+    },
+    "/synced_customers/{customerId}": {
+      "schema": { "$ref": "#/entities/SyncedCustomer" },
+      "description": "Synced ISP subscribers merged with live OLT ONU telemetry, strictly isolated per ownerUid or admin."
+    },
+    "/warm_reboot_schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/WarmRebootSchedule" },
+      "description": "Recurring off-peak PON warm reboot schedule windows owned by an authenticated operator."
+    },
+    "/fiber_health_alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/FiberHealthAlert" },
+      "description": "Critical fiber Rx power drop (>3 dBm in 5m) and LOS alerts owned by an authenticated operator."
+    },
+    "/speed_test_results/{resultId}": {
+      "schema": { "$ref": "#/entities/SpeedTestResult" },
+      "description": "Historical subscriber speed test measurements linked to optical telemetry."
+    },
+    "/field_staff_members/{staffId}": {
+      "schema": { "$ref": "#/entities/FieldStaffMember" },
+      "description": "Field technicians and splicers joined to the ISP team."
+    },
+    "/field_work_orders/{orderId}": {
+      "schema": { "$ref": "#/entities/FieldWorkOrder" },
+      "description": "Field fiber dispatch work orders with before-fault baseline and post-repair live verification results."
+    },
+    "/olt_billing_merged/{recordId}": {
+      "schema": { "$ref": "#/entities/OltBillingMerged" },
+      "description": "Merged Customer + Billing + OLT telemetry records persisted from /api/olt-billing/merged."
+    },
+    "/olt_sync_meta/{metaId}": {
+      "schema": { "$ref": "#/entities/OltSyncMeta" },
+      "description": "Sync status metadata for merged OLT + Billing Firestore updates."
+    },
+    "/workspace_snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSnapshot" },
+      "description": "User-scoped workspace state snapshots read/restored by /api/workspace/restore."
+    },
+    "/workspace_chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/WorkspaceChunk" },
+      "description": "User-scoped sharded ONU and Customer chunks fetched during chunked-restore hydration."
+    }
+  }
+}

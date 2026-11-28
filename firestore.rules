@@ -1,0 +1,659 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Global Safety Net (Default Deny Catch-All)
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Global Hardened Primitives & Helpers
+    // ===============================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwnerUid(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        (request.auth.token.email == 'kingminds2423@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.role is string && data.role in ['operator', 'admin'] && data.role.size() <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncedCustomer(data) {
+      return data.keys().hasAll([
+        'memberId', 'name', 'mobile', 'billStatus', 'mac', 'ponPort',
+        'lengthMeter', 'rxPower', 'txPower', 'status', 'losReason',
+        'lastSynced', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'memberId', 'name', 'mobile', 'billStatus', 'mac', 'ponPort',
+        'lengthMeter', 'rxPower', 'txPower', 'status', 'losReason',
+        'packageName', 'address', 'areaZone', 'downMbps', 'upMbps',
+        'monthlyFeeBdt', 'lastSynced', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.memberId is string && data.memberId.size() >= 1 && data.memberId.size() <= 64
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+      && data.mobile is string && data.mobile.size() <= 40
+      && data.billStatus is string && data.billStatus in ['Active', 'Due', 'Suspended'] && data.billStatus.size() <= 24
+      && data.mac is string && data.mac.size() <= 32
+      && data.ponPort is string && data.ponPort.size() <= 24
+      && data.lengthMeter is number && data.lengthMeter >= 0 && data.lengthMeter <= 100000
+      && data.rxPower is string && data.rxPower.size() <= 32
+      && data.txPower is string && data.txPower.size() <= 32
+      && data.status is string && data.status in ['Online', 'Offline', 'Dying Gasp', 'LOS'] && data.status.size() <= 24
+      && data.losReason is string && data.losReason.size() <= 160
+      && (!data.keys().hasAny(['packageName']) || (data.packageName is string && data.packageName.size() <= 100))
+      && (!data.keys().hasAny(['address']) || (data.address is string && data.address.size() <= 240))
+      && (!data.keys().hasAny(['areaZone']) || (data.areaZone is string && data.areaZone.size() <= 100))
+      && (!data.keys().hasAny(['downMbps']) || (data.downMbps is number && data.downMbps >= 0 && data.downMbps <= 100000))
+      && (!data.keys().hasAny(['upMbps']) || (data.upMbps is number && data.upMbps >= 0 && data.upMbps <= 100000))
+      && (!data.keys().hasAny(['monthlyFeeBdt']) || (data.monthlyFeeBdt is number && data.monthlyFeeBdt >= 0 && data.monthlyFeeBdt <= 1000000))
+      && data.lastSynced is string && data.lastSynced.size() >= 4 && data.lastSynced.size() <= 64
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidWarmRebootSchedule(data) {
+      return data.keys().hasAll([
+        'ponPort', 'windowTime', 'recurrence', 'weekdays',
+        'onlyIfStuckSessions', 'enabled', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ponPort', 'windowTime', 'recurrence', 'weekdays',
+        'onlyIfStuckSessions', 'enabled', 'lastExecutedAt', 'note',
+        'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.ponPort is string && data.ponPort in ['PON1', 'PON2', 'PON3', 'PON4'] && data.ponPort.size() <= 16
+      && data.windowTime is string && data.windowTime.size() == 5 && data.windowTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+      && data.recurrence is string && data.recurrence in ['daily', 'weekly', 'custom'] && data.recurrence.size() <= 16
+      && data.weekdays is list && data.weekdays.size() <= 7
+      && (data.weekdays.size() == 0 || (data.weekdays[0] is int && data.weekdays[0] >= 0 && data.weekdays[0] <= 6))
+      && data.onlyIfStuckSessions is bool
+      && data.enabled is bool
+      && (!data.keys().hasAny(['lastExecutedAt']) || (data.lastExecutedAt is string && data.lastExecutedAt.size() <= 64))
+      && (!data.keys().hasAny(['note']) || (data.note is string && data.note.size() <= 200))
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidFiberHealthAlert(data) {
+      return data.keys().hasAll([
+        'onuId', 'onuName', 'onuMac', 'ponPort', 'previousRxDbm',
+        'currentRxDbm', 'dropDbm', 'distanceMeters', 'severity',
+        'acknowledged', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'onuId', 'onuName', 'onuMac', 'ponPort', 'previousRxDbm',
+        'currentRxDbm', 'dropDbm', 'distanceMeters', 'severity',
+        'acknowledged', 'losReason', 'detectedAt', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.onuId is string && data.onuId.size() >= 1 && data.onuId.size() <= 128
+      && data.onuName is string && data.onuName.size() >= 1 && data.onuName.size() <= 160
+      && data.onuMac is string && data.onuMac.size() <= 32
+      && data.ponPort is string && data.ponPort.size() <= 24
+      && data.previousRxDbm is number && data.previousRxDbm >= -60 && data.previousRxDbm <= 20
+      && data.currentRxDbm is number && data.currentRxDbm >= -60 && data.currentRxDbm <= 20
+      && data.dropDbm is number && data.dropDbm >= 0 && data.dropDbm <= 80
+      && data.distanceMeters is number && data.distanceMeters >= 0 && data.distanceMeters <= 100000
+      && data.severity is string && data.severity in ['critical', 'warning'] && data.severity.size() <= 16
+      && data.acknowledged is bool
+      && (!data.keys().hasAny(['losReason']) || (data.losReason is string && data.losReason.size() <= 160))
+      && (!data.keys().hasAny(['detectedAt']) || (data.detectedAt is string && data.detectedAt.size() <= 64))
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSpeedTestResult(data) {
+      return data.keys().hasAll([
+        'customerId', 'customerName', 'mac', 'pingMs', 'jitterMs',
+        'packetLossPct', 'downloadMbps', 'uploadMbps', 'rxPowerDbm',
+        'txPowerDbm', 'lengthMeters', 'losStatus', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'customerId', 'customerName', 'customerCode', 'ponPort', 'mac',
+        'pingMs', 'jitterMs', 'packetLossPct', 'downloadMbps', 'uploadMbps',
+        'rxPowerDbm', 'txPowerDbm', 'lengthMeters', 'losStatus',
+        'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128
+      && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 160
+      && (!data.keys().hasAny(['customerCode']) || (data.customerCode is string && data.customerCode.size() <= 64))
+      && (!data.keys().hasAny(['ponPort']) || (data.ponPort is string && data.ponPort.size() <= 24))
+      && data.mac is string && data.mac.size() <= 32
+      && data.pingMs is number && data.pingMs >= 0 && data.pingMs <= 10000
+      && data.jitterMs is number && data.jitterMs >= 0 && data.jitterMs <= 5000
+      && data.packetLossPct is number && data.packetLossPct >= 0 && data.packetLossPct <= 100
+      && data.downloadMbps is number && data.downloadMbps >= 0 && data.downloadMbps <= 100000
+      && data.uploadMbps is number && data.uploadMbps >= 0 && data.uploadMbps <= 100000
+      && data.rxPowerDbm is number && data.rxPowerDbm >= -60 && data.rxPowerDbm <= 20
+      && data.txPowerDbm is number && data.txPowerDbm >= -60 && data.txPowerDbm <= 20
+      && data.lengthMeters is number && data.lengthMeters >= 0 && data.lengthMeters <= 100000
+      && data.losStatus is string && data.losStatus.size() >= 1 && data.losStatus.size() <= 40
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidFieldStaffMember(data) {
+      return data.keys().hasAll([
+        'staffId', 'name', 'phone', 'role', 'areaZone', 'status',
+        'verifiedCount', 'lastSeenAt', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'staffId', 'name', 'phone', 'role', 'areaZone', 'status',
+        'verifiedCount', 'lastSeenAt', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.staffId is string && data.staffId.size() >= 1 && data.staffId.size() <= 128
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+      && data.phone is string && data.phone.size() >= 4 && data.phone.size() <= 32
+      && data.role is string && data.role in ['Technician', 'Splicer', 'Line Man', 'Supervisor'] && data.role.size() <= 24
+      && data.areaZone is string && data.areaZone.size() <= 80
+      && data.status is string && data.status in ['online', 'offline'] && data.status.size() <= 16
+      && data.verifiedCount is number && data.verifiedCount >= 0 && data.verifiedCount <= 100000
+      && data.lastSeenAt is string && data.lastSeenAt.size() >= 4 && data.lastSeenAt.size() <= 64
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidFieldWorkOrder(data) {
+      return data.keys().hasAll([
+        'orderId', 'title', 'issueType', 'priority', 'status', 'address',
+        'fieldNotes', 'beforeRxDbm', 'verifiedVerdict', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'orderId', 'title', 'issueType', 'priority', 'status', 'ponPort',
+        'onuMac', 'customerName', 'customerPhone', 'address', 'assignedStaffId',
+        'assignedStaffName', 'fieldNotes', 'repairAction', 'beforeRxDbm',
+        'afterRxDbm', 'verifiedVerdict', 'verifiedAt',
+        'checkInLat', 'checkInLng', 'checkInAccuracyM', 'checkedInAt', 'checkedInBy', 'checkInCount',
+        'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.orderId is string && data.orderId.size() >= 1 && data.orderId.size() <= 128
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 180
+      && data.issueType is string && data.issueType.size() >= 1 && data.issueType.size() <= 80
+      && data.priority is string && data.priority in ['critical', 'high', 'normal'] && data.priority.size() <= 16
+      && data.status is string && data.status in ['pending', 'in-progress', 'verified-resolved', 'verification-failed'] && data.status.size() <= 24
+      && (!data.keys().hasAny(['ponPort']) || (data.ponPort is string && data.ponPort.size() <= 24))
+      && (!data.keys().hasAny(['onuMac']) || (data.onuMac is string && data.onuMac.size() <= 32))
+      && (!data.keys().hasAny(['customerName']) || (data.customerName is string && data.customerName.size() <= 140))
+      && (!data.keys().hasAny(['customerPhone']) || (data.customerPhone is string && data.customerPhone.size() <= 40))
+      && data.address is string && data.address.size() <= 240
+      && (!data.keys().hasAny(['assignedStaffId']) || (data.assignedStaffId is string && data.assignedStaffId.size() <= 128))
+      && (!data.keys().hasAny(['assignedStaffName']) || (data.assignedStaffName is string && data.assignedStaffName.size() <= 80))
+      && data.fieldNotes is string && data.fieldNotes.size() <= 1000
+      && (!data.keys().hasAny(['repairAction']) || (data.repairAction is string && data.repairAction.size() <= 140))
+      && data.beforeRxDbm is number && data.beforeRxDbm >= -60 && data.beforeRxDbm <= 20
+      && (!data.keys().hasAny(['afterRxDbm']) || (data.afterRxDbm is number && data.afterRxDbm >= -60 && data.afterRxDbm <= 20))
+      && data.verifiedVerdict is string && data.verifiedVerdict in ['pending', 'resolved', 'partial-weak', 'still-faulty'] && data.verifiedVerdict.size() <= 24
+      && (!data.keys().hasAny(['verifiedAt']) || (data.verifiedAt is string && data.verifiedAt.size() <= 64))
+      && (!data.keys().hasAny(['checkInLat']) || (data.checkInLat is number && data.checkInLat >= -90 && data.checkInLat <= 90))
+      && (!data.keys().hasAny(['checkInLng']) || (data.checkInLng is number && data.checkInLng >= -180 && data.checkInLng <= 180))
+      && (!data.keys().hasAny(['checkInAccuracyM']) || (data.checkInAccuracyM is number && data.checkInAccuracyM >= 0 && data.checkInAccuracyM <= 50000))
+      && (!data.keys().hasAny(['checkedInAt']) || (data.checkedInAt is string && data.checkedInAt.size() <= 64))
+      && (!data.keys().hasAny(['checkedInBy']) || (data.checkedInBy is string && data.checkedInBy.size() <= 80))
+      && (!data.keys().hasAny(['checkInCount']) || (data.checkInCount is number && data.checkInCount >= 0 && data.checkInCount <= 1000))
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidOltBillingMerged(data) {
+      return data.keys().hasAll([
+        'customerId', 'oltIp', 'oltStatus', 'billingStatus',
+        'dueAmount', 'needsAttention', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'customerId', 'name', 'phone', 'pppoeUser', 'oltIp',
+        'ponPort', 'onuMac', 'oltStatus', 'rxPowerDbm', 'distanceMeters',
+        'packageName', 'dueAmount', 'billingStatus', 'lastPaidAt',
+        'needsAttention', 'syncedAt', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.customerId is string && data.customerId.size() >= 1 && data.customerId.size() <= 128
+      && (!data.keys().hasAny(['name']) || (data.name is string && data.name.size() <= 160))
+      && (!data.keys().hasAny(['phone']) || (data.phone is string && data.phone.size() <= 40))
+      && (!data.keys().hasAny(['pppoeUser']) || (data.pppoeUser is string && data.pppoeUser.size() <= 80))
+      && data.oltIp is string && data.oltIp.size() >= 1 && data.oltIp.size() <= 80
+      && (!data.keys().hasAny(['ponPort']) || data.ponPort == null || (data.ponPort is string && data.ponPort.size() <= 40))
+      && (!data.keys().hasAny(['onuMac']) || data.onuMac == null || (data.onuMac is string && data.onuMac.size() <= 32))
+      && data.oltStatus is string && data.oltStatus.size() >= 1 && data.oltStatus.size() <= 24
+      && (!data.keys().hasAny(['rxPowerDbm']) || data.rxPowerDbm == null || (data.rxPowerDbm is number && data.rxPowerDbm >= -60 && data.rxPowerDbm <= 20))
+      && (!data.keys().hasAny(['distanceMeters']) || data.distanceMeters == null || (data.distanceMeters is number && data.distanceMeters >= 0 && data.distanceMeters <= 100000))
+      && (!data.keys().hasAny(['packageName']) || (data.packageName is string && data.packageName.size() <= 100))
+      && data.dueAmount is number && data.dueAmount >= 0 && data.dueAmount <= 1000000
+      && data.billingStatus is string && data.billingStatus.size() >= 1 && data.billingStatus.size() <= 24
+      && (!data.keys().hasAny(['lastPaidAt']) || data.lastPaidAt == null || (data.lastPaidAt is string && data.lastPaidAt.size() <= 64))
+      && data.needsAttention is bool
+      && (!data.keys().hasAny(['syncedAt']) || (data.syncedAt is string && data.syncedAt.size() <= 64))
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidOltSyncMeta(data) {
+      return data.keys().hasAll(['totalRows', 'ownerUid', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly([
+        'totalRows', 'attentionCount', 'mode', 'oltIp',
+        'pollSource', 'persistedAt', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.totalRows is int && data.totalRows >= 0 && data.totalRows <= 100000
+      && (!data.keys().hasAny(['attentionCount']) || (data.attentionCount is int && data.attentionCount >= 0 && data.attentionCount <= 100000))
+      && (!data.keys().hasAny(['mode']) || (data.mode is string && data.mode.size() <= 16))
+      && (!data.keys().hasAny(['oltIp']) || (data.oltIp is string && data.oltIp.size() <= 80))
+      && (!data.keys().hasAny(['pollSource']) || (data.pollSource is string && data.pollSource.size() <= 32))
+      && (!data.keys().hasAny(['persistedAt']) || (data.persistedAt is string && data.persistedAt.size() <= 64))
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceSnapshot(data) {
+      return data.keys().hasAll(['ownerUid', 'datasetState', 'updatedAt', 'updatedAtMs', 'payloadJson'])
+        && data.keys().hasOnly(['ownerUid', 'datasetState', 'updatedAt', 'updatedAtMs', 'payloadJson', 'createdAt'])
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerUid == request.auth.uid
+        && data.datasetState is string && data.datasetState in ['demo', 'custom', 'cleared'] && data.datasetState.size() <= 24
+        && data.updatedAt is string && data.updatedAt.size() >= 4 && data.updatedAt.size() <= 64
+        && data.updatedAtMs is number && data.updatedAtMs >= 0
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 950000
+        && (!data.keys().hasAny(['createdAt']) || data.createdAt is timestamp);
+    }
+
+    function isValidWorkspaceChunk(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'chunkType', 'chunkIndex', 'totalChunks',
+        'updatedAtMs', 'records', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerUid', 'chunkType', 'chunkIndex', 'totalChunks',
+        'updatedAtMs', 'records', 'createdAt', 'updatedAt'
+      ])
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.chunkType is string && data.chunkType in ['onu', 'customer'] && data.chunkType.size() <= 24
+      && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex <= 500
+      && data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 500
+      && data.updatedAtMs is number && data.updatedAtMs >= 0
+      && data.records is list && data.records.size() <= 80
+      && (data.records.size() == 0 || data.records[0] is map)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User Profiles (PII Isolated to Owner or Admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwnerUid(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().role == 'operator'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwnerUid(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // 2. Admin Registry (Read self only; write via Firebase Console / Admin SDK only)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isOwnerUid(userId);
+      allow list: if false;
+      allow write: if false;
+    }
+
+    // 3. Synced Customers (Contains mobile/address PII -> Owner or Admin Only)
+    match /synced_customers/{customerId} {
+      allow get: if isSignedIn() && isValidId(customerId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(customerId)
+        && isValidSyncedCustomer(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(customerId)
+        && isValidSyncedCustomer(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'mobile', 'billStatus', 'mac', 'ponPort',
+                'lengthMeter', 'rxPower', 'txPower', 'status', 'losReason',
+                'packageName', 'address', 'areaZone', 'downMbps', 'upMbps',
+                'monthlyFeeBdt', 'lastSynced', 'updatedAt'
+              ])
+            )
+          )
+        );
+      allow delete: if isVerified() && isValidId(customerId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 4. Recurring Warm Reboot Schedules
+    match /warm_reboot_schedules/{scheduleId} {
+      allow get: if isSignedIn() && isValidId(scheduleId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(scheduleId)
+        && isValidWarmRebootSchedule(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(scheduleId)
+        && isValidWarmRebootSchedule(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'ponPort', 'windowTime', 'recurrence', 'weekdays',
+                'onlyIfStuckSessions', 'enabled', 'note', 'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['lastExecutedAt', 'updatedAt'])
+            )
+          )
+        );
+      allow delete: if isVerified() && isValidId(scheduleId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 5. Fiber Health Alerts (Terminal lock once acknowledged unless admin)
+    match /fiber_health_alerts/{alertId} {
+      allow get: if isSignedIn() && isValidId(alertId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(alertId)
+        && isValidFiberHealthAlert(incoming())
+        && incoming().acknowledged == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(alertId)
+        && isValidFiberHealthAlert(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && existing().acknowledged == false
+            && incoming().acknowledged == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['acknowledged', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerified() && isValidId(alertId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 6. Speed Test Results
+    match /speed_test_results/{resultId} {
+      allow get: if isSignedIn() && isValidId(resultId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(resultId)
+        && isValidSpeedTestResult(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(resultId)
+        && isValidSpeedTestResult(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'pingMs', 'jitterMs', 'packetLossPct', 'downloadMbps', 'uploadMbps', 'losStatus', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(resultId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 7. Field Staff Members (Phone/Zone PII Isolated to Owner or Admin)
+    match /field_staff_members/{staffId} {
+      allow get: if isSignedIn() && isValidId(staffId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(staffId)
+        && isValidFieldStaffMember(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(staffId)
+        && isValidFieldStaffMember(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().staffId == existing().staffId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'phone', 'role', 'areaZone', 'status', 'verifiedCount', 'lastSeenAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(staffId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 8. Field Work Orders & Post-Fix Verification Records
+    match /field_work_orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(orderId)
+        && isValidFieldWorkOrder(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(orderId)
+        && isValidFieldWorkOrder(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().orderId == existing().orderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'assignedStaffId', 'assignedStaffName', 'fieldNotes',
+              'repairAction', 'afterRxDbm', 'verifiedVerdict', 'verifiedAt',
+              'checkInLat', 'checkInLng', 'checkInAccuracyM', 'checkedInAt', 'checkedInBy', 'checkInCount',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(orderId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 9. Merged OLT + Billing Records (PII Isolated to Owner or Admin)
+    match /olt_billing_merged/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(recordId)
+        && isValidOltBillingMerged(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(recordId)
+        && isValidOltBillingMerged(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().customerId == existing().customerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'phone', 'pppoeUser', 'oltIp', 'ponPort',
+              'onuMac', 'oltStatus', 'rxPowerDbm', 'distanceMeters',
+              'packageName', 'dueAmount', 'billingStatus', 'lastPaidAt',
+              'needsAttention', 'syncedAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(recordId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 10. OLT + Billing Sync Metadata
+    match /olt_sync_meta/{metaId} {
+      allow get: if isSignedIn() && isValidId(metaId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(metaId)
+        && isValidOltSyncMeta(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(metaId)
+        && isValidOltSyncMeta(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalRows', 'attentionCount', 'mode', 'oltIp',
+              'pollSource', 'persistedAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(metaId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 11. User Workspace State Snapshots (Owner or Admin Only)
+    match /workspace_snapshots/{snapshotId} {
+      allow get: if isSignedIn() && isValidId(snapshotId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(snapshotId)
+        && snapshotId == request.auth.uid
+        && isValidWorkspaceSnapshot(incoming())
+        && (!incoming().keys().hasAny(['createdAt']) || incoming().createdAt == request.time);
+      allow update: if isVerified()
+        && isValidId(snapshotId)
+        && isValidWorkspaceSnapshot(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && (!existing().keys().hasAny(['createdAt']) || incoming().createdAt == existing().createdAt)
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['datasetState', 'updatedAt', 'updatedAtMs', 'payloadJson'])
+          )
+        );
+      allow delete: if isVerified() && isValidId(snapshotId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 12. Sharded Workspace Chunks (ONUs & Customers for Chunked Restore)
+    match /workspace_chunks/{chunkId} {
+      allow get: if isSignedIn() && isValidId(chunkId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(chunkId)
+        && isValidWorkspaceChunk(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(chunkId)
+        && isValidWorkspaceChunk(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().chunkType == existing().chunkType
+        && incoming().chunkIndex == existing().chunkIndex
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalChunks', 'updatedAtMs', 'records', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(chunkId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+  }
+}
