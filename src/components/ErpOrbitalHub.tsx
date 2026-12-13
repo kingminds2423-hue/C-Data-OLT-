@@ -1,362 +1,1845 @@
-import React from 'react';
-import { Activity, Cable, ExternalLink, GitBranch, Globe, Network, RefreshCw, ShieldCheck } from 'lucide-react';
-import { NavTab } from '../types/olt';
-import { ERP_NAV_ITEMS } from '../utils/navItems';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeft,
+  ArrowUpRight,
+  Cable,
+  Check,
+  Cloud,
+  Columns2,
+  Cpu,
+  ExternalLink,
+  GitBranch,
+  Globe,
+  KeyRound,
+  Layers,
+  Link2,
+  Lock,
+  MessageSquare,
+  MessageSquareWarning,
+  Moon,
+  Network,
+  Receipt,
+  RefreshCw,
+  Save,
+  Server,
+  Sliders,
+  Sun,
+  UserCheck,
+  Wrench,
+} from 'lucide-react';
+import {
+  AlarmEntry,
+  AutoSyncConfig,
+  BillingPortalSummary,
+  CustomerProfile,
+  FiberHealthAlert,
+  FieldWorkOrder,
+  NavTab,
+  OltPort,
+  OnuDevice,
+  PonThresholdConfig,
+  PortalPermissionKey,
+  TeamMemberProfile,
+} from '../types/olt';
+import { auditCableInfrastructure } from '../utils/opticalCableAuditEngine';
+import { DEFAULT_PON_THRESHOLDS } from '../utils/ponThresholds';
+import { ERP_NAV_ITEMS, getErpNavLabel } from '../utils/navItems';
+import type { AppSessionState } from '../utils/oltAuth';
+import { canProfileAccessTab } from '../utils/orgProfileStore';
+import type { AppTheme } from '../utils/theme';
+import { PWAInstallButton } from './PWAInstallButton';
+import type { PortalSectionKey } from './SynchronizedPortalsMatrix';
 
 interface ErpOrbitalHubProps {
   mode: 'login' | 'launcher';
   lang: 'en' | 'bn';
+  onToggleLang?: () => void;
+  theme?: AppTheme;
+  onToggleTheme?: () => void;
   selectedTab?: NavTab | null;
   onSelectSystem: (tab: NavTab) => void;
+  hubResetToken?: number;
+  hostname?: string;
+  mgmtIp?: string;
+  model?: string;
+  firmwareVersion?: string;
   oltPortalUrl: string;
   primaryCustomerUrl?: string;
   bandwidthAlertCount?: number;
+  bandwidthAlertTitle?: string;
   pendingFieldTaskCount?: number;
+  pendingAuthorizationCount?: number;
+  onlineOnuCount?: number;
+  totalOnuCount?: number;
+  customerCount?: number;
+  rxTrafficMbps?: number;
+  txTrafficMbps?: number;
+  temperatureC?: number;
+  unsavedChanges?: boolean;
+  onSaveConfig?: () => void;
+  livePolling?: boolean;
+  onToggleLivePolling?: () => void;
+  autoSyncEnabled?: boolean;
+  autoSyncIntervalSec?: number;
+  autoSyncing?: boolean;
+  autoSyncConfig?: AutoSyncConfig;
+  onTriggerSyncNow?: () => void;
+  onOpenSyncModal?: () => void;
+  firebaseUserEmail?: string | null;
+  onSignInFirebase?: () => void;
+  onSignOutFirebase?: () => void;
   onOpenFiberAudit?: () => void;
   onOpenTopologyMap?: () => void;
   onOpenCableRoutes?: () => void;
   onOpenSplitters?: () => void;
-  onOpenSyncModal?: () => void;
+  onOpenDriveBackup?: () => void;
+  onOpenWebLinks?: () => void;
+  onOpenRebootModal?: () => void;
+  authSession?: AppSessionState;
+  onOpenAuthSidebar?: (panel?: 'login' | 'forgot') => void;
+  oltSmsAlertsEnabled?: boolean;
+  oltSmsGatewayConfigured?: boolean;
+  oltSmsGatewayProvider?: string;
+  oltSmsStaffCount?: number;
+  oltSmsUpdating?: boolean;
+  onToggleOltSmsAlerts?: () => void;
   compact?: boolean;
+  ports?: OltPort[];
+  onus?: OnuDevice[];
+  customers?: CustomerProfile[];
+  thresholds?: PonThresholdConfig;
+  billingSummary?: BillingPortalSummary | null;
+  alarms?: AlarmEntry[];
+  fiberHealthAlerts?: FiberHealthAlert[];
+  fieldTasks?: FieldWorkOrder[];
+  onOpenPortalSection?: (section: PortalSectionKey) => void;
+  activeProfile?: TeamMemberProfile;
+  readOnly?: boolean;
 }
+
+const MODULE_DESCRIPTIONS: Record<NavTab, { en: string; bn: string }> = {
+  overview: {
+    en: 'Live OLT chassis health, PON port uplinks, temperature, and quick OLT portal access.',
+    bn: 'লাইভ OLT চ্যাসিস স্ট্যাটাস, PON পোর্ট, তাপমাত্রা ও সরাসরি OLT ওয়েব পোর্টাল।',
+  },
+  customers: {
+    en: 'Synchronized ISP billing portal metrics, active/due accounts, and customer directory.',
+    bn: 'বিলিং পোর্টাল মেট্রিক্স, সক্রিয়/বকেয়া গ্রাহক ও সরাসরি কাস্টমার CRM।',
+  },
+  'cable-auditor': {
+    en: '1490nm OTDR optical fiber attenuation audit, core conflict alerts, and splitter loss budget.',
+    bn: '1490nm অপটিক্যাল ফাইবার লস অডিট, কোর কনফ্লিক্ট ও স্প্লিটার পাওয়ার বাজেট।',
+  },
+  'field-staff': {
+    en: 'Customer complaint queue, field technician dispatches, and live fault alarms.',
+    bn: 'গ্রাহক অভিযোগ, ফিল্ড টেকনিশিয়ান ডিসপ্যাচ ও লাইভ ফল্ট অ্যালার্ম।',
+  },
+  'sfp-telemetry': {
+    en: 'Optical SFP DOM diagnostics: Tx/Rx power (dBm), transceiver temperature, and bias telemetry.',
+    bn: 'অপটিক্যাল SFP Tx/Rx পাওয়ার (dBm), তাপমাত্রা ও আপলিংক ডায়াগনস্টিকস।',
+  },
+  bandwidth: {
+    en: 'Live uplink & PON throughput (Rx/Tx Mbps), traffic alerts, and congestion checks.',
+    bn: 'লাইভ আপলিংক ও PON ব্যান্ডউইথ (Rx/Tx Mbps) এবং ট্রাফিক অ্যালার্ট।',
+  },
+  onu: {
+    en: 'All connected ONUs with online, LOS, dying gasp, optical power, and authorization states.',
+    bn: 'সব ONU ডিভাইস, অনলাইন/LOS অবস্থা, অপটিক্যাল পাওয়ার ও অথোরাইজেশন।',
+  },
+  deployment: {
+    en: 'ONU provisioning, PON topology map, office fiber cable routes, and splitter assignments.',
+    bn: 'নতুন ONU প্রভিশনিং, টপোলজি ম্যাপ, ক্যাবল রুট ও স্প্লিটার ম্যানেজমেন্ট।',
+  },
+  'mac-matching': {
+    en: 'Cross-match OLT ONU MAC/SN records automatically against ISP billing subscribers.',
+    bn: 'OLT ONU MAC/SN-এর সাথে বিলিং গ্রাহকের অটো ম্যাচিং ও অসামঞ্জস্য শনাক্তকরণ।',
+  },
+  'home-systems': {
+    en: 'Manage multiple OLT profiles, gateway endpoints, and live portal credentials.',
+    bn: 'একাধিক OLT প্রোফাইল, গেটওয়ে এন্ডপয়েন্ট ও পোর্টাল সংযোগ ব্যবস্থাপনা।',
+  },
+  configuration: {
+    en: 'Optical dBm thresholds, PON warning rules, and OLT operational preferences.',
+    bn: 'অপটিক্যাল dBm থ্রেশহোল্ড, সতর্কতা সীমা ও OLT কনফিগারেশন।',
+  },
+  statistics: {
+    en: 'Network reliability summaries, optical health trends, and operational alarm logs.',
+    bn: 'নেটওয়ার্ক পারফরম্যান্স রিপোর্ট, অপটিক্যাল হেলথ ও অ্যালার্ম ইতিহাস।',
+  },
+  maintenance: {
+    en: 'Cloud sync diagnostics, Drive backup, Web links, SMS alerts, theme/language, and OLT reboot.',
+    bn: 'ক্লাউড সিঙ্ক, ড্রাইভ ব্যাকআপ, ওয়েব লিংক, অটো SMS, থিম ও OLT রিবুট কন্ট্রোল।',
+  },
+  'ai-intelligence': {
+    en: 'Automated fault correlation, optical degradation diagnostics, and maintenance recommendations.',
+    bn: 'অটোমেটেড ফল্ট বিশ্লেষণ, সিগন্যাল ড্রপ ডায়াগনস্টিকস ও রক্ষণাবেক্ষণ পরামর্শ।',
+  },
+  'my-dashboard': {
+    en: 'Personal operator workspace, assigned field tickets, and active session status.',
+    bn: 'ব্যক্তিগত অপারেটর ড্যাশবোর্ড, নির্ধারিত ফিল্ড টিকেট ও সেশন তথ্য।',
+  },
+  'live-olt': {
+    en: 'Synchronized multi-portal directory: Split view, OLT Web, Billing Web, and network tools.',
+    bn: 'সব পোর্টাল হাব: স্প্লিট ভিউ, OLT ওয়েব, বিলিং ওয়েব ও নেটওয়ার্ক টুলস।',
+  },
+};
 
 export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
   mode,
   lang,
+  onToggleLang,
+  theme = 'dark',
+  onToggleTheme,
   selectedTab = null,
   onSelectSystem,
+  hubResetToken = 0,
+  hostname = 'DIP-OLT-CORE',
+  mgmtIp = '103.158.206.4',
+  model = 'FD1608S-B0',
+  firmwareVersion,
   oltPortalUrl,
   primaryCustomerUrl = 'https://admin.bhola.net/index3.jsp',
   bandwidthAlertCount = 0,
+  bandwidthAlertTitle,
   pendingFieldTaskCount = 0,
+  pendingAuthorizationCount = 0,
+  onlineOnuCount = 0,
+  totalOnuCount = 0,
+  customerCount = 0,
+  rxTrafficMbps = 0,
+  txTrafficMbps = 0,
+  temperatureC,
+  unsavedChanges = false,
+  onSaveConfig,
+  livePolling = true,
+  onToggleLivePolling,
+  autoSyncEnabled = false,
+  autoSyncIntervalSec = 60,
+  autoSyncing = false,
+  autoSyncConfig,
+  onTriggerSyncNow,
+  onOpenSyncModal,
+  firebaseUserEmail,
+  onSignInFirebase,
+  onSignOutFirebase,
   onOpenFiberAudit,
   onOpenTopologyMap,
   onOpenCableRoutes,
   onOpenSplitters,
-  onOpenSyncModal,
+  onOpenDriveBackup,
+  onOpenWebLinks,
+  onOpenRebootModal,
+  authSession,
+  onOpenAuthSidebar,
+  oltSmsAlertsEnabled = false,
+  oltSmsGatewayConfigured = false,
+  oltSmsGatewayProvider = 'generic',
+  oltSmsStaffCount = 0,
+  oltSmsUpdating = false,
+  onToggleOltSmsAlerts,
   compact = false,
+  ports = [],
+  onus = [],
+  customers = [],
+  thresholds = DEFAULT_PON_THRESHOLDS,
+  billingSummary = null,
+  alarms = [],
+  fiberHealthAlerts = [],
+  fieldTasks = [],
+  onOpenPortalSection,
+  activeProfile,
+  readOnly = false,
 }) => {
-  // 12 primary OLT modules arranged around the orbital ring (live-olt is in the portal card below & sidebar)
-  const ringItems = ERP_NAV_ITEMS.filter((item) => item.id !== 'live-olt');
-  const radiusPct = 38.5;
+  const isBn = lang === 'bn';
+  const [focusedTab, setFocusedTab] = useState<NavTab | null>(null);
+  const [hoveredTab, setHoveredTab] = useState<NavTab | null>(null);
+  const [justSaved, setJustSaved] = useState(false);
+
+  // Return to the clean circular ERP ring whenever parent triggers a hub reset
+  useEffect(() => {
+    setFocusedTab(null);
+  }, [hubResetToken]);
+
+  const ringItems = useMemo(
+    () => ERP_NAV_ITEMS.filter((item) => canProfileAccessTab(activeProfile, item.id)),
+    [activeProfile]
+  );
+
+  // Ensure focusedTab stays valid if RBAC profile switches
+  useEffect(() => {
+    if (focusedTab && !ringItems.some((i) => i.id === focusedTab)) {
+      setFocusedTab(null);
+    }
+  }, [focusedTab, ringItems]);
+
+  const canSeePortal = (key: PortalPermissionKey) =>
+    activeProfile?.allowedPortals ? Boolean(activeProfile.allowedPortals[key]) : true;
+  const canViewFinancials =
+    activeProfile?.role === 'admin' ? true : activeProfile?.canViewFinancials ?? true;
+
+  const oltFailed =
+    autoSyncConfig?.lastOltStatus === 'blocked' ||
+    autoSyncConfig?.lastOltStatus === 'auth-error';
+  const billingFailed =
+    autoSyncConfig?.lastBillingStatus === '2fa' ||
+    autoSyncConfig?.lastBillingStatus === 'auth-error';
+  const hasSyncFailure = Boolean(oltFailed || billingFailed || autoSyncConfig?.lastError);
+  const isSyncHealthy = Boolean(autoSyncEnabled && !hasSyncFailure);
+
+  // Live per-module telemetry calculations (computed cleanly only as needed)
+  const billingMetrics = useMemo(() => {
+    let active = 0;
+    let due = 0;
+    let online = 0;
+    for (const c of customers) {
+      if (c.billingStatus === 'Active') active++;
+      else if (c.billingStatus === 'Due') due++;
+      if (c.connectionStatus === 'Online' || (!c.connectionStatus && c.billingStatus === 'Active')) {
+        online++;
+      }
+    }
+    return {
+      total: billingSummary?.totalPortalCustomers ?? customers.length,
+      active: billingSummary?.userStatusActive ?? active,
+      online: billingSummary?.userStatusOnline ?? online,
+      due,
+      collectionToday: billingSummary?.collectionTodayBdt ?? 0,
+      collectionMonth: billingSummary?.collectionMonthBdt ?? 0,
+      openTickets: billingSummary?.openTicketsCount ?? 0,
+    };
+  }, [billingSummary, customers]);
+
+  const oltMetrics = useMemo(() => {
+    const online = onus.filter((o) => o.status === 'Online').length;
+    const los = onus.filter((o) => o.status === 'LOS' || o.status === 'Dying Gasp').length;
+    const offline = onus.filter((o) => o.status === 'Offline').length;
+    const ponPorts = ports.filter((p) => p.group === 'PON');
+    const ponUp = ponPorts.filter((p) => p.status === 'Up').length;
+    return {
+      online,
+      total: onus.length,
+      los,
+      offline,
+      ponUp,
+      ponTotal: ponPorts.length,
+      pendingAuth: pendingAuthorizationCount,
+    };
+  }, [onus, ports, pendingAuthorizationCount]);
+
+  const auditorMetrics = useMemo(() => {
+    const report = auditCableInfrastructure(ports, onus, customers, thresholds, '1490');
+    return {
+      totalLinks: report.kpis.totalLinks,
+      passCount: report.kpis.passCount,
+      warnCount: report.kpis.warnCount,
+      failCount: report.kpis.failCount,
+      conflicts: report.kpis.coreConflictCount,
+      avgExcessLossDb: report.kpis.avgExcessLossDb,
+    };
+  }, [ports, onus, customers, thresholds]);
+
+  const complaintMetrics = useMemo(() => {
+    const openField = fieldTasks.filter(
+      (t) => t.status === 'pending' || t.status === 'in-progress'
+    );
+    const criticalField = openField.filter(
+      (t) => t.priority === 'critical' || t.priority === 'high'
+    );
+    const resolvedField = fieldTasks.filter((t) => t.status === 'verified-resolved').length;
+    const activeAlarms = alarms.filter((a) => !a.acknowledged).length;
+    const activeFiberAlerts = fiberHealthAlerts.filter((a) => !a.acknowledged).length;
+    return {
+      openField,
+      openFieldCount: openField.length,
+      criticalCount: criticalField.length,
+      resolvedCount: resolvedField,
+      activeAlarms,
+      activeFiberAlerts,
+      billingTickets: billingSummary?.openTicketsCount ?? 0,
+    };
+  }, [fieldTasks, alarms, fiberHealthAlerts, billingSummary]);
+
+  const sfpMetrics = useMemo(() => {
+    const sfpPorts = ports.filter(
+      (p) => p.media === 'Fiber' || p.group === 'PON' || p.group === 'GE_SFP' || p.group === 'XGE'
+    );
+    const upCount = sfpPorts.filter((p) => p.status === 'Up').length;
+    const temps = sfpPorts
+      .map((p) => p.temperatureC)
+      .filter((t): t is number => t !== null && Number.isFinite(t));
+    const txValues = sfpPorts
+      .map((p) => p.txPowerDbm)
+      .filter((t): t is number => t !== null && Number.isFinite(t));
+    const maxTemp = temps.length > 0 ? Math.max(...temps) : null;
+    const avgTx =
+      txValues.length > 0
+        ? txValues.reduce((acc, val) => acc + val, 0) / txValues.length
+        : null;
+    const hotOrWarn = sfpPorts.filter(
+      (p) =>
+        (p.temperatureC !== null && p.temperatureC >= 60) ||
+        (p.adminEnabled && p.status !== 'Up')
+    ).length;
+    return {
+      sfpPorts,
+      total: sfpPorts.length,
+      upCount,
+      maxTemp,
+      avgTx,
+      hotOrWarn,
+    };
+  }, [ports]);
+
+  const macMetrics = useMemo(() => {
+    const matched = customers.filter((c) => Boolean(c.linkedOnuId)).length;
+    return {
+      totalCustomers: customers.length,
+      matched,
+      unmatched: Math.max(0, customers.length - matched),
+      totalOnus: onus.length,
+    };
+  }, [customers, onus]);
+
+  const handleSave = () => {
+    if (!onSaveConfig) return;
+    onSaveConfig();
+    setJustSaved(true);
+    setTimeout(() => setJustSaved(false), 1800);
+  };
+
+  const handleNodeTap = (tab: NavTab) => {
+    if (mode === 'login') {
+      onSelectSystem(tab);
+      return;
+    }
+    setFocusedTab(tab);
+  };
+
+  const openPortal = (section: PortalSectionKey) => {
+    if (onOpenPortalSection) {
+      onOpenPortalSection(section);
+    } else {
+      onSelectSystem('live-olt');
+    }
+  };
+
+  const getBadgeForTab = (tab: NavTab): { count: number; tone: 'rose' | 'emerald' | 'amber' } | null => {
+    if (tab === 'bandwidth' && bandwidthAlertCount > 0) {
+      return { count: bandwidthAlertCount, tone: 'rose' };
+    }
+    if (tab === 'field-staff' && pendingFieldTaskCount > 0) {
+      return { count: pendingFieldTaskCount, tone: 'emerald' };
+    }
+    if (tab === 'deployment' && pendingAuthorizationCount > 0) {
+      return { count: pendingAuthorizationCount, tone: 'amber' };
+    }
+    if (tab === 'cable-auditor' && auditorMetrics.failCount > 0) {
+      return { count: auditorMetrics.failCount, tone: 'rose' };
+    }
+    return null;
+  };
+
+  const hoveredItem = hoveredTab ? ringItems.find((i) => i.id === hoveredTab) : null;
+  const focusedItem = focusedTab ? ringItems.find((i) => i.id === focusedTab) || null : null;
+
+  // Radial HUD segmented ticks (inspired by the circular ERP HUD diagram)
+  const hudTicks = useMemo(() => {
+    const count = 60;
+    return Array.from({ length: count }, (_, idx) => {
+      const deg = (idx * 360) / count;
+      const rad = (deg * Math.PI) / 180;
+      const isMajor = idx % 5 === 0;
+      const r1 = isMajor ? 182 : 187;
+      const r2 = 194;
+      return {
+        idx,
+        x1: 200 + r1 * Math.cos(rad),
+        y1: 200 + r1 * Math.sin(rad),
+        x2: 200 + r2 * Math.cos(rad),
+        y2: 200 + r2 * Math.sin(rad),
+        isMajor,
+      };
+    });
+  }, []);
+
+  const radiusPct = 37.5;
+
+  const renderExclusiveDetailPanel = (item: (typeof ringItems)[number]) => {
+    const Icon = item.icon;
+    const desc = MODULE_DESCRIPTIONS[item.id];
+    const title = getErpNavLabel(item.id, lang);
+
+    return (
+      <section
+        aria-label={`${title} focused details`}
+        className="relative z-10 max-w-4xl mx-auto rounded-2xl bg-[#080F1E] border border-sky-500/35 p-4 sm:p-6 space-y-5"
+      >
+        {/* Exclusive Panel Header: Back to ERP Wheel + Open Full Workspace */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setFocusedTab(null)}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{isBn ? 'ERP হাব (সব আইকন)' : 'All ERP Icons'}</span>
+            </button>
+
+            <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/45 flex items-center justify-center shrink-0">
+              <Icon className="w-5 h-5 text-sky-300" />
+            </div>
+
+            <div className="min-w-0">
+              <h2 className="font-display text-base sm:text-lg font-bold text-white truncate">
+                {title}
+              </h2>
+              <p className="text-xs text-slate-400 truncate">
+                {isBn ? desc.bn : desc.en}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onSelectSystem(item.id)}
+            className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors shadow-lg"
+          >
+            <span>{isBn ? 'পুরো মডিউল খুলুন' : 'Open Full Module'}</span>
+            <ArrowUpRight className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* ONLY the selected module's live synchronized details */}
+        {item.id === 'customers' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'সক্রিয় গ্রাহক' : 'Active'}</div>
+                <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                  {billingMetrics.active}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'অনলাইন' : 'Online'}</div>
+                <div className="text-xl font-bold font-mono text-sky-300 tabular-nums mt-1">
+                  {billingMetrics.online}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'বকেয়া / মেয়াদ' : 'Due'}</div>
+                <div className="text-xl font-bold font-mono text-amber-300 tabular-nums mt-1">
+                  {billingMetrics.due}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'মোট পোর্টাল' : 'Total Portal'}</div>
+                <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
+                  {billingMetrics.total}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3">
+              {canViewFinancials ? (
+                <div className="flex flex-wrap items-center gap-6 text-xs font-mono tabular-nums">
+                  <span>
+                    {isBn ? 'আজ আদায়:' : 'Today Collection:'}{' '}
+                    <strong className="text-emerald-300 text-sm">
+                      ৳{billingMetrics.collectionToday.toLocaleString()}
+                    </strong>
+                  </span>
+                  <span>
+                    {isBn ? 'মাসিক আদায়:' : 'Month Collection:'}{' '}
+                    <strong className="text-white text-sm">
+                      ৳{billingMetrics.collectionMonth.toLocaleString()}
+                    </strong>
+                  </span>
+                </div>
+              ) : (
+                <div className="text-xs font-mono text-slate-400">
+                  {isBn ? 'আর্থিক হিসাব অ্যাডমিন কর্তৃক সীমিত' : 'Financial summary restricted by Admin'}
+                </div>
+              )}
+
+              <div className="text-[11px] font-mono text-slate-400 truncate max-w-full">
+                {primaryCustomerUrl}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {canSeePortal('billing') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('billing')}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-sky-500/40 text-sky-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <Globe className="w-4 h-4 text-sky-300" />
+                  <span>{isBn ? 'বিলিং পোর্টাল খুলুন' : 'Open Billing Portal'}</span>
+                </button>
+              )}
+              <a
+                href={primaryCustomerUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold whitespace-nowrap"
+              >
+                <ExternalLink className="w-4 h-4 text-cyan-300" />
+                <span>{isBn ? 'নতুন ট্যাবে পোর্টাল' : 'Open Web in Tab'}</span>
+              </a>
+              {!readOnly && onTriggerSyncNow && (
+                <button
+                  type="button"
+                  onClick={onTriggerSyncNow}
+                  disabled={autoSyncing}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-4 h-4 ${autoSyncing ? 'animate-spin' : ''}`} />
+                  <span>{isBn ? 'বিলিং সিঙ্ক করুন' : 'Sync Billing Now'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {item.id === 'overview' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'অনলাইন ONU' : 'ONUs Online'}</div>
+                <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                  {oltMetrics.online}/{oltMetrics.total}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'PON আপ' : 'PON Ports Up'}</div>
+                <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                  {oltMetrics.ponUp}/{oltMetrics.ponTotal}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'LOS / ফল্ট' : 'LOS / Alert'}</div>
+                <div
+                  className={`text-xl font-bold font-mono tabular-nums mt-1 ${
+                    oltMetrics.los > 0 ? 'text-rose-300' : 'text-slate-200'
+                  }`}
+                >
+                  {oltMetrics.los}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'চ্যাসিস তাপমাত্রা' : 'Chassis Temp'}</div>
+                <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
+                  {typeof temperatureC === 'number' && Number.isFinite(temperatureC)
+                    ? `${temperatureC.toFixed(1)}°C`
+                    : 'Normal'}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-300 tabular-nums">
+              <span>
+                {hostname} · {model} · {mgmtIp}
+                {firmwareVersion ? ` · FW ${firmwareVersion}` : ''}
+              </span>
+              <span className="text-slate-400 truncate max-w-full">{oltPortalUrl}</span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {canSeePortal('olt') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('olt')}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-emerald-500/40 text-emerald-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <Server className="w-4 h-4 text-emerald-300" />
+                  <span>{isBn ? 'OLT কনসোল পোর্টাল' : 'Open OLT Portal'}</span>
+                </button>
+              )}
+              <a
+                href={oltPortalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold whitespace-nowrap"
+              >
+                <ExternalLink className="w-4 h-4 text-cyan-300" />
+                <span>{isBn ? 'নতুন ট্যাবে OLT ওয়েব' : 'Open OLT Web'}</span>
+              </a>
+              {onToggleLivePolling && (
+                <button
+                  type="button"
+                  onClick={onToggleLivePolling}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-sky-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-4 h-4 ${livePolling ? 'animate-spin' : ''}`} style={{ animationDuration: '6s' }} />
+                  <span>{livePolling ? 'Polling: Live' : 'Polling: Paused'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {item.id === 'cable-auditor' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">PASS</div>
+                <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                  {auditorMetrics.passCount}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">WARN</div>
+                <div className="text-xl font-bold font-mono text-amber-300 tabular-nums mt-1">
+                  {auditorMetrics.warnCount}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">FAIL / LOS</div>
+                <div
+                  className={`text-xl font-bold font-mono tabular-nums mt-1 ${
+                    auditorMetrics.failCount > 0 ? 'text-rose-300' : 'text-slate-200'
+                  }`}
+                >
+                  {auditorMetrics.failCount}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'গড় Excess Loss' : 'Avg Excess Loss'}</div>
+                <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                  {auditorMetrics.avgExcessLossDb.toFixed(2)} dB
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-300 tabular-nums">
+              <span>OTDR-5500 · 1490nm · {auditorMetrics.totalLinks} Audited Fiber Drops</span>
+              <span className={auditorMetrics.conflicts > 0 ? 'text-rose-300' : 'text-emerald-300'}>
+                Core Conflicts: {auditorMetrics.conflicts}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {canSeePortal('fiberAuditor') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('auditor')}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-cyan-500/40 text-cyan-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <Activity className="w-4 h-4 text-cyan-300" />
+                  <span>{isBn ? 'লাইভ অডিট ফিড' : 'Live Audit Feed'}</span>
+                </button>
+              )}
+              {onOpenFiberAudit && (
+                <button
+                  type="button"
+                  onClick={onOpenFiberAudit}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <Cable className="w-4 h-4 text-cyan-300" />
+                  <span>{isBn ? 'প্রথম ONU অডিট' : 'Inspect First Fiber'}</span>
+                </button>
+              )}
+              {onOpenCableRoutes && (
+                <button
+                  type="button"
+                  onClick={onOpenCableRoutes}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <Network className="w-4 h-4 text-emerald-300" />
+                  <span>{isBn ? 'ক্যাবল রুট' : 'Cable Routes'}</span>
+                </button>
+              )}
+              {onOpenSplitters && (
+                <button
+                  type="button"
+                  onClick={onOpenSplitters}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <GitBranch className="w-4 h-4 text-cyan-300" />
+                  <span>{isBn ? 'স্প্লিটার' : 'Splitters'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {item.id === 'field-staff' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'ওপেন ফিল্ড টিকেট' : 'Field Open'}</div>
+                <div className="text-xl font-bold font-mono text-amber-300 tabular-nums mt-1">
+                  {complaintMetrics.openFieldCount}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'সক্রিয় অ্যালার্ম' : 'Active Alarms'}</div>
+                <div className="text-xl font-bold font-mono text-rose-300 tabular-nums mt-1">
+                  {complaintMetrics.activeAlarms + complaintMetrics.activeFiberAlerts}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'বিলিং টিকেট' : 'Web Tickets'}</div>
+                <div className="text-xl font-bold font-mono text-sky-300 tabular-nums mt-1">
+                  {complaintMetrics.billingTickets}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'সমাধান হয়েছে' : 'Resolved'}</div>
+                <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                  {complaintMetrics.resolvedCount}
+                </div>
+              </div>
+            </div>
+
+            {complaintMetrics.openField.length > 0 && (
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 divide-y divide-slate-800/80">
+                {complaintMetrics.openField.slice(0, 4).map((task) => (
+                  <div key={task.id} className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white truncate">
+                        {task.customerName || task.title}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 truncate">
+                        {task.issueType || task.priority} · {task.assignedStaffName || 'Unassigned'}
+                      </div>
+                    </div>
+                    <span className="text-[11px] font-mono text-amber-300 uppercase shrink-0">
+                      {task.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {canSeePortal('complaints') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('complaints')}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-amber-500/40 text-amber-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <MessageSquareWarning className="w-4 h-4 text-amber-300" />
+                  <span>{isBn ? 'অভিযোগ কিউ খুলুন' : 'Open Complaint Queue'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {item.id === 'sfp-telemetry' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'সচল SFP' : 'SFP Active'}</div>
+                <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                  {sfpMetrics.upCount}/{sfpMetrics.total}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'গড় Tx পাওয়ার' : 'Avg Tx dBm'}</div>
+                <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                  {sfpMetrics.avgTx !== null ? `${sfpMetrics.avgTx.toFixed(1)} dBm` : '--'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'সর্বোচ্চ তাপমাত্রা' : 'Max Temp'}</div>
+                <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
+                  {sfpMetrics.maxTemp !== null ? `${sfpMetrics.maxTemp.toFixed(0)}°C` : '--'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'সতর্ক পোর্ট' : 'Alert Ports'}</div>
+                <div
+                  className={`text-xl font-bold font-mono tabular-nums mt-1 ${
+                    sfpMetrics.hotOrWarn > 0 ? 'text-amber-300' : 'text-emerald-300'
+                  }`}
+                >
+                  {sfpMetrics.hotOrWarn}
+                </div>
+              </div>
+            </div>
+
+            {sfpMetrics.sfpPorts.length > 0 && (
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 overflow-x-auto">
+                <table className="w-full text-left text-xs font-mono tabular-nums">
+                  <thead className="border-b border-slate-800 text-[11px] text-slate-400">
+                    <tr>
+                      <th className="px-3.5 py-2">Port</th>
+                      <th className="px-3.5 py-2">Status</th>
+                      <th className="px-3.5 py-2 text-right">Tx (dBm)</th>
+                      <th className="px-3.5 py-2 text-right">Rx (dBm)</th>
+                      <th className="px-3.5 py-2 text-right">Temp</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {sfpMetrics.sfpPorts.slice(0, 6).map((port) => (
+                      <tr key={port.id} className="hover:bg-white/[0.02]">
+                        <td className="px-3.5 py-2 text-white font-semibold">{port.id}</td>
+                        <td
+                          className={`px-3.5 py-2 ${
+                            port.status === 'Up' ? 'text-emerald-300' : 'text-slate-400'
+                          }`}
+                        >
+                          {port.status}
+                        </td>
+                        <td className="px-3.5 py-2 text-right text-cyan-300">
+                          {port.txPowerDbm !== null ? port.txPowerDbm.toFixed(2) : '--'}
+                        </td>
+                        <td className="px-3.5 py-2 text-right text-slate-200">
+                          {port.rxPowerDbm !== null ? port.rxPowerDbm.toFixed(2) : '--'}
+                        </td>
+                        <td className="px-3.5 py-2 text-right text-slate-300">
+                          {port.temperatureC !== null ? `${port.temperatureC.toFixed(1)}°C` : '--'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {canSeePortal('sfp') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('sfp')}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-teal-500/40 text-teal-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  <Cpu className="w-4 h-4 text-teal-300" />
+                  <span>{isBn ? 'SFP DOM পোর্টাল' : 'Open SFP Portal'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {item.id === 'bandwidth' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+                <div className="text-[11px] text-slate-400">{isBn ? 'ডাউনলোড (Rx)' : 'Download (Rx)'}</div>
+                <div className="text-2xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                  {rxTrafficMbps.toFixed(1)} Mbps
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+                <div className="text-[11px] text-slate-400">{isBn ? 'আপলোড (Tx)' : 'Upload (Tx)'}</div>
+                <div className="text-2xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                  {txTrafficMbps.toFixed(1)} Mbps
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+                <div className="text-[11px] text-slate-400">{isBn ? 'ব্যান্ডউইথ অ্যালার্ট' : 'Bandwidth Alerts'}</div>
+                <div
+                  className={`text-2xl font-bold font-mono tabular-nums mt-1 ${
+                    bandwidthAlertCount > 0 ? 'text-rose-300' : 'text-slate-200'
+                  }`}
+                >
+                  {bandwidthAlertCount}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {item.id === 'onu' && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+              <div className="text-[11px] text-slate-400">{isBn ? 'মোট ONU' : 'Total ONUs'}</div>
+              <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
+                {oltMetrics.total}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+              <div className="text-[11px] text-slate-400">{isBn ? 'অনলাইন' : 'Online'}</div>
+              <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                {oltMetrics.online}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+              <div className="text-[11px] text-slate-400">LOS / Dying Gasp</div>
+              <div className="text-xl font-bold font-mono text-rose-300 tabular-nums mt-1">
+                {oltMetrics.los}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+              <div className="text-[11px] text-slate-400">{isBn ? 'অফলাইন' : 'Offline'}</div>
+              <div className="text-xl font-bold font-mono text-slate-300 tabular-nums mt-1">
+                {oltMetrics.offline}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {item.id === 'deployment' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'অনুমোদনের অপেক্ষায়' : 'Pending Auth'}</div>
+                <div className="text-xl font-bold font-mono text-amber-300 tabular-nums mt-1">
+                  {pendingAuthorizationCount}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'সচল PON পোর্ট' : 'Active PON'}</div>
+                <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                  {oltMetrics.ponUp}/{oltMetrics.ponTotal}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">{isBn ? 'নিবন্ধিত ONU' : 'Deployed ONUs'}</div>
+                <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                  {oltMetrics.total}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {onOpenTopologyMap && (
+                <button
+                  type="button"
+                  onClick={onOpenTopologyMap}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  <Network className="w-4 h-4 text-sky-300" />
+                  <span>{isBn ? 'টপোলজি ম্যাপ' : 'Topology Map'}</span>
+                </button>
+              )}
+              {onOpenCableRoutes && (
+                <button
+                  type="button"
+                  onClick={onOpenCableRoutes}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  <Cable className="w-4 h-4 text-emerald-300" />
+                  <span>{isBn ? 'ক্যাবল রুট' : 'Cable Routes'}</span>
+                </button>
+              )}
+              {onOpenSplitters && (
+                <button
+                  type="button"
+                  onClick={onOpenSplitters}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                >
+                  <GitBranch className="w-4 h-4 text-cyan-300" />
+                  <span>{isBn ? 'স্প্লিটার তথ্য' : 'Splitters'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {item.id === 'mac-matching' && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'ম্যাচড গ্রাহক' : 'Matched Subscribers'}</div>
+              <div className="text-2xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                {macMetrics.matched}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'আনম্যাচড গ্রাহক' : 'Unmatched'}</div>
+              <div className="text-2xl font-bold font-mono text-amber-300 tabular-nums mt-1">
+                {macMetrics.unmatched}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'মোট ONU / গ্রাহক' : 'ONUs / Customers'}</div>
+              <div className="text-2xl font-bold font-mono text-white tabular-nums mt-1">
+                {macMetrics.totalOnus} / {macMetrics.totalCustomers}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {item.id === 'home-systems' && (
+          <div className="space-y-3">
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 space-y-2 text-xs font-mono">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Primary OLT</span>
+                <span className="text-white">{hostname} ({mgmtIp})</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">OLT Web URL</span>
+                <span className="text-cyan-300 truncate max-w-[320px]">{oltPortalUrl}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Billing Portal</span>
+                <span className="text-emerald-300 truncate max-w-[320px]">{primaryCustomerUrl}</span>
+              </div>
+            </div>
+            {!readOnly && onOpenSyncModal && (
+              <button
+                type="button"
+                onClick={onOpenSyncModal}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-cyan-200 text-xs font-semibold cursor-pointer"
+              >
+                <Sliders className="w-4 h-4" />
+                <span>{isBn ? 'অটো সিঙ্ক সেটআপ' : 'Auto-Sync Setup'}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {item.id === 'configuration' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs font-mono tabular-nums">
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">Default Min Rx</div>
+                <div className="text-lg font-bold text-amber-300 mt-1">
+                  {thresholds.defaultMinRxDbm ?? -27} dBm
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">Default Max Rx</div>
+                <div className="text-lg font-bold text-cyan-300 mt-1">
+                  {thresholds.defaultMaxRxDbm ?? -8} dBm
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">PON Max Bandwidth</div>
+                <div className="text-lg font-bold text-emerald-300 mt-1">
+                  {thresholds.defaultMaxMbps ?? 1000} Mbps
+                </div>
+              </div>
+            </div>
+
+            {!readOnly && onSaveConfig && (
+              <button
+                type="button"
+                onClick={handleSave}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                {justSaved ? <Check className="w-4 h-4" /> : <Save className="w-4 h-4" />}
+                <span>
+                  {justSaved
+                    ? isBn
+                      ? 'কনফিগ সেভ হয়েছে'
+                      : 'Configuration Saved'
+                    : unsavedChanges
+                    ? isBn
+                      ? 'পরিবর্তন সেভ করুন'
+                      : 'Save Changes'
+                    : isBn
+                    ? 'সেভ কনফিগ'
+                    : 'Save Config'}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {item.id === 'statistics' && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+              <div className="text-[11px] text-slate-400">{isBn ? 'সক্রিয় অ্যালার্ম' : 'Open Alarms'}</div>
+              <div className="text-xl font-bold font-mono text-rose-300 tabular-nums mt-1">
+                {complaintMetrics.activeAlarms}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+              <div className="text-[11px] text-slate-400">{isBn ? 'ফাইবার হেলথ সতর্কতা' : 'Fiber Alerts'}</div>
+              <div className="text-xl font-bold font-mono text-amber-300 tabular-nums mt-1">
+                {complaintMetrics.activeFiberAlerts}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+              <div className="text-[11px] text-slate-400">{isBn ? 'অডিট পাস' : 'Audit Pass'}</div>
+              <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                {auditorMetrics.passCount}/{auditorMetrics.totalLinks}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-3.5">
+              <div className="text-[11px] text-slate-400">{isBn ? 'মোট গ্রাহক' : 'Subscribers'}</div>
+              <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
+                {customerCount}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {item.id === 'maintenance' && (
+          <div className="space-y-4">
+            {/* Cloud & Sync Diagnostics */}
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  {hasSyncFailure ? (
+                    <AlertTriangle className="w-4 h-4 text-rose-400" />
+                  ) : (
+                    <Cloud className="w-4 h-4 text-sky-400" />
+                  )}
+                  <span>{isBn ? 'ক্লাউড ও সিঙ্ক স্ট্যাটাস' : 'Cloud & Sync Diagnostics'}</span>
+                </div>
+                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  {isSyncHealthy ? `OK (${autoSyncIntervalSec}s)` : autoSyncing ? 'Syncing...' : 'Ready'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 font-mono text-xs">
+                <div className="flex items-center justify-between rounded-lg bg-[#080F1E] px-3 py-2 border border-slate-800">
+                  <span className="text-slate-400">OLT Sync</span>
+                  <span className={oltFailed ? 'text-rose-300 font-semibold' : 'text-emerald-300 font-semibold'}>
+                    {autoSyncConfig?.lastOltStatus || 'idle'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-[#080F1E] px-3 py-2 border border-slate-800">
+                  <span className="text-slate-400">Billing Sync</span>
+                  <span className={billingFailed ? 'text-rose-300 font-semibold' : 'text-emerald-300 font-semibold'}>
+                    {autoSyncConfig?.lastBillingStatus || 'idle'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!readOnly && onTriggerSyncNow && (
+                  <button
+                    type="button"
+                    onClick={onTriggerSyncNow}
+                    disabled={autoSyncing}
+                    className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${autoSyncing ? 'animate-spin' : ''}`} />
+                    <span>{isBn ? 'সব পোর্টাল সিঙ্ক' : 'Sync All Portals'}</span>
+                  </button>
+                )}
+                {!readOnly && onOpenSyncModal && (
+                  <button
+                    type="button"
+                    onClick={onOpenSyncModal}
+                    className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-cyan-200 text-xs font-semibold cursor-pointer"
+                  >
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>{isBn ? 'সিঙ্ক সেটআপ' : 'Sync Setup'}</span>
+                  </button>
+                )}
+                {!readOnly && onOpenDriveBackup && (
+                  <button
+                    type="button"
+                    onClick={onOpenDriveBackup}
+                    className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-sky-200 text-xs font-semibold cursor-pointer"
+                  >
+                    <Cloud className="w-3.5 h-3.5 text-sky-300" />
+                    <span>{isBn ? 'ড্রাইভ ব্যাকআপ' : 'Drive Backup'}</span>
+                  </button>
+                )}
+                {!readOnly && onOpenWebLinks && (
+                  <button
+                    type="button"
+                    onClick={onOpenWebLinks}
+                    className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+                  >
+                    <Link2 className="w-3.5 h-3.5 text-emerald-300" />
+                    <span>{isBn ? 'ওয়েব লিংক' : 'Web Links'}</span>
+                  </button>
+                )}
+                {(onSignInFirebase || onSignOutFirebase) &&
+                  (firebaseUserEmail ? (
+                    <button
+                      type="button"
+                      onClick={onSignOutFirebase}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-rose-500/40 text-rose-300 text-xs font-medium cursor-pointer"
+                    >
+                      <span>Cloud Sign out ({firebaseUserEmail})</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onSignInFirebase?.()}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span>{isBn ? 'ক্লাউড সিঙ্ক' : 'Cloud Connect'}</span>
+                    </button>
+                  ))}
+              </div>
+            </div>
+
+            {/* Hardware & System Controls */}
+            <div className="flex flex-wrap items-center gap-2">
+              {!readOnly && onSaveConfig && (
+                <button
+                  type="button"
+                  onClick={handleSave}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+                >
+                  {justSaved ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Save className="w-3.5 h-3.5" />}
+                  <span>{justSaved ? (isBn ? 'সেভ হয়েছে' : 'Saved') : isBn ? 'সেভ কনফিগ' : 'Save Config'}</span>
+                </button>
+              )}
+              {onToggleTheme && (
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+                >
+                  {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-amber-400" /> : <Moon className="w-3.5 h-3.5 text-indigo-400" />}
+                  <span>{theme === 'dark' ? (isBn ? 'লাইট থিম' : 'Light') : isBn ? 'ডার্ক থিম' : 'Dark'}</span>
+                </button>
+              )}
+              {onToggleLang && (
+                <button
+                  type="button"
+                  onClick={onToggleLang}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+                >
+                  <Globe className="w-3.5 h-3.5 text-sky-300" />
+                  <span>{lang === 'en' ? 'বাংলা' : 'English'}</span>
+                </button>
+              )}
+              {!readOnly && onToggleOltSmsAlerts && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={oltSmsAlertsEnabled}
+                  disabled={oltSmsUpdating}
+                  onClick={onToggleOltSmsAlerts}
+                  title={
+                    oltSmsGatewayConfigured
+                      ? `Provider: ${oltSmsGatewayProvider} · Recipients: ${oltSmsStaffCount}`
+                      : 'Configure SMS_PROVIDER & SMS_API_KEY in .env Secrets'
+                  }
+                  className={`min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium cursor-pointer ${
+                    oltSmsAlertsEnabled
+                      ? 'bg-emerald-500/20 border-emerald-400/55 text-emerald-200'
+                      : 'bg-[#0F172A] border-slate-700 text-slate-200'
+                  }`}
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>
+                    {isBn ? 'অটো OLT ফল্ট SMS' : 'Auto SMS'}: {oltSmsAlertsEnabled ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              )}
+              {!readOnly && onOpenRebootModal && (
+                <button
+                  type="button"
+                  onClick={onOpenRebootModal}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 text-rose-200 text-xs font-medium cursor-pointer"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  <span>{isBn ? 'রিবুট OLT' : 'Reboot OLT'}</span>
+                </button>
+              )}
+              {!readOnly && onOpenAuthSidebar && (
+                <button
+                  type="button"
+                  onClick={() => onOpenAuthSidebar('forgot')}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-amber-400/35 text-amber-200 text-xs font-medium cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>{isBn ? 'পাসওয়ার্ড রিসেট' : 'Reset Password'}</span>
+                </button>
+              )}
+              <PWAInstallButton variant="compact" />
+            </div>
+          </div>
+        )}
+
+        {item.id === 'live-olt' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+              <button
+                type="button"
+                onClick={() => openPortal('split')}
+                className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+              >
+                <Columns2 className="w-4 h-4 text-sky-300 shrink-0" />
+                <span>{isBn ? 'সার্চ ও স্প্লিট পোর্টাল' : 'Search & Split Portals'}</span>
+              </button>
+              {canSeePortal('olt') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('olt')}
+                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                >
+                  <Server className="w-4 h-4 text-emerald-300 shrink-0" />
+                  <span>{isBn ? 'OLT পোর্টাল' : 'OLT Portal'}</span>
+                </button>
+              )}
+              {canSeePortal('billing') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('billing')}
+                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                >
+                  <Receipt className="w-4 h-4 text-sky-300 shrink-0" />
+                  <span>{isBn ? 'বিলিং পোর্টাল' : 'Billing Portal'}</span>
+                </button>
+              )}
+              {canSeePortal('fiberAuditor') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('auditor')}
+                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                >
+                  <Cable className="w-4 h-4 text-cyan-300 shrink-0" />
+                  <span>{isBn ? 'ফাইবার অডিটর ফিড' : 'Fiber Auditor Feed'}</span>
+                </button>
+              )}
+              {canSeePortal('complaints') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('complaints')}
+                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                >
+                  <MessageSquareWarning className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span>{isBn ? 'কমপ্লেইন কিউ' : 'Complaint Queue'}</span>
+                </button>
+              )}
+              {canSeePortal('sfp') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('sfp')}
+                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                >
+                  <Activity className="w-4 h-4 text-teal-300 shrink-0" />
+                  <span>{isBn ? 'SFP DOM পোর্টাল' : 'SFP DOM Portal'}</span>
+                </button>
+              )}
+              {canSeePortal('otherPortals') && (
+                <button
+                  type="button"
+                  onClick={() => openPortal('other')}
+                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                >
+                  <Layers className="w-4 h-4 text-indigo-300 shrink-0" />
+                  <span>{isBn ? 'অন্যান্য পোর্টাল ডিরেক্টরি' : 'Other Portals Directory'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {item.id === 'ai-intelligence' && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'LOS / সিগন্যাল ফল্ট' : 'LOS & Fiber Alerts'}</div>
+              <div className="text-2xl font-bold font-mono text-rose-300 tabular-nums mt-1">
+                {oltMetrics.los + complaintMetrics.activeFiberAlerts}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'অতিরিক্ত লস লিংক' : 'Excess Loss Links'}</div>
+              <div className="text-2xl font-bold font-mono text-amber-300 tabular-nums mt-1">
+                {auditorMetrics.warnCount + auditorMetrics.failCount}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'সতর্ক SFP পোর্ট' : 'SFP Warnings'}</div>
+              <div className="text-2xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
+                {sfpMetrics.hotOrWarn}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {item.id === 'my-dashboard' && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'অপারেটর' : 'Operator'}</div>
+              <div className="text-base font-bold text-white truncate mt-1">
+                {authSession?.fullName || authSession?.operatorName || activeProfile?.fullName || 'Operator'}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'আমার পেন্ডিং কাজ' : 'Pending Field Tasks'}</div>
+              <div className="text-2xl font-bold font-mono text-amber-300 tabular-nums mt-1">
+                {pendingFieldTaskCount}
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4">
+              <div className="text-[11px] text-slate-400">{isBn ? 'সমাধানকৃত টিকেট' : 'Resolved Tasks'}</div>
+              <div className="text-2xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
+                {complaintMetrics.resolvedCount}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  };
 
   return (
-    <div className="rounded-2xl bg-[#050D24]/95 border border-cyan-500/25 shadow-2xl p-4 sm:p-6 space-y-5 relative overflow-hidden">
-      {/* Subtle radial dot matrix & cyan ambient aura */}
+    <div className="rounded-2xl bg-[#0B1224]/95 border border-slate-800/90 shadow-[0_24px_60px_-15px_rgba(2,6,23,0.75)] p-4 sm:p-6 space-y-5 relative overflow-hidden">
+      {/* Subtle architectural radial glow matching the circular ERP HUD aesthetic */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 opacity-25"
+        className="pointer-events-none absolute inset-0 opacity-[0.12]"
         style={{
-          backgroundImage: 'radial-gradient(rgba(56, 189, 248, 0.35) 1px, transparent 1px)',
-          backgroundSize: '18px 18px',
+          backgroundImage:
+            'linear-gradient(to right, rgba(56, 189, 248, 0.14) 1px, transparent 1px), linear-gradient(to bottom, rgba(56, 189, 248, 0.14) 1px, transparent 1px)',
+          backgroundSize: '36px 36px',
         }}
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(6,182,212,0.16),transparent_62%)]"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_48%,rgba(14,165,233,0.16),transparent_62%)]"
       />
 
-      {/* Top Hub Identity Strip */}
-      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-cyan-500/20 pb-3.5">
+      {/* Compact Top Hub Identity Bar */}
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 pb-3.5">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500/25 to-blue-600/30 border border-cyan-400/50 flex items-center justify-center shrink-0">
-            <svg width="24" height="18" viewBox="0 0 36 26" fill="none" aria-hidden="true">
-              <path
-                d="M14 2L3 13L14 24L18.5 19.5L12 13L18.5 6.5L14 2Z"
-                fill="url(#hub_cdata_orange)"
-              />
-              <path
-                d="M21 5L14 12L21 19L24.5 15.5L21 12L24.5 8.5L21 5Z"
-                fill="#38BDF8"
-              />
-              <defs>
-                <linearGradient id="hub_cdata_orange" x1="3" y1="2" x2="18.5" y2="24" gradientUnits="userSpaceOnUse">
-                  <stop stopColor="#FB923C" />
-                  <stop offset="1" stopColor="#EA580C" />
-                </linearGradient>
-              </defs>
-            </svg>
+          <div className="w-9 h-9 rounded-xl bg-[#0F172A] border border-sky-500/35 flex items-center justify-center shrink-0">
+            <Server className="w-4 h-4 text-sky-300" />
           </div>
           <div className="min-w-0">
-            <h2 className="text-sm sm:text-base font-bold tracking-wide text-white truncate">
-              DIP BHOLA NETWORK · ERP OLT SYSTEM
-            </h2>
-            <p className="text-[11.5px] text-cyan-200/80 truncate">
-              {mode === 'login'
-                ? lang === 'bn'
-                  ? 'যেকোনো সিস্টেম সিলেক্ট করে লগইন করুন — সরাসরি সেই সিস্টেমে প্রবেশ করবে'
-                  : 'Select any OLT module before login or sign in to open the ERP hub'
-                : lang === 'bn'
-                ? 'যেকোনো সিস্টেমে চাপ দিন — শুধু তার ড্যাশবোর্ড ও নিয়ন্ত্রণ চালু হবে'
-                : 'Select any module below to launch its OLT workspace'}
+            <h1 className="font-display text-base sm:text-lg font-bold tracking-tight text-white truncate">
+              ERP OLT System
+            </h1>
+            <p className="text-[11px] font-mono text-slate-400 truncate tabular-nums">
+              {hostname} · {model} · {mgmtIp}
             </p>
           </div>
         </div>
 
-        <div className="text-[11px] font-mono text-cyan-300 flex items-center gap-2 shrink-0">
-          <ShieldCheck className="w-4 h-4 text-emerald-400" />
-          <span>{selectedTab ? `Target: ${selectedTab}` : `${ringItems.length} OLT Modules`}</span>
-        </div>
-      </div>
-
-      {/* Desktop & Tablet Orbital Ring (Zero-Overlap Outer Label Placement) */}
-      <div
-        className={`relative z-10 hidden sm:block mx-auto ${
-          compact ? 'max-w-[540px] h-[440px]' : 'max-w-[660px] h-[510px]'
-        }`}
-      >
-        {/* Concentric Glowing Rings */}
-        <div
-          aria-hidden="true"
-          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[77%] h-[77%] rounded-full border border-cyan-400/20"
-        />
-        <div
-          aria-hidden="true"
-          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[56%] h-[56%] rounded-full border border-dashed border-cyan-300/35 animate-spin"
-          style={{ animationDuration: '55s' }}
-        />
-        <div
-          aria-hidden="true"
-          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[43%] h-[43%] rounded-full border-2 border-dotted border-cyan-400/45"
-        />
-
-        {/* Center ERP OLT SYSTEM Core */}
-        <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-36 h-36 sm:w-40 sm:h-40 rounded-full bg-gradient-to-b from-[#0C214A] to-[#06112B] border-2 border-cyan-400/75 shadow-[0_0_45px_rgba(34,211,238,0.28)] flex flex-col items-center justify-center text-center p-3">
-          <span className="text-[10px] font-mono uppercase tracking-[0.2em] text-cyan-300">
-            CDATA · BHOLA
-          </span>
-          <span className="text-2xl font-extrabold italic tracking-tight text-white leading-tight mt-0.5">
-            ERP
-          </span>
-          <span className="text-[11px] font-bold tracking-[0.14em] text-cyan-300 uppercase">
-            OLT SYSTEM
-          </span>
-          <span className="text-[10px] text-slate-300 mt-1">
-            {mode === 'login'
-              ? lang === 'bn'
-                ? 'লগইন শুরু'
-                : 'Login Ready'
-              : lang === 'bn'
-              ? 'সিস্টেম হাব'
-              : 'System Hub'}
-          </span>
-        </div>
-
-        {/* 12 Orbital System Nodes */}
-        {ringItems.map((item, idx) => {
-          const Icon = item.icon;
-          const angleDeg = -90 + (idx * 360) / ringItems.length;
-          const angleRad = (angleDeg * Math.PI) / 180;
-          const cos = Math.cos(angleRad);
-          const sin = Math.sin(angleRad);
-          const leftPct = 50 + radiusPct * cos;
-          const topPct = 50 + radiusPct * sin;
-
-          const isSelected = selectedTab === item.id;
-          const hasBwAlert = item.id === 'bandwidth' && bandwidthAlertCount > 0;
-          const hasJobs = item.id === 'field-staff' && pendingFieldTaskCount > 0;
-          const label = lang === 'bn' ? item.shortBn : item.shortEn;
-
-          // Smart outer label anchor so text extends outward from ring center with zero collision
-          let labelPositionClass = 'top-full mt-1.5 left-1/2 -translate-x-1/2 text-center';
-          if (sin < -0.75) {
-            labelPositionClass = 'bottom-full mb-1.5 left-1/2 -translate-x-1/2 text-center';
-          } else if (sin > 0.75) {
-            labelPositionClass = 'top-full mt-1.5 left-1/2 -translate-x-1/2 text-center';
-          } else if (cos >= 0.3) {
-            labelPositionClass = 'left-full ml-2 top-1/2 -translate-y-1/2 text-left';
-          } else if (cos <= -0.3) {
-            labelPositionClass = 'right-full mr-2 top-1/2 -translate-y-1/2 text-right';
-          }
-
-          return (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {focusedItem && (
             <button
-              key={item.id}
               type="button"
-              onClick={() => onSelectSystem(item.id)}
-              style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-              className="group absolute -translate-x-1/2 -translate-y-1/2 focus:outline-none cursor-pointer"
+              onClick={() => setFocusedTab(null)}
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-sky-500/45 text-xs font-semibold text-sky-300 cursor-pointer whitespace-nowrap transition-colors"
             >
-              <div
-                className={`relative w-12 h-12 rounded-full flex items-center justify-center border transition-all duration-150 ${
-                  isSelected
-                    ? 'bg-cyan-500 text-[#041026] border-cyan-200 shadow-[0_0_22px_rgba(34,211,238,0.65)] scale-110'
-                    : hasBwAlert
-                    ? 'bg-[#1F1233] text-rose-300 border-rose-400/70 group-hover:scale-110 group-hover:border-rose-300'
-                    : 'bg-[#0B1B3E] text-cyan-200 border-cyan-400/45 shadow-[0_0_16px_rgba(6,182,212,0.18)] group-hover:scale-110 group-hover:border-cyan-300 group-hover:bg-[#10295C] group-hover:text-white'
-                }`}
-              >
-                <Icon className="w-5 h-5" />
-                {hasBwAlert && (
-                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-mono font-bold flex items-center justify-center">
-                    {bandwidthAlertCount}
-                  </span>
-                )}
-                {hasJobs && (
-                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-500 text-white text-[10px] font-mono font-bold flex items-center justify-center">
-                    {pendingFieldTaskCount}
-                  </span>
-                )}
-              </div>
-
-              <span
-                className={`absolute whitespace-nowrap px-2 py-0.5 rounded-md text-[11px] font-semibold border transition-colors ${labelPositionClass} ${
-                  isSelected
-                    ? 'bg-cyan-500/25 border-cyan-300 text-cyan-100'
-                    : 'bg-[#07142E]/95 border-cyan-500/30 text-slate-100 group-hover:border-cyan-300/70 group-hover:text-white'
-                }`}
-              >
-                {label}
-              </span>
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>{isBn ? 'ERP হাব' : 'ERP Wheel'}</span>
             </button>
-          );
-        })}
-      </div>
+          )}
 
-      {/* Mobile Compact Orbital Center + Clean Non-Overlapping Grid (< 640px) */}
-      <div className="relative z-10 sm:hidden space-y-4">
-        <div className="mx-auto w-32 h-32 rounded-full bg-gradient-to-b from-[#0C214A] to-[#06112B] border-2 border-cyan-400/75 shadow-[0_0_32px_rgba(34,211,238,0.28)] flex flex-col items-center justify-center text-center p-2">
-          <span className="text-[9px] font-mono uppercase tracking-[0.18em] text-cyan-300">
-            CDATA
-          </span>
-          <span className="text-xl font-extrabold italic text-white leading-tight">ERP</span>
-          <span className="text-[10px] font-bold tracking-[0.12em] text-cyan-300 uppercase">
-            OLT SYSTEM
-          </span>
-        </div>
+          {mode === 'launcher' && onToggleLivePolling && (
+            <button
+              type="button"
+              onClick={onToggleLivePolling}
+              className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium cursor-pointer whitespace-nowrap transition-colors ${
+                livePolling
+                  ? 'bg-[#0F172A] border-sky-400/40 text-sky-200 hover:bg-slate-800'
+                  : 'bg-[#0B1224] border-slate-700 text-slate-400 hover:text-white'
+              }`}
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${livePolling ? 'animate-spin' : ''}`}
+                style={{ animationDuration: '6s' }}
+              />
+              <span>{livePolling ? 'Live' : 'Paused'}</span>
+            </button>
+          )}
 
-        <div className="grid grid-cols-3 gap-2">
-          {ringItems.map((item) => {
-            const Icon = item.icon;
-            const isSelected = selectedTab === item.id;
-            const hasBwAlert = item.id === 'bandwidth' && bandwidthAlertCount > 0;
-            const label = lang === 'bn' ? item.shortBn : item.shortEn;
-
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onSelectSystem(item.id)}
-                className={`relative rounded-xl border px-2 py-2.5 flex flex-col items-center justify-center gap-1.5 text-center transition-colors cursor-pointer ${
-                  isSelected
-                    ? 'bg-cyan-500/20 border-cyan-300 text-white'
-                    : hasBwAlert
-                    ? 'bg-rose-500/10 border-rose-400/50 text-rose-200'
-                    : 'bg-[#091838]/90 border-cyan-500/30 text-slate-100 hover:border-cyan-300'
-                }`}
-              >
-                <div
-                  className={`w-9 h-9 rounded-full flex items-center justify-center border ${
-                    isSelected
-                      ? 'bg-cyan-500 text-[#041026] border-cyan-200'
-                      : 'bg-[#0E224F] text-cyan-300 border-cyan-400/40'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                </div>
-                <span className="text-[11px] font-medium leading-tight truncate max-w-full">
-                  {label}
-                </span>
-              </button>
-            );
-          })}
+          {onOpenAuthSidebar && (
+            <button
+              type="button"
+              onClick={() => onOpenAuthSidebar('login')}
+              className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                authSession?.unlocked
+                  ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'bg-sky-500/15 border-sky-400/45 text-sky-200 hover:bg-sky-500/25'
+              }`}
+            >
+              {authSession?.unlocked ? (
+                <>
+                  <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{authSession.fullName || authSession.operatorName}</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="w-3.5 h-3.5 text-sky-300" />
+                  <span>{isBn ? 'লগইন' : 'Login'}</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Connected Web Portals & Quick Entry Bar (Matches Screenshot 2 Bottom Strip) */}
-      <div className="relative z-10 rounded-xl bg-[#071430]/95 border border-cyan-500/25 p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center shrink-0">
-              <Globe className="w-4 h-4 text-cyan-300" />
+      {/* EXCLUSIVE VIEW LOGIC:
+          - If a module was tapped in launcher mode -> show ONLY that clicked module's details (hide everything else).
+          - Otherwise -> show ONLY the Circular ERP Hub wheel (clean, uncluttered, no stacked matrices). */}
+      {mode === 'launcher' && focusedItem ? (
+        renderExclusiveDetailPanel(focusedItem)
+      ) : (
+        <div className="relative z-10 space-y-3">
+          {/* Desktop & Tablet Precision Radial ERP Command Wheel */}
+          <div
+            className={`relative hidden sm:block mx-auto ${
+              compact ? 'max-w-[580px] h-[460px]' : 'max-w-[780px] h-[560px]'
+            }`}
+          >
+            {/* Precision Concentric Circular HUD & Segmented Ring (inspired by ERP HUD) */}
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 400 400"
+              className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[78%] h-[78%]"
+            >
+              <defs>
+                <radialGradient id="erpCoreGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="rgba(56, 189, 248, 0.25)" />
+                  <stop offset="65%" stopColor="rgba(14, 165, 233, 0.08)" />
+                  <stop offset="100%" stopColor="rgba(14, 165, 233, 0)" />
+                </radialGradient>
+              </defs>
+
+              <circle cx="200" cy="200" r="196" fill="url(#erpCoreGlow)" />
+              <circle
+                cx="200"
+                cy="200"
+                r="196"
+                fill="none"
+                stroke="rgba(56, 189, 248, 0.2)"
+                strokeWidth="1"
+              />
+              {/* Segmented outer gauge ticks */}
+              {hudTicks.map((t) => (
+                <line
+                  key={t.idx}
+                  x1={t.x1}
+                  y1={t.y1}
+                  x2={t.x2}
+                  y2={t.y2}
+                  stroke={t.isMajor ? 'rgba(56, 189, 248, 0.55)' : 'rgba(56, 189, 248, 0.22)'}
+                  strokeWidth={t.isMajor ? '1.8' : '1'}
+                />
+              ))}
+              {/* Dashed middle orbital ring */}
+              <circle
+                cx="200"
+                cy="200"
+                r="152"
+                fill="none"
+                stroke="rgba(56, 189, 248, 0.34)"
+                strokeWidth="1.2"
+                strokeDasharray="5 6"
+              />
+              {/* Inner glowing ring */}
+              <circle
+                cx="200"
+                cy="200"
+                r="102"
+                fill="none"
+                stroke="rgba(56, 189, 248, 0.48)"
+                strokeWidth="2"
+              />
+              {/* Active spoke line to hovered node */}
+              {ringItems.map((item, idx) => {
+                const angleRad = ((-90 + (idx * 360) / ringItems.length) * Math.PI) / 180;
+                const x1 = 200 + 102 * Math.cos(angleRad);
+                const y1 = 200 + 102 * Math.sin(angleRad);
+                const x2 = 200 + 152 * Math.cos(angleRad);
+                const y2 = 200 + 152 * Math.sin(angleRad);
+                const active = hoveredTab === item.id || selectedTab === item.id;
+                return (
+                  <line
+                    key={item.id}
+                    x1={x1}
+                    y1={y1}
+                    x2={x2}
+                    y2={y2}
+                    stroke={active ? 'rgba(56, 189, 248, 0.85)' : 'rgba(56, 189, 248, 0.16)'}
+                    strokeWidth={active ? '2' : '1'}
+                  />
+                );
+              })}
+            </svg>
+
+            {/* Center Glowing ERP Core */}
+            <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-40 h-40 sm:w-44 sm:h-44 rounded-full bg-gradient-to-b from-[#102042] to-[#070E1E] border-2 border-sky-400/65 shadow-[0_0_55px_rgba(14,165,233,0.28)] flex flex-col items-center justify-center text-center p-4 transition-all">
+              {hoveredItem ? (
+                <>
+                  <span className="text-[10px] font-mono tracking-[0.14em] text-cyan-300 uppercase">
+                    {isBn ? 'খুলতে চাপ দিন' : 'Tap to Open'}
+                  </span>
+                  <span className="font-display text-base font-bold text-white leading-snug mt-1 line-clamp-2">
+                    {getErpNavLabel(hoveredItem.id, lang)}
+                  </span>
+                  <span className="text-[10.5px] text-slate-300 mt-1 line-clamp-2">
+                    {isBn ? MODULE_DESCRIPTIONS[hoveredItem.id].bn : MODULE_DESCRIPTIONS[hoveredItem.id].en}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-[10px] font-mono tracking-[0.18em] text-sky-300 uppercase">
+                    {hostname}
+                  </span>
+                  <span className="font-display text-4xl font-extrabold tracking-tight text-white leading-none mt-1">
+                    ERP
+                  </span>
+                  <span className="text-[11px] font-semibold tracking-[0.12em] text-sky-300 uppercase mt-1">
+                    OLT System
+                  </span>
+                  <span className="text-[10.5px] font-mono text-slate-400 tabular-nums mt-1.5">
+                    {mode === 'login'
+                      ? isBn
+                        ? 'সাইন-ইন প্রস্তুত'
+                        : 'Sign-In Ready'
+                      : `${onlineOnuCount}/${totalOnuCount} ONU · ${customerCount}`}
+                  </span>
+                </>
+              )}
             </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-white">
-                {lang === 'bn' ? 'সংযুক্ত OLT ও কাস্টমার ওয়েব পোর্টাল' : 'Connected OLT & Billing Portals'}
+
+            {/* Radial Module Nodes Around the Ring */}
+            {ringItems.map((item, idx) => {
+              const Icon = item.icon;
+              const angleDeg = -90 + (idx * 360) / ringItems.length;
+              const angleRad = (angleDeg * Math.PI) / 180;
+              const cos = Math.cos(angleRad);
+              const sin = Math.sin(angleRad);
+              const leftPct = 50 + radiusPct * cos;
+              const topPct = 50 + radiusPct * sin;
+
+              const isSelected = mode === 'login' ? selectedTab === item.id : hoveredTab === item.id;
+              const badge = getBadgeForTab(item.id);
+              const label = isBn ? item.shortBn : item.shortEn;
+
+              let labelPositionClass = 'top-full mt-2 left-1/2 -translate-x-1/2 text-center';
+              if (sin < -0.78) {
+                labelPositionClass = 'bottom-full mb-2 left-1/2 -translate-x-1/2 text-center';
+              } else if (sin > 0.78) {
+                labelPositionClass = 'top-full mt-2 left-1/2 -translate-x-1/2 text-center';
+              } else if (cos >= 0.25) {
+                labelPositionClass = 'left-full ml-2.5 top-1/2 -translate-y-1/2 text-left';
+              } else if (cos <= -0.25) {
+                labelPositionClass = 'right-full mr-2.5 top-1/2 -translate-y-1/2 text-right';
+              }
+
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleNodeTap(item.id)}
+                  onMouseEnter={() => setHoveredTab(item.id)}
+                  onMouseLeave={() => setHoveredTab((curr) => (curr === item.id ? null : curr))}
+                  onFocus={() => setHoveredTab(item.id)}
+                  onBlur={() => setHoveredTab((curr) => (curr === item.id ? null : curr))}
+                  title={
+                    item.id === 'bandwidth' && bandwidthAlertCount > 0
+                      ? bandwidthAlertTitle || label
+                      : getErpNavLabel(item.id, lang)
+                  }
+                  style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                  className="group absolute -translate-x-1/2 -translate-y-1/2 focus-visible:outline-none cursor-pointer"
+                >
+                  <div
+                    className={`relative w-12 h-12 rounded-2xl flex items-center justify-center border transition-transform duration-150 ${
+                      isSelected
+                        ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-[0_0_24px_rgba(14,165,233,0.45)] scale-110'
+                        : badge?.tone === 'rose'
+                        ? 'bg-[#1F1226] text-rose-300 border-rose-400/70 group-hover:scale-105 group-hover:border-rose-300'
+                        : 'bg-[#0F172A] text-sky-300 border-slate-700/80 group-hover:scale-105 group-hover:border-sky-400/80 group-hover:bg-[#13203A] group-hover:text-white'
+                    }`}
+                  >
+                    <Icon className="w-5 h-5" />
+                    {badge && (
+                      <span
+                        className={`absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-mono font-bold tabular-nums flex items-center justify-center ${
+                          badge.tone === 'rose'
+                            ? 'bg-rose-500 text-white'
+                            : badge.tone === 'emerald'
+                            ? 'bg-emerald-500 text-white'
+                            : 'bg-amber-500 text-slate-950'
+                        }`}
+                      >
+                        {badge.count}
+                      </span>
+                    )}
+                  </div>
+
+                  <span
+                    className={`absolute whitespace-nowrap px-2.5 py-0.5 rounded-lg text-[11px] font-medium border transition-colors ${labelPositionClass} ${
+                      isSelected
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-100 font-semibold'
+                        : 'bg-[#080F1E]/95 border-slate-800 text-slate-200 group-hover:border-sky-400/60 group-hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Mobile ERP Core + Clean 3-Column Tap Grid (< 640px) */}
+          <div className="sm:hidden space-y-3.5">
+            <div className="rounded-2xl bg-gradient-to-r from-[#0F1B35] to-[#091224] border border-sky-500/40 px-4 py-3.5 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[10px] font-mono tracking-[0.16em] text-sky-300 uppercase">
+                  {hostname}
+                </div>
+                <div className="font-display text-xl font-extrabold tracking-tight text-white mt-0.5">
+                  ERP OLT System
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  {isBn
+                    ? 'যেকোনো আইকনে চাপ দিন — শুধু তার বিস্তারিত দেখাবে'
+                    : 'Tap any module to view only its details'}
+                </div>
               </div>
-              <div className="text-[11px] font-mono text-cyan-300/85 truncate">
-                {oltPortalUrl} · {primaryCustomerUrl}
+              <div className="w-12 h-12 rounded-full bg-sky-500/15 border border-sky-400/55 flex items-center justify-center shrink-0">
+                <span className="font-display text-sm font-extrabold text-sky-300">ERP</span>
               </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              {ringItems.map((item) => {
+                const Icon = item.icon;
+                const isSelected = mode === 'login' && selectedTab === item.id;
+                const badge = getBadgeForTab(item.id);
+                const label = isBn ? item.shortBn : item.shortEn;
+
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleNodeTap(item.id)}
+                    className={`relative min-h-[82px] rounded-2xl border px-2 py-2.5 flex flex-col items-center justify-center gap-1.5 text-center transition-transform duration-150 active:scale-[0.97] cursor-pointer ${
+                      isSelected
+                        ? 'bg-sky-500/20 border-sky-400 text-white'
+                        : badge?.tone === 'rose'
+                        ? 'bg-rose-500/10 border-rose-400/50 text-rose-200'
+                        : 'bg-[#080F1E] border-slate-800 text-slate-200 hover:border-sky-400/60'
+                    }`}
+                  >
+                    {badge && (
+                      <span
+                        className={`absolute top-1.5 right-1.5 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-mono font-bold tabular-nums flex items-center justify-center ${
+                          badge.tone === 'rose'
+                            ? 'bg-rose-500 text-white'
+                            : badge.tone === 'emerald'
+                            ? 'bg-emerald-500 text-white'
+                            : 'bg-amber-500 text-slate-950'
+                        }`}
+                      >
+                        {badge.count}
+                      </span>
+                    )}
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center border ${
+                        isSelected
+                          ? 'bg-sky-500 text-slate-950 border-sky-300'
+                          : 'bg-[#0F1A33] text-sky-300 border-slate-700/80'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                    </div>
+                    <span className="text-[11px] font-medium leading-tight truncate max-w-full">
+                      {label}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onSelectSystem('live-olt')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-[#041026] text-xs font-bold cursor-pointer transition-colors whitespace-nowrap"
-          >
-            <Globe className="w-3.5 h-3.5" />
-            <span>{lang === 'bn' ? 'পোর্টাল খুলুন (OLT + Web)' : 'Open OLT + Web'}</span>
-          </button>
-
-          <a
-            href={primaryCustomerUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E214A] hover:bg-[#142D61] border border-cyan-400/35 text-cyan-100 text-xs font-medium whitespace-nowrap"
-          >
-            <ExternalLink className="w-3.5 h-3.5 text-cyan-300" />
-            <span>{lang === 'bn' ? 'নতুন ট্যাব' : 'New Tab'}</span>
-          </a>
-
-          {onOpenTopologyMap && (
-            <button
-              type="button"
-              onClick={onOpenTopologyMap}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E214A] hover:bg-[#142D61] border border-cyan-400/45 text-cyan-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
-            >
-              <Network className="w-3.5 h-3.5 text-cyan-300" />
-              <span>{lang === 'bn' ? 'টপোলজি ম্যাপ' : 'Topology Map'}</span>
-            </button>
-          )}
-
-          {onOpenCableRoutes && (
-            <button
-              type="button"
-              onClick={onOpenCableRoutes}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E214A] hover:bg-[#142D61] border border-emerald-400/45 text-emerald-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
-            >
-              <Cable className="w-3.5 h-3.5 text-emerald-400" />
-              <span>{lang === 'bn' ? 'অফিস অপটিক্যাল ক্যাবল' : 'Optical Cable Info'}</span>
-            </button>
-          )}
-
-          {onOpenSplitters && (
-            <button
-              type="button"
-              onClick={onOpenSplitters}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E214A] hover:bg-[#142D61] border border-cyan-400/45 text-cyan-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
-            >
-              <GitBranch className="w-3.5 h-3.5 text-cyan-300" />
-              <span>{lang === 'bn' ? 'স্প্লিটার তথ্য (ছবির মতন)' : 'Splitter Info'}</span>
-            </button>
-          )}
-
-          {onOpenFiberAudit && (
-            <button
-              type="button"
-              onClick={onOpenFiberAudit}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E214A] hover:bg-[#142D61] border border-cyan-400/35 text-emerald-200 text-xs font-medium cursor-pointer whitespace-nowrap"
-            >
-              <Activity className="w-3.5 h-3.5 text-emerald-400" />
-              <span>{lang === 'bn' ? 'ফাইবার অডিট' : 'MAC Audit'}</span>
-            </button>
-          )}
-
-          {onOpenSyncModal && (
-            <button
-              type="button"
-              onClick={onOpenSyncModal}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0E214A] hover:bg-[#142D61] border border-cyan-400/35 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap"
-            >
-              <RefreshCw className="w-3.5 h-3.5 text-cyan-300" />
-              <span>{lang === 'bn' ? 'বদলান / সিঙ্ক' : 'Sync Setup'}</span>
-            </button>
+          {mode === 'launcher' && (
+            <p className="hidden sm:block text-center text-xs text-slate-400">
+              {isBn
+                ? 'যেকোনো আইকনের ওপর চাপ দিন — শুধু সেই সেকশনের বিস্তারিত দেখাবে, বাকিগুলো লুকানো থাকবে।'
+                : 'Select any icon on the ERP ring to view only that module’s details.'}
+            </p>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 };

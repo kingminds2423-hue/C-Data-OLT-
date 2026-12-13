@@ -47,6 +47,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   private handleSafeReload = async () => {
     if (this.state.isWakingServer) return;
     this.setState({ isWakingServer: true });
+    let readyToReload = false;
     try {
       for (let i = 0; i < 8; i++) {
         try {
@@ -56,7 +57,19 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
           });
           const ct = (res.headers.get('content-type') || '').toLowerCase();
           if (res.ok && ct.includes('application/json')) {
-            break;
+            const htmlRes = await fetch(`/index.html?__eb=${Date.now()}`, {
+              cache: 'no-store',
+              credentials: 'same-origin',
+            });
+            const html = htmlRes.ok ? await htmlRes.text() : '';
+            if (
+              html.includes('id="root"') &&
+              !html.includes('Please wait while your application starts') &&
+              !html.includes('issue during the build process')
+            ) {
+              readyToReload = true;
+              break;
+            }
           }
         } catch {
           // still waking
@@ -64,7 +77,15 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
         await new Promise((r) => window.setTimeout(r, 1400));
       }
     } finally {
-      window.location.reload();
+      if (readyToReload) {
+        window.location.reload();
+      } else {
+        this.setState({
+          isWakingServer: false,
+          errorMsg:
+            'সার্ভার এখনো স্লিপ মোড থেকে চালু হচ্ছে (অথবা ais-dev লিংকটি AI Studio বন্ধ থাকায় ঘুমিয়ে আছে)। অনুগ্রহ করে Published App লিংক ব্যবহার করুন অথবা একটু পর আবার চেষ্টা করুন।',
+        });
+      }
     }
   };
 

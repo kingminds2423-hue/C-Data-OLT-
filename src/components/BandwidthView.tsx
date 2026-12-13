@@ -7,6 +7,7 @@ import {
   ArrowUp,
   CheckCircle2,
   Cpu,
+  Flame,
   Gauge,
   RefreshCw,
   Sliders,
@@ -17,16 +18,22 @@ import {
   OltPort,
   OltSystemInfo,
   OnuDevice,
+  PonBandwidthPoint,
   PonBandwidthSample,
   PonThresholdConfig,
+  VlanEntry,
 } from '../types/olt';
 import { evaluatePonPort, getEffectivePonThreshold } from '../utils/ponThresholds';
+import { computePortRoadAndReceiveMetrics } from '../utils/ponSfpRoadTelemetry';
 import { analyzeUplinkPort, loadUplinkConfigs } from '../utils/uplinkTelemetry';
+import { VLAN_PALETTE } from '../utils/vlanTrafficExport';
+import { PonBandwidthHeatMap, PonHeatPortItem } from './PonBandwidthHeatMap';
 
 interface BandwidthViewProps {
   systemInfo: OltSystemInfo;
   ports: OltPort[];
   onus: OnuDevice[];
+  vlans?: VlanEntry[];
   ponHistory: PonBandwidthSample[];
   thresholds: PonThresholdConfig;
   oltPortalUrl: string;
@@ -43,6 +50,19 @@ interface ProbeSnapshot {
   error?: string;
 }
 
+interface VlanHoverBreakdownRow {
+  vlanId: number;
+  name: string;
+  type: string;
+  color: string;
+  onlineOnus: number;
+  totalOnus: number;
+  downMbps: number;
+  upMbps: number;
+  totalMbps: number;
+  sharePct: number;
+}
+
 const PON_COLORS: Record<string, string> = {
   PON1: '#38BDF8',
   PON2: '#34D399',
@@ -54,6 +74,7 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
   systemInfo,
   ports,
   onus,
+  vlans = [],
   ponHistory,
   thresholds,
   oltPortalUrl,
@@ -70,17 +91,35 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
 
   const [selectedSeriesScope, setSelectedSeriesScope] = useState<'ALL' | 'COMPARE' | string>('ALL');
   const [metricView, setMetricView] = useState<'both' | 'down' | 'up'>('both');
+  const [viewSection, setViewSection] = useState<'all' | 'heatmap' | 'charts'>('all');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [hoverCoords, setHoverCoords] = useState<{
+    leftPx: number;
+    topPx: number;
+    widthPx: number;
+  } | null>(null);
   const [pingLoading, setPingLoading] = useState(false);
   const [probeResult, setProbeResult] = useState<ProbeSnapshot | null>(null);
   const [showCopperUplinks, setShowCopperUplinks] = useState(false);
+  const [uplinkConfigVersion, setUplinkConfigVersion] = useState(0);
+
+  useEffect(() => {
+    const sync = () => setUplinkConfigVersion((v) => v + 1);
+    window.addEventListener('olt-uplink-config-updated', sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener('olt-uplink-config-updated', sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
 
   const uplinkSummaries = useMemo(() => {
     const cfgs = loadUplinkConfigs();
     return uplinkPorts.map((p) => analyzeUplinkPort(p, probeResult, cfgs[p.id]));
-  }, [uplinkPorts, probeResult]);
+  }, [uplinkPorts, probeResult, uplinkConfigVersion]);
 
   const timeSeriesSvgRef = useRef<SVGSVGElement | null>(null);
+  const chartWrapRef = useRef<HTMLDivElement | null>(null);
   const groupedBarSvgRef = useRef<SVGSVGElement | null>(null);
 
   const runLivePingCheck = useCallback(async () => {
@@ -169,6 +208,12 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
 
       const capMbps = port.speed.includes('2.5G') || port.speed.includes('1.25G/2.5G') ? 2500 : 1250;
       const utilPct = Number(Math.min(100, (evalInfo.aggregateMbps / capMbps) * 100).toFixed(1));
+      const roadMetrics = computePortRoadAndReceiveMetrics(
+        port,
+        portOnus,
+        null,
+        probeResult?.reachable ? probeResult.latencyMs : null
+      );
 
       return {
         port,
@@ -176,6 +221,7 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
         onlineCount: onlineOnus.length,
         totalOnuCount: portOnus.length,
         evalInfo,
+        roadMetrics,
         peakDown,
         peakUp,
         peakTotal,
@@ -190,6 +236,23 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
       };
     });
   }, [ponPorts, onus, thresholds, ponHistory, probeResult]);
+
+  const heatMapItems = useMemo<PonHeatPortItem[]>(
+    () =>
+      ponMetrics.map((m) => ({
+        port: m.port,
+        downMbps: m.evalInfo.downMbps,
+        upMbps: m.evalInfo.upMbps,
+        aggregateMbps: m.evalInfo.aggregateMbps,
+        thresholdMaxMbps: m.evalInfo.threshold.maxMbps,
+        capMbps: m.capMbps,
+        onlineCount: m.onlineCount,
+        totalOnuCount: m.totalOnuCount,
+        mbpsExceeded: m.evalInfo.mbpsExceeded,
+        hasSfpIssue: m.evalInfo.hasSfpIssue,
+      })),
+    [ponMetrics]
+  );
 
   // Total OLT Bandwidth & Aggregate Peak/Average
   const totalOltStats = useMemo(() => {
@@ -262,7 +325,45 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
 
   // Normalized time-series dataset for D3 chart 1
   const chartSeriesData = useMemo(() => {
-    const source =
+    const buildFallbackPerVlan = () => {
+      const perVlanMap: Record<number, PonBandwidthPoint> = {};
+      for (const m of ponMetrics) {
+        const portOnus = onus.filter(
+          (o) => o.ponPortId === m.port.id && o.status === 'Online' && o.active !== false
+        );
+        if (portOnus.length === 0) continue;
+        const buckets = new Map<number, { rawDown: number; rawUp: number; count: number }>();
+        let sumRawDown = 0;
+        let sumRawUp = 0;
+        for (const o of portOnus) {
+          const vid = Number.isFinite(o.vlanId) && o.vlanId > 0 ? Math.round(o.vlanId) : 201;
+          const cur = buckets.get(vid) || { rawDown: 0, rawUp: 0, count: 0 };
+          const rDown = Math.max(0, o.rxMbps || 0);
+          const rUp = Math.max(0, o.txMbps || 0);
+          cur.rawDown += rDown;
+          cur.rawUp += rUp;
+          cur.count += 1;
+          sumRawDown += rDown;
+          sumRawUp += rUp;
+          buckets.set(vid, cur);
+        }
+        for (const [vid, bucket] of buckets.entries()) {
+          const dShare = sumRawDown > 0 ? bucket.rawDown / sumRawDown : bucket.count / portOnus.length;
+          const uShare = sumRawUp > 0 ? bucket.rawUp / sumRawUp : bucket.count / portOnus.length;
+          const prev = perVlanMap[vid] || { downMbps: 0, upMbps: 0, totalMbps: 0 };
+          const nextDown = Number((prev.downMbps + m.evalInfo.downMbps * dShare).toFixed(1));
+          const nextUp = Number((prev.upMbps + m.evalInfo.upMbps * uShare).toFixed(1));
+          perVlanMap[vid] = {
+            downMbps: nextDown,
+            upMbps: nextUp,
+            totalMbps: Number((nextDown + nextUp).toFixed(1)),
+          };
+        }
+      }
+      return perVlanMap;
+    };
+
+    const source: PonBandwidthSample[] =
       ponHistory.length > 0
         ? ponHistory
         : [
@@ -278,6 +379,7 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
                   },
                 ])
               ),
+              perVlan: buildFallbackPerVlan(),
             },
           ];
 
@@ -295,6 +397,23 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
           up: Number(up.toFixed(1)),
           total: Number((down + up).toFixed(1)),
           perPon: sample.perPon,
+          perVlan: sample.perVlan,
+        };
+      }
+      if (selectedSeriesScope === 'COMPARE') {
+        let down = 0;
+        let up = 0;
+        for (const p of ponPorts) {
+          down += sample.perPon[p.id]?.downMbps || 0;
+          up += sample.perPon[p.id]?.upMbps || 0;
+        }
+        return {
+          time: sample.time,
+          down: Number(down.toFixed(1)),
+          up: Number(up.toFixed(1)),
+          total: Number((down + up).toFixed(1)),
+          perPon: sample.perPon,
+          perVlan: sample.perVlan,
         };
       }
       const pt = sample.perPon[selectedSeriesScope] || { downMbps: 0, upMbps: 0, totalMbps: 0 };
@@ -304,9 +423,10 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
         up: Number(pt.upMbps.toFixed(1)),
         total: Number(pt.totalMbps.toFixed(1)),
         perPon: sample.perPon,
+        perVlan: sample.perVlan,
       };
     });
-  }, [ponHistory, ponMetrics, ponPorts, selectedSeriesScope]);
+  }, [ponHistory, ponMetrics, ponPorts, onus, selectedSeriesScope]);
 
   const scopeSummaryStats = useMemo(() => {
     const downs = chartSeriesData.map((d) => d.down);
@@ -544,8 +664,9 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
           .style('font-family', 'JetBrains Mono, monospace')
       );
 
-    // Interactive Hover Line
+    // Interactive Hover Line & Point Markers
     if (hoverIdx !== null && chartSeriesData[hoverIdx]) {
+      const hoveredPt = chartSeriesData[hoverIdx];
       const hx = xScale(hoverIdx);
       g.append('line')
         .attr('x1', hx)
@@ -553,9 +674,75 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
         .attr('y1', 0)
         .attr('y2', innerH)
         .attr('stroke', '#38BDF8')
-        .attr('stroke-width', 1)
+        .attr('stroke-width', 1.2)
         .attr('stroke-dasharray', '3,3');
+
+      if (selectedSeriesScope === 'COMPARE') {
+        for (const port of ponPorts) {
+          const pt = hoveredPt.perPon[port.id];
+          if (!pt) continue;
+          const yVal =
+            metricView === 'down'
+              ? pt.downMbps
+              : metricView === 'up'
+              ? pt.upMbps
+              : pt.totalMbps;
+          g.append('circle')
+            .attr('cx', hx)
+            .attr('cy', yScale(yVal))
+            .attr('r', 4)
+            .attr('fill', PON_COLORS[port.id] || '#38BDF8')
+            .attr('stroke', '#110C2E')
+            .attr('stroke-width', 1.5);
+        }
+      } else {
+        if (metricView === 'both' || metricView === 'down') {
+          g.append('circle')
+            .attr('cx', hx)
+            .attr('cy', yScale(hoveredPt.down))
+            .attr('r', 4.5)
+            .attr('fill', '#A78BFA')
+            .attr('stroke', '#FFFFFF')
+            .attr('stroke-width', 1.5);
+        }
+        if (metricView === 'both' || metricView === 'up') {
+          g.append('circle')
+            .attr('cx', hx)
+            .attr('cy', yScale(hoveredPt.up))
+            .attr('r', 4.5)
+            .attr('fill', '#34D399')
+            .attr('stroke', '#FFFFFF')
+            .attr('stroke-width', 1.5);
+        }
+      }
     }
+
+    const handlePointerHover = (event: MouseEvent | TouchEvent) => {
+      const [mx] = d3.pointer(event);
+      const idx = Math.round(xScale.invert(mx));
+      const clamped = Math.max(0, Math.min(chartSeriesData.length - 1, idx));
+      setHoverIdx(clamped);
+
+      const wrapEl = chartWrapRef.current;
+      if (wrapEl) {
+        const rect = wrapEl.getBoundingClientRect();
+        const wrapW = Math.max(260, rect.width);
+        const wrapH = Math.max(220, rect.height);
+        const touch = 'touches' in event && event.touches.length > 0 ? event.touches[0] : null;
+        const clientX = touch ? touch.clientX : 'clientX' in event ? event.clientX : rect.left;
+        const clientY = touch ? touch.clientY : 'clientY' in event ? event.clientY : rect.top + wrapH / 2;
+        const relX = clientX - rect.left;
+        const relY = clientY - rect.top;
+
+        const tooltipW = Math.min(332, Math.max(230, wrapW - 16));
+        const preferRight = relX + 14 + tooltipW <= wrapW - 8;
+        const rawLeft = preferRight ? relX + 14 : relX - tooltipW - 14;
+        const leftPx = Math.max(8, Math.min(wrapW - tooltipW - 8, rawLeft));
+        const estimatedH = 225;
+        const topPx = Math.max(6, Math.min(Math.max(6, wrapH - estimatedH), relY - 56));
+        setHoverCoords({ leftPx, topPx, widthPx: tooltipW });
+      }
+    };
 
     // Transparent hover overlay
     g.append('rect')
@@ -563,13 +750,13 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
       .attr('height', innerH)
       .attr('fill', 'transparent')
       .style('cursor', 'crosshair')
-      .on('mousemove', (event) => {
-        const [mx] = d3.pointer(event);
-        const idx = Math.round(xScale.invert(mx));
-        const clamped = Math.max(0, Math.min(chartSeriesData.length - 1, idx));
-        setHoverIdx(clamped);
-      })
-      .on('mouseleave', () => setHoverIdx(null));
+      .on('mousemove', handlePointerHover)
+      .on('touchstart', handlePointerHover, { passive: true })
+      .on('touchmove', handlePointerHover, { passive: true })
+      .on('mouseleave', () => {
+        setHoverIdx(null);
+        setHoverCoords(null);
+      });
   }, [chartSeriesData, ponPorts, selectedSeriesScope, metricView, thresholds, hoverIdx]);
 
   // Render D3.js Grouped Bar Chart per PON (Download vs Upload vs Peak vs Limit)
@@ -686,6 +873,198 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
 
   const hoveredSample = hoverIdx !== null ? chartSeriesData[hoverIdx] : null;
 
+  // Build deterministic VLAN metadata & color mapping from configured VLANs + ONUs
+  const vlanMetaIndex = useMemo(() => {
+    const map = new Map<
+      number,
+      {
+        id: number;
+        name: string;
+        type: string;
+        onlineOnus: number;
+        totalOnus: number;
+        portOnlineOnus: Record<string, number>;
+        portTotalOnus: Record<string, number>;
+      }
+    >();
+
+    for (const v of vlans) {
+      map.set(v.id, {
+        id: v.id,
+        name: v.name,
+        type: v.type,
+        onlineOnus: 0,
+        totalOnus: 0,
+        portOnlineOnus: {},
+        portTotalOnus: {},
+      });
+    }
+
+    for (const onu of onus) {
+      const vid = Number.isFinite(onu.vlanId) && onu.vlanId > 0 ? Math.round(onu.vlanId) : 201;
+      const cur = map.get(vid) || {
+        id: vid,
+        name: `VLAN ${vid}`,
+        type: 'Detected',
+        onlineOnus: 0,
+        totalOnus: 0,
+        portOnlineOnus: {},
+        portTotalOnus: {},
+      };
+      cur.totalOnus += 1;
+      cur.portTotalOnus[onu.ponPortId] = (cur.portTotalOnus[onu.ponPortId] || 0) + 1;
+      if (onu.status === 'Online' && onu.active !== false) {
+        cur.onlineOnus += 1;
+        cur.portOnlineOnus[onu.ponPortId] = (cur.portOnlineOnus[onu.ponPortId] || 0) + 1;
+      }
+      map.set(vid, cur);
+    }
+
+    const sortedIds = Array.from(map.keys()).sort((a, b) => a - b);
+    const colorMap = new Map<number, string>();
+    sortedIds.forEach((vid, i) => {
+      colorMap.set(vid, VLAN_PALETTE[i % VLAN_PALETTE.length]);
+    });
+
+    return { map, colorMap };
+  }, [vlans, onus]);
+
+  // Compute detailed per-VLAN traffic breakdown for the currently hovered timestamp & chart scope
+  const hoveredVlanBreakdown = useMemo<{
+    rows: VlanHoverBreakdownRow[];
+    totalDownMbps: number;
+    totalUpMbps: number;
+    totalMbps: number;
+  } | null>(() => {
+    if (!hoveredSample) return null;
+
+    const totalsByVlan = new Map<number, { down: number; up: number }>();
+
+    const distributePortTrafficByVlan = (portId: string, downMbps: number, upMbps: number) => {
+      if (downMbps <= 0 && upMbps <= 0) return;
+      const portOnus = onus.filter(
+        (o) => o.ponPortId === portId && o.status === 'Online' && o.active !== false
+      );
+      if (portOnus.length === 0) {
+        const portObj = ponPorts.find((p) => p.id === portId);
+        const fallbackVid = portObj && portObj.pvid > 1 ? portObj.pvid : 201;
+        const cur = totalsByVlan.get(fallbackVid) || { down: 0, up: 0 };
+        cur.down += downMbps;
+        cur.up += upMbps;
+        totalsByVlan.set(fallbackVid, cur);
+        return;
+      }
+
+      const buckets = new Map<number, { rawDown: number; rawUp: number; count: number }>();
+      let sumRawDown = 0;
+      let sumRawUp = 0;
+      for (const o of portOnus) {
+        const vid = Number.isFinite(o.vlanId) && o.vlanId > 0 ? Math.round(o.vlanId) : 201;
+        const cur = buckets.get(vid) || { rawDown: 0, rawUp: 0, count: 0 };
+        const rDown = Math.max(0, o.rxMbps || 0);
+        const rUp = Math.max(0, o.txMbps || 0);
+        cur.rawDown += rDown;
+        cur.rawUp += rUp;
+        cur.count += 1;
+        sumRawDown += rDown;
+        sumRawUp += rUp;
+        buckets.set(vid, cur);
+      }
+
+      for (const [vid, bucket] of buckets.entries()) {
+        const dShare = sumRawDown > 0 ? bucket.rawDown / sumRawDown : bucket.count / portOnus.length;
+        const uShare = sumRawUp > 0 ? bucket.rawUp / sumRawUp : bucket.count / portOnus.length;
+        const cur = totalsByVlan.get(vid) || { down: 0, up: 0 };
+        cur.down += downMbps * dShare;
+        cur.up += upMbps * uShare;
+        totalsByVlan.set(vid, cur);
+      }
+    };
+
+    const isAllScope = selectedSeriesScope === 'ALL' || selectedSeriesScope === 'COMPARE';
+    if (isAllScope) {
+      const recordedPerVlan = hoveredSample.perVlan;
+      const recordedEntries = recordedPerVlan ? Object.entries(recordedPerVlan) : [];
+      if (recordedEntries.length > 0) {
+        for (const [vidStr, pt] of recordedEntries) {
+          const vid = Number(vidStr);
+          if (!Number.isFinite(vid) || !pt) continue;
+          totalsByVlan.set(vid, {
+            down: Math.max(0, pt.downMbps || 0),
+            up: Math.max(0, pt.upMbps || 0),
+          });
+        }
+      } else {
+        for (const port of ponPorts) {
+          const pt = hoveredSample.perPon[port.id];
+          if (pt) {
+            distributePortTrafficByVlan(port.id, pt.downMbps || 0, pt.upMbps || 0);
+          }
+        }
+      }
+    } else {
+      const pt = hoveredSample.perPon[selectedSeriesScope];
+      if (pt) {
+        distributePortTrafficByVlan(selectedSeriesScope, pt.downMbps || 0, pt.upMbps || 0);
+      }
+    }
+
+    let sumDown = 0;
+    let sumUp = 0;
+    for (const val of totalsByVlan.values()) {
+      sumDown += val.down;
+      sumUp += val.up;
+    }
+
+    const totalDownMbps = Number(sumDown.toFixed(1));
+    const totalUpMbps = Number(sumUp.toFixed(1));
+    const totalMbps = Number((sumDown + sumUp).toFixed(1));
+    const activeTotalForShare =
+      metricView === 'down' ? sumDown : metricView === 'up' ? sumUp : sumDown + sumUp;
+
+    const rows: VlanHoverBreakdownRow[] = Array.from(totalsByVlan.entries())
+      .map(([vid, val], idx) => {
+        const meta = vlanMetaIndex.map.get(vid);
+        const down = Number(val.down.toFixed(1));
+        const up = Number(val.up.toFixed(1));
+        const total = Number((val.down + val.up).toFixed(1));
+        const metricValue =
+          metricView === 'down' ? val.down : metricView === 'up' ? val.up : val.down + val.up;
+        const sharePct =
+          activeTotalForShare > 0
+            ? Number(((metricValue / activeTotalForShare) * 100).toFixed(1))
+            : 0;
+        const onlineCount = isAllScope
+          ? meta?.onlineOnus ?? 0
+          : meta?.portOnlineOnus[selectedSeriesScope] ?? 0;
+        const totalCount = isAllScope
+          ? meta?.totalOnus ?? 0
+          : meta?.portTotalOnus[selectedSeriesScope] ?? 0;
+        return {
+          vlanId: vid,
+          name: meta?.name || `VLAN ${vid}`,
+          type: meta?.type || 'Service',
+          color: vlanMetaIndex.colorMap.get(vid) || VLAN_PALETTE[idx % VLAN_PALETTE.length],
+          onlineOnus: onlineCount,
+          totalOnus: totalCount,
+          downMbps: down,
+          upMbps: up,
+          totalMbps: total,
+          sharePct,
+        };
+      })
+      .filter((r) => r.totalMbps > 0 || r.onlineOnus > 0)
+      .sort((a, b) => {
+        const av =
+          metricView === 'down' ? a.downMbps : metricView === 'up' ? a.upMbps : a.totalMbps;
+        const bv =
+          metricView === 'down' ? b.downMbps : metricView === 'up' ? b.upMbps : b.totalMbps;
+        return bv - av;
+      });
+
+    return { rows, totalDownMbps, totalUpMbps, totalMbps };
+  }, [hoveredSample, selectedSeriesScope, metricView, onus, ponPorts, vlanMetaIndex]);
+
   return (
     <div className="space-y-4">
       {/* Header Banner */}
@@ -703,11 +1082,47 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div
+            role="group"
+            aria-label="Bandwidth section view"
+            className="flex items-center gap-1 p-1 rounded-lg bg-[#110C2E] border border-[#2C2366]"
+          >
+            <button
+              type="button"
+              onClick={() => setViewSection('all')}
+              className={`px-2.5 py-1.5 rounded-md font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                viewSection === 'all' ? 'bg-violet-600 text-white' : 'text-[#A69FD1] hover:text-white'
+              }`}
+            >
+              Heat Map + Charts
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewSection('heatmap')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                viewSection === 'heatmap'
+                  ? 'bg-amber-600 text-white'
+                  : 'text-amber-300 hover:text-white'
+              }`}
+            >
+              <Flame className="w-3.5 h-3.5" />
+              <span>Heat Map</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewSection('charts')}
+              className={`px-2.5 py-1.5 rounded-md font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                viewSection === 'charts' ? 'bg-violet-600 text-white' : 'text-[#A69FD1] hover:text-white'
+              }`}
+            >
+              Charts &amp; Tables
+            </button>
+          </div>
           <button
             type="button"
             onClick={runLivePingCheck}
             disabled={pingLoading}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-55 text-white font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-55 text-white font-semibold whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${pingLoading ? 'animate-spin' : ''}`} />
             <span>{pingLoading ? 'Testing Ping...' : 'Ping Test OLT & PONs'}</span>
@@ -715,7 +1130,7 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
           <button
             type="button"
             onClick={onOpenThresholdSettings}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#251E5D] hover:bg-[#31287A] text-violet-200 border border-[#3E3394] font-medium cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#251E5D] hover:bg-[#31287A] text-violet-200 border border-[#3E3394] font-medium whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Sliders className="w-3.5 h-3.5" />
             <span>Configure dBm & Mbps Thresholds</span>
@@ -804,7 +1219,20 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
         </div>
       </div>
 
+      {/* Real-Time PON Port Bandwidth Threshold Heat Map */}
+      {viewSection !== 'charts' && (
+        <PonBandwidthHeatMap
+          items={heatMapItems}
+          ponHistory={ponHistory}
+          onSelectPort={onSelectPort}
+          onNavigateToOnuPon={onNavigateToOnuPon}
+          onOpenThresholdSettings={onOpenThresholdSettings}
+        />
+      )}
+
       {/* D3.js Visualizations Grid: Real-Time Ingress/Egress + PON Comparison */}
+      {viewSection !== 'heatmap' && (
+      <>
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         {/* Left 8 cols: D3.js Real-time Ingress/Egress Line Chart */}
         <div className="xl:col-span-8 rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
@@ -877,39 +1305,181 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
           </div>
 
           <div className="relative rounded-xl bg-[#110C2E] border border-[#28205C] p-3">
-            {hoveredSample && (
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono bg-[#181242] border border-cyan-500/35 rounded-lg px-3 py-1.5 tabular-nums">
-                <span className="text-cyan-300 font-semibold">Time: {hoveredSample.time}</span>
-                {selectedSeriesScope === 'COMPARE' ? (
-                  <div className="flex flex-wrap items-center gap-3">
-                    {ponPorts.map((p) => {
-                      const pt = hoveredSample.perPon[p.id];
-                      return (
-                        <span key={p.id} style={{ color: PON_COLORS[p.id] || '#fff' }}>
-                          {p.id}: {pt ? pt.totalMbps.toFixed(1) : '0'}M (↓{pt?.downMbps.toFixed(0) || 0} ↑
-                          {pt?.upMbps.toFixed(0) || 0})
-                        </span>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-4">
-                    <span className="text-violet-300">Download: {hoveredSample.down} Mbps</span>
-                    <span className="text-emerald-300">Upload: {hoveredSample.up} Mbps</span>
-                    <span className="text-white font-semibold">Total: {hoveredSample.total} Mbps</span>
-                  </div>
-                )}
-              </div>
-            )}
+            {/* Fixed-height hover telemetry summary strip (prevents chart layout jump) */}
+            <div className="mb-2 min-h-[34px] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono bg-[#181242] border border-[#2C2366] rounded-lg px-3 py-1.5 tabular-nums">
+              {hoveredSample ? (
+                <>
+                  <span className="text-cyan-300 font-semibold">
+                    Time: {hoveredSample.time} ·{' '}
+                    {selectedSeriesScope === 'ALL'
+                      ? 'All OLT'
+                      : selectedSeriesScope === 'COMPARE'
+                      ? 'Compare 4 PON'
+                      : selectedSeriesScope}
+                  </span>
+                  {selectedSeriesScope === 'COMPARE' ? (
+                    <div className="flex flex-wrap items-center gap-3">
+                      {ponPorts.map((p) => {
+                        const pt = hoveredSample.perPon[p.id];
+                        return (
+                          <span key={p.id} style={{ color: PON_COLORS[p.id] || '#fff' }}>
+                            {p.id}: {pt ? pt.totalMbps.toFixed(1) : '0'}M (↓{pt?.downMbps.toFixed(0) || 0} ↑
+                            {pt?.upMbps.toFixed(0) || 0})
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-4">
+                      <span className="text-violet-300">Download: {hoveredSample.down} Mbps</span>
+                      <span className="text-emerald-300">Upload: {hoveredSample.up} Mbps</span>
+                      <span className="text-white font-semibold">Total: {hoveredSample.total} Mbps</span>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <span className="text-[#8D85BA]">
+                  Hover or drag across the chart to inspect real-time per-VLAN traffic breakdown
+                </span>
+              )}
+            </div>
 
-            <div className="w-full overflow-x-auto">
-              <svg
-                ref={timeSeriesSvgRef}
-                viewBox="0 0 820 270"
-                className="w-full min-w-[560px] h-[250px]"
-                role="img"
-                aria-label="D3.js real-time ingress and egress bandwidth chart"
-              />
+            <div ref={chartWrapRef} className="relative w-full">
+              <div className="w-full overflow-x-auto">
+                <svg
+                  ref={timeSeriesSvgRef}
+                  viewBox="0 0 820 270"
+                  className="w-full min-w-[560px] h-[250px]"
+                  role="img"
+                  aria-label="D3.js real-time ingress and egress bandwidth chart"
+                />
+              </div>
+
+              {/* Real-Time Floating Per-VLAN Breakdown Tooltip */}
+              {hoveredSample && hoverCoords && hoveredVlanBreakdown && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  style={{
+                    left: `${hoverCoords.leftPx}px`,
+                    top: `${hoverCoords.topPx}px`,
+                    width: `${hoverCoords.widthPx}px`,
+                  }}
+                  className="pointer-events-none absolute z-30 rounded-xl bg-[#0B0822]/95 backdrop-blur-md border border-cyan-400/45 shadow-2xl shadow-black/70 p-3 text-[11px] text-slate-200"
+                >
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#28205C]">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0" />
+                      <span className="font-mono font-semibold text-cyan-300 tabular-nums">
+                        {hoveredSample.time}
+                      </span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#1D164A] text-violet-200 border border-[#342B75] truncate">
+                        {selectedSeriesScope === 'ALL'
+                          ? 'All OLT'
+                          : selectedSeriesScope === 'COMPARE'
+                          ? '4-PON Compare'
+                          : selectedSeriesScope}
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold text-white tabular-nums shrink-0">
+                      {hoveredSample.total} Mbps
+                    </span>
+                  </div>
+
+                  <div className="mt-1.5 mb-2 flex items-center justify-between text-[10px] font-mono tabular-nums text-[#9E97C8]">
+                    <span>
+                      Per-VLAN Breakdown ({hoveredVlanBreakdown.rows.length} VLAN
+                      {hoveredVlanBreakdown.rows.length === 1 ? '' : 's'})
+                    </span>
+                    <span className="flex items-center gap-2">
+                      <span className="text-violet-300">↓{hoveredSample.down}M</span>
+                      <span className="text-emerald-300">↑{hoveredSample.up}M</span>
+                    </span>
+                  </div>
+
+                  {hoveredVlanBreakdown.rows.length === 0 ? (
+                    <div className="py-2 text-center text-[10px] text-[#8D85BA]">
+                      No active VLAN traffic recorded at this timestamp.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {hoveredVlanBreakdown.rows.slice(0, 6).map((row) => (
+                        <div key={row.vlanId} className="space-y-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: row.color }}
+                              />
+                              <span className="font-mono font-semibold text-white shrink-0">
+                                VLAN {row.vlanId}
+                              </span>
+                              <span className="text-[10px] text-[#9E97C8] truncate">
+                                {row.name}
+                              </span>
+                              {row.totalOnus > 0 && (
+                                <span className="text-[9px] font-mono text-[#7D75AD] shrink-0">
+                                  ({row.onlineOnus} ONU)
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 font-mono tabular-nums shrink-0 text-[10px]">
+                              {metricView !== 'up' && (
+                                <span className="text-violet-300">↓{row.downMbps.toFixed(1)}</span>
+                              )}
+                              {metricView !== 'down' && (
+                                <span className="text-emerald-300">↑{row.upMbps.toFixed(1)}</span>
+                              )}
+                              <span className="text-white font-semibold">
+                                {metricView === 'down'
+                                  ? row.downMbps.toFixed(1)
+                                  : metricView === 'up'
+                                  ? row.upMbps.toFixed(1)
+                                  : row.totalMbps.toFixed(1)}
+                                M
+                              </span>
+                              <span className="text-cyan-300 w-8 text-right">
+                                {row.sharePct.toFixed(0)}%
+                              </span>
+                            </div>
+                          </div>
+                          <div className="h-1 w-full rounded-full bg-[#1C1547] overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-all duration-75"
+                              style={{
+                                width: `${Math.max(2, Math.min(100, row.sharePct))}%`,
+                                backgroundColor: row.color,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+
+                      {hoveredVlanBreakdown.rows.length > 6 && (
+                        <div className="pt-1 border-t border-[#241D52] flex items-center justify-between text-[10px] font-mono text-[#9E97C8] tabular-nums">
+                          <span>+{hoveredVlanBreakdown.rows.length - 6} more VLANs</span>
+                          <span>
+                            {hoveredVlanBreakdown.rows
+                              .slice(6)
+                              .reduce(
+                                (sum, r) =>
+                                  sum +
+                                  (metricView === 'down'
+                                    ? r.downMbps
+                                    : metricView === 'up'
+                                    ? r.upMbps
+                                    : r.totalMbps),
+                                0
+                              )
+                              .toFixed(1)}
+                            M
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="mt-2 flex flex-wrap items-center gap-4 text-[11px] text-[#B5AFDA]">
@@ -1007,12 +1577,13 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
             <thead>
               <tr className="border-b border-[#2D2468] bg-[#140E38] text-[#B5AFDA]">
                 <th className="py-3 px-4 whitespace-nowrap">PON Port</th>
+                <th className="py-3 px-4 whitespace-nowrap text-right">Length (Trunk / Max / Avg)</th>
                 <th className="py-3 px-4 whitespace-nowrap text-right">Bandwidth (Total / Limit)</th>
                 <th className="py-3 px-4 whitespace-nowrap text-right">Download / Upload</th>
                 <th className="py-3 px-4 whitespace-nowrap text-right">Peak / Average</th>
                 <th className="py-3 px-4 whitespace-nowrap text-right">Ping (RTT / Loss)</th>
-                <th className="py-3 px-4 whitespace-nowrap text-right">SFP Tx / OLT Rx Power</th>
-                <th className="py-3 px-4 whitespace-nowrap text-right">ONU Rx (Avg / Worst)</th>
+                <th className="py-3 px-4 whitespace-nowrap text-right">Tx → রোডে বের (Road Out)</th>
+                <th className="py-3 px-4 whitespace-nowrap text-right">রিসিভ (OLT Rx / ONU Rx)</th>
                 <th className="py-3 px-4 whitespace-nowrap">এসএফটির পাওয়ার ও পিং সমস্যা (SFP/Ping Status)</th>
                 <th className="py-3 px-4 whitespace-nowrap text-right">Actions</th>
               </tr>
@@ -1044,6 +1615,20 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
                       </div>
                       <div className="text-[10.5px] font-mono text-[#9E97C8] mt-0.5">
                         {port.slotPort} · {m.onlineCount}/{m.totalOnuCount} ONUs
+                      </div>
+                    </td>
+
+                    <td className="py-3 px-4 text-right font-mono whitespace-nowrap">
+                      <div className="text-white font-semibold">
+                        {m.roadMetrics.displayLengthM > 0
+                          ? `${m.roadMetrics.displayLengthM.toLocaleString()} m`
+                          : 'Not Set'}
+                      </div>
+                      <div className="text-[10.5px] text-[#9E97C8]">
+                        {m.roadMetrics.trunkLengthM > 0
+                          ? `Trunk ${m.roadMetrics.trunkLengthM}m`
+                          : 'Trunk --'}
+                        {m.roadMetrics.avgOnuM > 0 ? ` · Avg ${m.roadMetrics.avgOnuM}m` : ''}
                       </div>
                     </td>
 
@@ -1088,32 +1673,39 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
                     </td>
 
                     <td className="py-3 px-4 text-right font-mono whitespace-nowrap">
-                      <div className="text-cyan-300">
-                        Tx {port.txPowerDbm !== null ? `${port.txPowerDbm.toFixed(2)} dBm` : '--'}
+                      <div className="text-cyan-300 font-semibold">
+                        {m.roadMetrics.roadExitDbm !== null
+                          ? `রোড ${m.roadMetrics.roadExitDbm > 0 ? '+' : ''}${m.roadMetrics.roadExitDbm.toFixed(2)} dBm`
+                          : '--'}
                       </div>
                       <div className="text-[10.5px] text-[#C4BEE8]">
-                        Rx {port.rxPowerDbm !== null ? `${port.rxPowerDbm.toFixed(2)} dBm` : '--'}
-                        {port.temperatureC !== null ? ` · ${port.temperatureC.toFixed(0)}°C` : ''}
+                        SFP Tx{' '}
+                        {m.roadMetrics.sfpTxDbm !== null
+                          ? `${m.roadMetrics.sfpTxDbm > 0 ? '+' : ''}${m.roadMetrics.sfpTxDbm.toFixed(2)}${
+                              m.roadMetrics.txIsEstimated ? ' (Est)' : ''
+                            }`
+                          : '--'}
+                        {m.roadMetrics.roadFirstTjDbm !== null ? ` · TJ1 ${m.roadMetrics.roadFirstTjDbm.toFixed(1)}` : ''}
                       </div>
                     </td>
 
                     <td className="py-3 px-4 text-right font-mono whitespace-nowrap">
-                      <div
-                        className={
-                          evalInfo.weakOnusCount > 0 ? 'text-amber-300 font-semibold' : 'text-emerald-300'
-                        }
-                      >
-                        Avg {evalInfo.avgOnuRxDbm !== null ? `${evalInfo.avgOnuRxDbm} dBm` : '--'}
+                      <div className="text-emerald-300 font-semibold">
+                        OLT {m.roadMetrics.oltRxDbm !== null ? `${m.roadMetrics.oltRxDbm.toFixed(2)} dBm` : '--'}
+                        {port.temperatureC !== null ? ` · ${port.temperatureC.toFixed(0)}°C` : ''}
                       </div>
                       <div
                         className={`text-[10.5px] ${
                           evalInfo.worstOnuRxDbm !== null &&
                           evalInfo.worstOnuRxDbm < evalInfo.threshold.minRxDbm
                             ? 'text-rose-400 font-semibold'
+                            : evalInfo.weakOnusCount > 0
+                            ? 'text-amber-300'
                             : 'text-[#9E97C8]'
                         }`}
                       >
-                        Min {evalInfo.worstOnuRxDbm !== null ? `${evalInfo.worstOnuRxDbm.toFixed(1)} dBm` : '--'}
+                        ONU গড় {evalInfo.avgOnuRxDbm !== null ? `${evalInfo.avgOnuRxDbm}dBm` : '--'} / Min{' '}
+                        {evalInfo.worstOnuRxDbm !== null ? `${evalInfo.worstOnuRxDbm.toFixed(1)}` : '--'}
                       </div>
                     </td>
 
@@ -1260,17 +1852,22 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
                     <span className="text-cyan-300 font-semibold">{u.totalMbps.toFixed(1)}M</span>
                   </div>
 
-                  {/* Optical Power & Length */}
-                  <div className="flex items-center justify-between font-mono text-[10.5px] text-[#B5AFDA] tabular-nums">
-                    <span>
+                  {/* Optical Power (Cable Tx / Rx & Road Out) & Length */}
+                  <div className="flex items-center justify-between font-mono text-[10.5px] text-[#B5AFDA] tabular-nums gap-2">
+                    <span className="truncate">
                       {u.isFiber
-                        ? `Tx ${u.txPowerDbm !== null ? u.txPowerDbm.toFixed(2) : '--'} / Rx ${
+                        ? `Tx ${
+                            u.txPowerDbm !== null
+                              ? `${u.txPowerDbm > 0 ? '+' : ''}${u.txPowerDbm.toFixed(2)}`
+                              : '--'
+                          } / Rx ${
                             u.rxPowerDbm !== null ? u.rxPowerDbm.toFixed(2) : '--'
-                          }dBm`
+                          } dBm`
                         : 'Copper UTP'}
                     </span>
-                    <span className="text-cyan-200 font-semibold">
-                      Len {u.lengthMeters > 0 ? `${u.lengthMeters}m` : '--'}
+                    <span className="text-cyan-200 font-semibold shrink-0">
+                      Len {u.lengthMeters > 0 ? `${u.lengthMeters}m` : 'Not Set'}
+                      {u.lengthSource === 'optical-estimated' ? ' (Est)' : ''}
                     </span>
                   </div>
 
@@ -1301,6 +1898,8 @@ export const BandwidthView: React.FC<BandwidthViewProps> = React.memo(({
             })}
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 });

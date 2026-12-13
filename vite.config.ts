@@ -28,12 +28,12 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Dip Bhola OLT & Billing Sync',
-          short_name: 'OLT Sync',
+          name: 'Dip Bhola Network · C-Data App',
+          short_name: 'Dip Bhola',
           description:
-            'Live OLT Optical Power, LOS, SFP & Customer Billing Auto-Sync App',
-          theme_color: '#2563eb',
-          background_color: '#0C0926',
+            'Dip Bhola Network C-Data OLT, Optical Fiber Audit & Customer Billing Sync App',
+          theme_color: '#071B36',
+          background_color: '#040E22',
           display: 'standalone',
           orientation: 'any',
           start_url: '/',

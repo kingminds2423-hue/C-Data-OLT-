@@ -1,8 +1,11 @@
+import { isAbortLikeError } from '../lib/safeSync';
+
 export interface SafeSyncErrorPayload {
   ok: boolean;
   cloudUnreachable?: boolean;
   timedOut?: boolean;
   transientServerError?: boolean;
+  aborted?: boolean;
   message: string;
 }
 
@@ -10,16 +13,33 @@ export async function postJsonWithRetry<T extends { ok?: boolean; message?: stri
   url: string,
   payload: Record<string, unknown>,
   fallbackMessage: string,
-  retries = 1
+  retries = 1,
+  signal?: AbortSignal
 ): Promise<T & Partial<SafeSyncErrorPayload>> {
   let lastErrorMsg = fallbackMessage;
 
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      aborted: true,
+      message: 'Sync aborted.',
+    } as T & Partial<SafeSyncErrorPayload>;
+  }
+
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        aborted: true,
+        message: 'Sync aborted.',
+      } as T & Partial<SafeSyncErrorPayload>;
+    }
     try {
       const resp = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal,
       });
 
       const rawText = await resp.text();
@@ -36,7 +56,7 @@ export async function postJsonWithRetry<T extends { ok?: boolean; message?: stri
 
       if ([502, 503, 504].includes(resp.status)) {
         lastErrorMsg = `অ্যাপ সার্ভার চালু হচ্ছে বা সময়সীমা অতিক্রম করেছে (HTTP ${resp.status})। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।`;
-        if (attempt < retries) {
+        if (attempt < retries && !signal?.aborted) {
           await new Promise((r) => setTimeout(r, 1800));
           continue;
         }
@@ -53,9 +73,16 @@ export async function postJsonWithRetry<T extends { ok?: boolean; message?: stri
         message: `${fallbackMessage} (HTTP ${resp.status})`,
       } as T & Partial<SafeSyncErrorPayload>;
     } catch (err: unknown) {
+      if (signal?.aborted || isAbortLikeError(err)) {
+        return {
+          ok: false,
+          aborted: true,
+          message: 'Sync aborted.',
+        } as T & Partial<SafeSyncErrorPayload>;
+      }
       const detail = err instanceof Error ? err.message : '';
       lastErrorMsg = detail ? `${fallbackMessage} (${detail})` : fallbackMessage;
-      if (attempt < retries) {
+      if (attempt < retries && !signal?.aborted) {
         await new Promise((r) => setTimeout(r, 1500));
         continue;
       }
@@ -78,9 +105,13 @@ export interface SyncStatusResponse {
 }
 
 export async function safeSyncData(signal?: AbortSignal): Promise<SyncStatusResponse | null> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
-  const onExternalAbort = () => controller.abort();
+  const timer = setTimeout(() => controller.abort('sync_timeout'), 8000);
+  const onExternalAbort = () => controller.abort('superseded_by_new_sync');
 
   if (signal) {
     if (signal.aborted) {
@@ -98,6 +129,9 @@ export async function safeSyncData(signal?: AbortSignal): Promise<SyncStatusResp
     if (!res.ok) return null;
     return (await res.json()) as SyncStatusResponse;
   } catch (err: unknown) {
+    if (isAbortLikeError(err) || controller.signal.aborted || signal?.aborted) {
+      return null;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     console.warn('Sync skipped/failed safely:', msg);
     return null;
@@ -108,4 +142,3 @@ export async function safeSyncData(signal?: AbortSignal): Promise<SyncStatusResp
     }
   }
 }
-

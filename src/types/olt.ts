@@ -13,6 +13,7 @@ export type NavTab =
   | 'statistics'
   | 'maintenance'
   | 'field-staff'
+  | 'ai-intelligence'
   | 'live-olt';
 
 export interface PonPortThreshold {
@@ -48,6 +49,7 @@ export interface PonBandwidthSample {
   timestampMs?: number;
   perPon: Record<string, PonBandwidthPoint>;
   perSfp?: Record<string, SfpOpticalTempSnapshot>;
+  perVlan?: Record<number, PonBandwidthPoint>;
 }
 
 export interface AutoSyncConfig {
@@ -78,6 +80,17 @@ export type PortMedia = 'Fiber' | 'Copper';
 export type PortGroup = 'PON' | 'GE_COPPER' | 'GE_SFP' | 'XGE' | 'MGMT' | 'CONSOLE';
 export type FiberCableCoreCount = 2 | 4 | 6 | 8 | 12 | 24;
 
+export interface SfpModuleInventory {
+  serialNumber: string;
+  model: string;
+  vendor: string;
+  partNumber?: string;
+  formFactor?: string;
+  wavelengthNm?: string;
+  lastCalibrationDate: string;
+  calibrationStatus?: 'Verified' | 'Factory DDM' | 'Due Soon';
+}
+
 export interface OltPort {
   id: string;
   label: string;
@@ -90,6 +103,8 @@ export interface OltPort {
   duplex: 'Full' | 'Half' | 'Auto';
   pvid: number;
   description: string;
+  /** Custom user-assigned alias label saved in hardware port storage */
+  alias?: string;
   txPowerDbm: number | null;
   rxPowerDbm: number | null;
   temperatureC: number | null;
@@ -107,6 +122,8 @@ export interface OltPort {
   fiberSector?: string;
   /** Physical optical cable core count leaving this OLT PON port (default: 4 cores) */
   cableCoreCount?: FiberCableCoreCount;
+  /** Transceiver hardware inventory (S/N, model, vendor, calibration date) */
+  sfpInventory?: SfpModuleInventory;
 }
 
 export type OnuStatus = 'Online' | 'Offline' | 'Dying Gasp' | 'LOS';
@@ -349,6 +366,11 @@ export interface OltSystemInfo {
   fanState: 'Work' | 'Fault';
   fanRpm: number[];
   psuVoltages: number[];
+  batteryVoltageV?: number | null;
+  upsVoltageV?: number | null;
+  batteryChargePct?: number | null;
+  batteryState?: 'Charging' | 'Float' | 'On Battery' | 'Low' | 'Fault' | 'Standby' | 'Unavailable';
+  upsInputState?: 'AC Normal' | 'Battery Backup' | 'Bypass' | 'Unavailable';
 }
 
 export interface HardwareHealthSnapshot {
@@ -609,12 +631,57 @@ export interface FieldWorkOrder {
   verification?: FieldVerificationResult | null;
   checkIn?: FieldTaskCheckIn | null;
   checkInLogs?: FieldTaskCheckIn[];
+  lastSmsSentAt?: string;
+  lastSmsTarget?: string;
+  lastWhatsappSentAt?: string;
 }
 
 export interface FieldHubState {
   teamInviteCode: string;
   staff: FieldStaffMember[];
   tasks: FieldWorkOrder[];
+}
+
+export type TeamRoleType = 'admin' | 'staff' | 'share_partner';
+
+export type PortalPermissionKey =
+  | 'billing'
+  | 'olt'
+  | 'fiberAuditor'
+  | 'complaints'
+  | 'sfp'
+  | 'otherPortals';
+
+export interface CompanyProfileSettings {
+  companyName: string;
+  directorName: string;
+  logoDataUrl: string;
+  address: string;
+  mobile: string;
+  gmail: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface TeamMemberProfile {
+  id: string;
+  fullName: string;
+  username: string;
+  role: TeamRoleType;
+  designationBn: string;
+  phone: string;
+  gmail: string;
+  areaZone: string;
+  sharePercent?: number;
+  avatarDataUrl: string;
+  bio: string;
+  active: boolean;
+  allowedPortals: Record<PortalPermissionKey, boolean>;
+  canViewFinancials: boolean;
+  canSearchDetails: boolean;
+  canEditPortals: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface UserAccountProfile {
@@ -626,6 +693,7 @@ export interface UserAccountProfile {
   role: string;
   areaZone: string;
   bio?: string;
+  avatarUrl?: string;
   createdAt: string;
   updatedAt?: string;
   lastLoginAt?: string;

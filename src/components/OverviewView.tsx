@@ -39,10 +39,12 @@ import {
   evaluatePonPort,
   getEffectivePonThreshold,
 } from '../utils/ponThresholds';
+import { computePortRoadAndReceiveMetrics } from '../utils/ponSfpRoadTelemetry';
 import {
   analyzeUplinkPort,
   isUplinkPort,
   loadUplinkConfigs,
+  UplinkCustomConfig,
   UplinkProbeState,
 } from '../utils/uplinkTelemetry';
 import { BillingPortalSummaryCards } from './BillingPortalSummaryCards';
@@ -93,6 +95,8 @@ interface OverviewViewProps {
     syncing?: boolean;
   };
   isDemoDataset?: boolean;
+  readOnly?: boolean;
+  canViewFinancials?: boolean;
 }
 
 const CircularGauge: React.FC<{
@@ -107,9 +111,9 @@ const CircularGauge: React.FC<{
   const strokeDashoffset = circumference - (clamped / 100) * circumference;
 
   return (
-    <div className="flex flex-col items-center gap-1">
-      <div className="relative w-20 h-20 flex items-center justify-center">
-        <svg className="w-20 h-20 -rotate-90" viewBox="0 0 80 80" aria-hidden="true">
+    <div className="flex flex-col items-center gap-1 min-w-0">
+      <div className="relative w-16 h-16 sm:w-20 sm:h-20 flex items-center justify-center">
+        <svg className="w-16 h-16 sm:w-20 sm:h-20 -rotate-90" viewBox="0 0 80 80" aria-hidden="true">
           <circle
             cx="40"
             cy="40"
@@ -131,13 +135,15 @@ const CircularGauge: React.FC<{
             className="transition-all duration-500"
           />
         </svg>
-        <span className="absolute text-[15px] font-semibold font-mono text-white tabular-nums">
+        <span className="absolute text-xs sm:text-[15px] font-semibold font-mono text-white tabular-nums">
           {Math.round(clamped)}%
         </span>
       </div>
-      <span className="text-xs text-[#B5AFDA]">{label}</span>
+      <span className="text-[11px] sm:text-xs text-[#B5AFDA] text-center">{label}</span>
       {sublabel && (
-        <span className="text-[10px] font-mono text-[#8D85BA] tabular-nums">{sublabel}</span>
+        <span className="text-[9.5px] sm:text-[10px] font-mono text-[#8D85BA] tabular-nums text-center truncate max-w-full">
+          {sublabel}
+        </span>
       )}
     </div>
   );
@@ -228,6 +234,8 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
   oltPortalUrl,
   autoSyncStatus,
   isDemoDataset = false,
+  readOnly = false,
+  canViewFinancials = true,
 }) => {
   const [hoveredRateIdx, setHoveredRateIdx] = useState<number | null>(null);
   const [hoveredTrendIdx, setHoveredTrendIdx] = useState<number | null>(null);
@@ -263,12 +271,31 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
     runOverviewUplinkPing();
   }, [runOverviewUplinkPing]);
 
+  const [customUplinkConfigs, setCustomUplinkConfigs] = useState<Record<string, UplinkCustomConfig>>(() =>
+    loadUplinkConfigs()
+  );
+
+  useEffect(() => {
+    const syncConfigs = () => setCustomUplinkConfigs(loadUplinkConfigs());
+    window.addEventListener('olt-uplink-config-updated', syncConfigs);
+    window.addEventListener('storage', syncConfigs);
+    return () => {
+      window.removeEventListener('olt-uplink-config-updated', syncConfigs);
+      window.removeEventListener('storage', syncConfigs);
+    };
+  }, []);
+
   const uplinkSummaries = useMemo(() => {
-    const cfgs = loadUplinkConfigs();
     return ports
       .filter((p) => isUplinkPort(p))
-      .map((p) => analyzeUplinkPort(p, uplinkProbe, cfgs[p.id]));
-  }, [ports, uplinkProbe]);
+      .map((p) => analyzeUplinkPort(p, uplinkProbe, customUplinkConfigs[p.id]));
+  }, [ports, uplinkProbe, customUplinkConfigs]);
+
+  const uplinkSummaryById = useMemo(() => {
+    const map = new Map<string, (typeof uplinkSummaries)[number]>();
+    for (const u of uplinkSummaries) map.set(u.port.id, u);
+    return map;
+  }, [uplinkSummaries]);
   const [quickMacQuery, setQuickMacQuery] = useState('');
   const [lineSearch, setLineSearch] = useState('');
   const [linePonFilter, setLinePonFilter] = useState<string>('All');
@@ -522,6 +549,14 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         ? 'yellow'
         : 'green';
 
+      const uplinkSummary = !isPon ? uplinkSummaryById.get(port.id) || null : null;
+      const roadMetrics = computePortRoadAndReceiveMetrics(
+        port,
+        portOnus,
+        uplinkSummary,
+        uplinkProbe?.reachable ? uplinkProbe.latencyMs : null
+      );
+
       return {
         port,
         isPon,
@@ -531,11 +566,26 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         onuCount: portOnus.length,
         onlineOnus: portOnus.filter((o) => o.status === 'Online').length,
         worstRxDbm: evalInfo?.worstOnuRxDbm ?? null,
+        roadMetrics,
+        uplinkSummary,
         zone,
       };
     });
     return tiles;
-  }, [ports, onus, thresholds]);
+  }, [ports, onus, thresholds, uplinkProbe, uplinkSummaryById]);
+
+  const ponRoadPowerTiles = useMemo(
+    () => portDensityTiles.filter((t) => t.port.id.startsWith('PON')),
+    [portDensityTiles]
+  );
+
+  const ponPowerById = useMemo(() => {
+    const map = new Map<string, (typeof portDensityTiles)[number]>();
+    for (const tile of ponRoadPowerTiles) {
+      map.set(tile.port.id, tile);
+    }
+    return map;
+  }, [ponRoadPowerTiles]);
 
   // Concentric multi-ring SVG geometry
   const ringSpecs = [
@@ -611,15 +661,15 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
   return (
     <div className="space-y-4">
       {/* Data Status & Fresh Unified Web Apps Bar */}
-      <div className="rounded-xl bg-[#181242] border border-[#2C2366] px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="rounded-2xl bg-[#0D1426] border border-slate-800 px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2.5 text-slate-300">
           <span
-            className={`px-2.5 py-1 rounded-md font-semibold border ${
+            className={`font-semibold ${
               isDemoDataset
-                ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                ? 'text-amber-300'
                 : onus.length === 0 && customers.length === 0
-                ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-200'
-                : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                ? 'text-sky-300'
+                : 'text-emerald-300'
             }`}
           >
             {isDemoDataset
@@ -629,26 +679,29 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               : `সিঙ্কড ডেটা: ${onus.length} ONUs · ${customers.length} Customers`}
           </span>
           {autoSyncStatus?.enabled && (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-cyan-500/15 border border-cyan-500/35 text-cyan-200 font-mono text-[11px]">
-              <RefreshCw
-                className={`w-3 h-3 ${autoSyncStatus.syncing ? 'animate-spin' : ''}`}
-              />
-              <span>
-                Auto-Sync {autoSyncStatus.intervalSec}s
-                {autoSyncStatus.lastSyncedAt ? ` · ${autoSyncStatus.lastSyncedAt}` : ''}
+            <>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="inline-flex items-center gap-1.5 text-sky-300 font-mono text-[11px] tabular-nums">
+                <RefreshCw
+                  className={`w-3 h-3 ${autoSyncStatus.syncing ? 'animate-spin' : ''}`}
+                />
+                <span>
+                  Auto-Sync {autoSyncStatus.intervalSec}s
+                  {autoSyncStatus.lastSyncedAt ? ` · ${autoSyncStatus.lastSyncedAt}` : ''}
+                </span>
               </span>
-            </span>
+            </>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2">
           {onOpenBandwidthTab && (
             <button
               type="button"
               onClick={onOpenBandwidthTab}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600/85 hover:bg-violet-500 text-white font-semibold cursor-pointer"
+              className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 text-slate-100 font-medium whitespace-nowrap cursor-pointer transition-colors"
             >
-              <Activity className="w-3.5 h-3.5" />
+              <Activity className="w-3.5 h-3.5 text-indigo-300" />
               <span>PON Bandwidth, Ping & SFP</span>
             </button>
           )}
@@ -656,17 +709,17 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <button
               type="button"
               onClick={onOpenDualPortals}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
+              className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold whitespace-nowrap cursor-pointer transition-colors"
             >
               <Columns2 className="w-3.5 h-3.5" />
-              <span>OLT & Customers Web একসাথে দেখুন</span>
+              <span>OLT & Customers Web</span>
             </button>
           )}
           {onOpenSyncModal && (
             <button
               type="button"
               onClick={onOpenSyncModal}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+              className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold whitespace-nowrap cursor-pointer transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Sync OLT + Billing</span>
@@ -676,7 +729,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <button
               type="button"
               onClick={onRequestClearAllData}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+              className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-rose-600/85 hover:bg-rose-500 text-white font-semibold whitespace-nowrap cursor-pointer transition-colors"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>আগের সব তথ্য মুছুন</span>
@@ -1089,43 +1142,61 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </button>
           </div>
 
-          {/* PON1 - PON4 Active, Online, Offline & XPON/EPON Breakdown */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {ponBreakdown.map((pon) => (
-              <button
-                key={pon.ponId}
-                type="button"
-                onClick={() => {
-                  setLinePonFilter((prev) => (prev === pon.ponId ? 'All' : pon.ponId));
-                  setLineStatusFilter('All');
-                  setLinePage(1);
-                }}
-                className={`rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                  linePonFilter === pon.ponId
-                    ? 'bg-cyan-500/15 border-cyan-400'
-                    : 'bg-[#110C2E] border-[#28205C] hover:border-indigo-400/50'
-                }`}
-              >
-                <div className="flex items-center justify-between text-[11px] font-mono">
-                  <span className="font-semibold text-white">{pon.ponId}</span>
-                  <span className="text-cyan-300 font-semibold">
-                    Act {pon.active}/{pon.total}
-                  </span>
-                </div>
-                <div className="text-[10px] font-mono text-[#9E97C8] mt-0.5 tabular-nums">
-                  On: <span className="text-emerald-300 font-semibold">{pon.online}</span> · Off:{' '}
-                  <span className="text-rose-400 font-semibold">{pon.offline}</span>
-                  {pon.alarm > 0 && <span className="text-amber-300"> · !{pon.alarm}</span>}
-                </div>
-                <div className="text-[9.5px] font-mono text-[#B5AFDA] mt-0.5 tabular-nums">
-                  <span className="text-cyan-300">XPON: {pon.xponCount}</span> ·{' '}
-                  <span className="text-emerald-300">EPON: {pon.eponCount}</span>
-                  {pon.gponCount > 0 && (
-                    <span className="text-violet-300"> · GPON: {pon.gponCount}</span>
-                  )}
-                </div>
-              </button>
-            ))}
+          {/* PON1 - PON4 Active, Online, Offline, Optical Output & XPON/EPON Breakdown */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+            {ponBreakdown.map((pon) => {
+              const ponTile = ponPowerById.get(pon.ponId);
+              const rm = ponTile?.roadMetrics;
+              return (
+                <button
+                  key={pon.ponId}
+                  type="button"
+                  onClick={() => {
+                    setLinePonFilter((prev) => (prev === pon.ponId ? 'All' : pon.ponId));
+                    setLineStatusFilter('All');
+                    setLinePage(1);
+                  }}
+                  className={`rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                    linePonFilter === pon.ponId
+                      ? 'bg-cyan-500/15 border-cyan-400'
+                      : 'bg-[#110C2E] border-[#28205C] hover:border-indigo-400/50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between text-[11px] font-mono">
+                    <span className="font-semibold text-white">{pon.ponId}</span>
+                    <span className="text-cyan-300 font-semibold">
+                      Act {pon.active}/{pon.total}
+                    </span>
+                  </div>
+                  <div className="text-[10px] font-mono text-[#9E97C8] mt-0.5 tabular-nums">
+                    On: <span className="text-emerald-300 font-semibold">{pon.online}</span> · Off:{' '}
+                    <span className="text-rose-400 font-semibold">{pon.offline}</span>
+                    {pon.alarm > 0 && <span className="text-amber-300"> · !{pon.alarm}</span>}
+                  </div>
+                  <div className="text-[9.5px] font-mono text-[#B5AFDA] mt-0.5 tabular-nums">
+                    <span className="text-cyan-300">XPON: {pon.xponCount}</span> ·{' '}
+                    <span className="text-emerald-300">EPON: {pon.eponCount}</span>
+                    {pon.gponCount > 0 && (
+                      <span className="text-violet-300"> · GPON: {pon.gponCount}</span>
+                    )}
+                  </div>
+                  <div className="text-[9.5px] font-mono text-cyan-200 mt-1 pt-1 border-t border-[#20194A] tabular-nums truncate">
+                    {rm && rm.isUp && rm.sfpTxDbm !== null ? (
+                      <>
+                        Tx {rm.sfpTxDbm > 0 ? '+' : ''}
+                        {rm.sfpTxDbm.toFixed(1)} · রোড{' '}
+                        {rm.roadExitDbm !== null
+                          ? `${rm.roadExitDbm > 0 ? '+' : ''}${rm.roadExitDbm.toFixed(1)}`
+                          : '--'}{' '}
+                        dBm{rm.txIsEstimated ? ' (Est)' : ''}
+                      </>
+                    ) : (
+                      <span className="text-[#8D85BA]">Tx / রোড: --</span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -1163,7 +1234,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {portDensityTiles.map((tile) => {
             const tileTheme =
               tile.zone === 'red'
@@ -1216,19 +1287,53 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   />
                 </div>
 
-                <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-[#B5AFDA] tabular-nums">
-                  <span>
+                <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-[#B5AFDA] tabular-nums gap-1.5">
+                  <span className="truncate">
                     {tile.isPon
                       ? `ONUs: ${tile.onlineOnus}/${tile.onuCount}`
-                      : tile.port.measuredCableLengthMeters
-                      ? `Len ${tile.port.measuredCableLengthMeters}m`
                       : tile.port.media}
+                    {tile.roadMetrics.displayLengthM > 0
+                      ? ` · ${tile.roadMetrics.displayLengthM}m`
+                      : !tile.isPon && tile.port.media === 'Fiber'
+                      ? ' · --m'
+                      : ''}
+                  </span>
+                  <span className="shrink-0">
+                    {tile.isPon ? (
+                      <>
+                        {tile.roadMetrics.roadExitDbm !== null
+                          ? `Out ${tile.roadMetrics.roadExitDbm > 0 ? '+' : ''}${tile.roadMetrics.roadExitDbm.toFixed(1)}`
+                          : '--'}
+                        {tile.roadMetrics.oltRxDbm !== null
+                          ? ` / Rx ${tile.roadMetrics.oltRxDbm.toFixed(1)}`
+                          : ''}
+                      </>
+                    ) : tile.port.media === 'Fiber' ? (
+                      <>
+                        Tx{' '}
+                        {tile.roadMetrics.sfpTxDbm !== null
+                          ? `${tile.roadMetrics.sfpTxDbm > 0 ? '+' : ''}${tile.roadMetrics.sfpTxDbm.toFixed(1)}`
+                          : '--'}{' '}
+                        / Rx{' '}
+                        {tile.roadMetrics.oltRxDbm !== null
+                          ? tile.roadMetrics.oltRxDbm.toFixed(1)
+                          : '--'}
+                      </>
+                    ) : (
+                      'Copper'
+                    )}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center justify-between text-[9.5px] font-mono text-[#9E97C8] tabular-nums">
+                  <span>
+                    Ping:{' '}
+                    {tile.roadMetrics.pingMs !== null
+                      ? `${tile.roadMetrics.pingMs}ms`
+                      : 'Timeout'}
                   </span>
                   <span>
                     {tile.isPon && tile.worstRxDbm !== null
-                      ? `${tile.worstRxDbm.toFixed(1)} dBm`
-                      : !tile.isPon && tile.port.rxPowerDbm !== null
-                      ? `${tile.port.rxPowerDbm.toFixed(1)} dBm`
+                      ? `ONU Min ${tile.worstRxDbm.toFixed(1)}dBm`
                       : tile.port.slotPort}
                   </span>
                 </div>
@@ -1237,6 +1342,147 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           })}
         </div>
       </div>
+
+      {/* OLT PON1-PON4 Output Power & রোডে বের হওয়া পাওয়ার (Dedicated Per-PON Optical Telemetry) */}
+      {ponRoadPowerTiles.length > 0 && (
+        <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Zap className="w-4 h-4 text-cyan-400" />
+              <div>
+                <h2 className="text-sm font-semibold text-white">
+                  OLT PON Output Power &amp; রোডে বের হওয়া পাওয়ার (PON1–PON4)
+                </h2>
+                <p className="text-[11px] text-[#9E97C8]">
+                  OLT থেকে প্রতিটি PON পোর্টে কত অপটিক্যাল পাওয়ার বের হয়েছে (SFP Tx dBm/mW), ODF লস বাদে রোডে আউটপুট, ১ম TJ পাওয়ার, রিসিভ, দৈর্ঘ্য ও Ping
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenBandwidthTab && (
+                <button
+                  type="button"
+                  onClick={onOpenBandwidthTab}
+                  className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#110C2E] hover:bg-[#1E164E] text-[#D7D2F5] border border-[#342B75] cursor-pointer"
+                >
+                  PON Heat Map →
+                </button>
+              )}
+              {onOpenSfpTelemetryTab && (
+                <button
+                  type="button"
+                  onClick={onOpenSfpTelemetryTab}
+                  className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-cyan-600/25 hover:bg-cyan-600/35 text-cyan-200 border border-cyan-400/45 cursor-pointer"
+                >
+                  Full SFP &amp; রোড পাওয়ার →
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+            {ponRoadPowerTiles.map((tile) => {
+              const rm = tile.roadMetrics;
+              const isUp = tile.port.status === 'Up';
+              return (
+                <button
+                  key={tile.port.id}
+                  type="button"
+                  onClick={() => onSelectPort?.(tile.port.id)}
+                  className={`rounded-xl border p-3 text-left transition-colors cursor-pointer space-y-2.5 ${
+                    isUp
+                      ? 'bg-[#110C2E] border-emerald-500/40 hover:border-cyan-400/60'
+                      : 'bg-[#110C2E] border-[#2C2468] hover:border-[#4B3EA5]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-mono text-xs font-bold text-white truncate">
+                        {tile.port.label} · {tile.port.slotPort}
+                      </div>
+                      <div className="text-[10.5px] font-mono text-[#9E97C8] tabular-nums">
+                        ONUs: {tile.onlineOnus}/{tile.onuCount} Online
+                        {rm.txIsEstimated ? ' · Optical Budget Est.' : ''}
+                      </div>
+                    </div>
+                    <span
+                      className={`text-[10.5px] font-mono font-semibold shrink-0 ${
+                        isUp ? 'text-emerald-300' : 'text-rose-400'
+                      }`}
+                    >
+                      {tile.port.status} ({tile.port.speed})
+                    </span>
+                  </div>
+
+                  {/* Primary Power Pair: OLT SFP Tx -> রোডে বের হয়েছে */}
+                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#221A4E] font-mono tabular-nums">
+                    <div className="rounded-lg bg-[#0B0720] border border-[#221A4E] px-2.5 py-1.5">
+                      <div className="text-[9.5px] text-[#9E97C8]">SFP Tx (OLT আউট)</div>
+                      <div className="text-sm font-bold text-white mt-0.5">
+                        {isUp && rm.sfpTxDbm !== null
+                          ? `${rm.sfpTxDbm > 0 ? '+' : ''}${rm.sfpTxDbm.toFixed(2)} dBm`
+                          : '--'}
+                      </div>
+                      <div className="text-[9.5px] text-[#8D85BA]">
+                        {isUp && rm.sfpTxMw !== null ? `${rm.sfpTxMw.toFixed(2)} mW` : 'No Laser'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg bg-[#0B0720] border border-cyan-500/35 px-2.5 py-1.5">
+                      <div className="text-[9.5px] text-cyan-200">রোডে বের হয়েছে</div>
+                      <div className="text-sm font-bold text-cyan-300 mt-0.5">
+                        {isUp && rm.roadExitDbm !== null
+                          ? `${rm.roadExitDbm > 0 ? '+' : ''}${rm.roadExitDbm.toFixed(2)} dBm`
+                          : '--'}
+                      </div>
+                      <div className="text-[9.5px] text-cyan-200/80">
+                        {isUp && rm.roadExitMw !== null
+                          ? `${rm.roadExitMw.toFixed(2)} mW (-${rm.odfPatchLossDb.toFixed(1)}dB)`
+                          : 'Port Down'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-[#221A4E] text-[10.5px] font-mono tabular-nums">
+                    <span className="text-slate-200">
+                      ১ম TJ:{' '}
+                      {isUp && rm.roadFirstTjDbm !== null
+                        ? `${rm.roadFirstTjDbm > 0 ? '+' : ''}${rm.roadFirstTjDbm.toFixed(1)}dBm`
+                        : '--'}
+                    </span>
+                    <span className="text-emerald-300 text-right">
+                      OLT Rx: {rm.oltRxDbm !== null ? `${rm.oltRxDbm.toFixed(1)}dBm` : '--'}
+                    </span>
+                    <span className="text-[#B5AFDA]">
+                      ONU গড়/Min:{' '}
+                      {rm.onuAvgRxDbm !== null ? `${rm.onuAvgRxDbm.toFixed(1)}` : '--'}/
+                      {rm.onuWorstRxDbm !== null ? `${rm.onuWorstRxDbm.toFixed(1)}` : '--'}
+                    </span>
+                    <span className="text-cyan-200 text-right">
+                      Len: {rm.displayLengthM > 0 ? `${rm.displayLengthM}m` : '0m'}
+                    </span>
+                    <span className="text-violet-300">
+                      ↓{rm.downloadMbps.toFixed(1)} / ↑{rm.uploadMbps.toFixed(1)}M
+                    </span>
+                    <span
+                      className={`text-right ${
+                        rm.pingMs === null
+                          ? 'text-rose-300'
+                          : rm.pingMs > 18
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                      }`}
+                    >
+                      Ping {rm.pingMs !== null ? `${rm.pingMs}ms` : 'Timeout'}
+                      {tile.port.temperatureC !== null ? ` · ${tile.port.temperatureC.toFixed(0)}°C` : ''}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* OLT Uplinks Complete Information Strip (Length, Power, Bandwidth Down/Up, Ping, TG to TG) */}
       {uplinkSummaries.length > 0 && (
@@ -1318,15 +1564,22 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-[#221A4E] text-[10.5px] font-mono tabular-nums">
                     <span className="text-emerald-300">↓DL {u.downloadMbps.toFixed(1)}M</span>
                     <span className="text-amber-300 text-right">↑UL {u.uploadMbps.toFixed(1)}M</span>
-                    <span className="text-slate-200">
+                    <span className="text-slate-200 truncate">
                       {u.isFiber
-                        ? `Pwr ${u.txPowerDbm !== null ? u.txPowerDbm.toFixed(1) : '--'}/${
-                            u.rxPowerDbm !== null ? u.rxPowerDbm.toFixed(1) : '--'
+                        ? `Tx ${
+                            u.txPowerDbm !== null
+                              ? `${u.txPowerDbm > 0 ? '+' : ''}${u.txPowerDbm.toFixed(2)}`
+                              : '--'
+                          } / Rx ${
+                            u.rxPowerDbm !== null ? u.rxPowerDbm.toFixed(2) : '--'
                           }dBm`
                         : 'Copper'}
                     </span>
-                    <span className="text-cyan-200 text-right">
-                      Len {u.lengthMeters > 0 ? `${u.lengthMeters}m` : '0m'}
+                    <span className="text-cyan-200 text-right font-semibold">
+                      Len{' '}
+                      {u.lengthMeters > 0
+                        ? `${u.lengthMeters}m${u.lengthSource === 'optical-estimated' ? ' (Est)' : ''}`
+                        : 'Not Set'}
                     </span>
                     <span
                       className={
@@ -1368,7 +1621,9 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           autoSyncIntervalSec={autoSyncStatus?.intervalSec}
           autoSyncing={autoSyncStatus?.syncing}
           lastSyncedAt={autoSyncStatus?.lastSyncedAt}
-          onTriggerSyncNow={onTriggerSyncNow}
+          hideFinancials={!canViewFinancials}
+          readOnly={readOnly}
+          onTriggerSyncNow={readOnly ? undefined : onTriggerSyncNow}
           onFilterActive={onOpenCustomers}
           onFilterOnline={onOpenCustomers}
           onFilterOffline={onOpenCustomers}
@@ -1383,12 +1638,12 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         {/* Left Column: Power/FAN + CPU/Memory/Temperature */}
         <div className="lg:col-span-4 flex flex-col gap-4">
           {/* Power & FAN Panel */}
-          <div className="rounded-xl bg-[#181242] border border-[#2C2366] px-5 py-5 flex items-center justify-between">
+          <div className="rounded-xl bg-[#181242] border border-[#2C2366] px-3.5 py-4 sm:px-5 sm:py-5 grid grid-cols-2 gap-3">
             {/* Power */}
-            <div className="flex-1 flex flex-col items-center pr-3 border-r border-[#2E2569]">
-              <div className="flex items-center gap-3.5">
-                <div className="w-12 h-12 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
-                  <Zap className="w-6 h-6 text-amber-400" />
+            <div className="flex flex-col items-center pr-2 sm:pr-3 border-r border-[#2E2569]">
+              <div className="flex flex-col sm:flex-row items-center gap-2 sm:gap-3.5 text-center sm:text-left">
+                <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center shrink-0">
+                  <Zap className="w-5 h-5 sm:w-6 sm:h-6 text-amber-400" />
                 </div>
                 <div className="text-xs space-y-1">
                   <div className="text-[#9E97C8]">
@@ -1409,10 +1664,10 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </div>
 
             {/* FAN */}
-            <div className="flex-1 flex flex-col items-center pl-3">
-              <div className="flex items-center gap-3.5">
-                <div className="w-12 h-12 rounded-full bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center">
-                  <Fan className="w-6 h-6 text-cyan-400 animate-spin" style={{ animationDuration: '5s' }} />
+            <div className="flex flex-col items-center pl-2 sm:pl-3">
+              <div className="flex flex-col sm:flex-row items-center gap-2 sm:gap-3.5 text-center sm:text-left">
+                <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center shrink-0">
+                  <Fan className="w-5 h-5 sm:w-6 sm:h-6 text-cyan-400 animate-spin" style={{ animationDuration: '5s' }} />
                 </div>
                 <div className="text-xs space-y-1">
                   <div className="text-[#9E97C8]">
@@ -1434,7 +1689,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           </div>
 
           {/* CPU, Memory & Temperature Panel */}
-          <div className="flex-1 rounded-xl bg-[#181242] border border-[#2C2366] px-5 py-5 flex items-center justify-around gap-3">
+          <div className="flex-1 rounded-xl bg-[#181242] border border-[#2C2366] px-3 py-4 sm:px-5 sm:py-5 grid grid-cols-3 sm:flex items-center justify-around gap-2 sm:gap-3">
             <CircularGauge
               percent={systemInfo.cpuPercent}
               label="CPU"
@@ -1446,10 +1701,12 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               sublabel={`${systemInfo.memoryFreeMb}/${systemInfo.memoryTotalMb}MB free`}
               color="#A855F7"
             />
-            <ThermometerGauge
-              tempC={systemInfo.temperatureC}
-              label={lang === 'en' ? 'Temperature' : 'তাপমাত্রা'}
-            />
+            <div className="flex justify-center">
+              <ThermometerGauge
+                tempC={systemInfo.temperatureC}
+                label={lang === 'en' ? 'Temperature' : 'তাপমাত্রা'}
+              />
+            </div>
           </div>
         </div>
 
@@ -1578,7 +1835,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </div>
           </div>
 
-          <div className="mt-2 pt-2.5 border-t border-[#28205C] grid grid-cols-2 gap-2 text-[11px] font-mono">
+          <div className="mt-2 pt-2.5 border-t border-[#28205C] grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono">
             <button
               type="button"
               onClick={() => onOpenCustomers?.()}
@@ -1778,16 +2035,16 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 : onus[0];
               if (matched) onAuditOnu(matched.id);
             }}
-            className="flex flex-wrap items-center gap-2"
+            className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto"
           >
-            <div className="relative">
+            <div className="relative w-full sm:w-64">
               <Search className="w-3.5 h-3.5 text-[#8A82BA] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={quickMacQuery}
                 onChange={(e) => setQuickMacQuery(e.target.value)}
                 placeholder="Enter ONU MAC (e.g. E0:67:B3:12:01:A4)"
-                className="w-64 rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-3 py-1.5 text-xs font-mono text-white placeholder:text-[#7870A6] focus:outline-none focus:border-cyan-400"
+                className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-3 py-1.5 text-xs font-mono text-white placeholder:text-[#7870A6] focus:outline-none focus:border-cyan-400"
               />
             </div>
             <select
@@ -1795,7 +2052,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               onChange={(e) => {
                 if (e.target.value) onAuditOnu(e.target.value);
               }}
-              className="rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-1.5 text-xs font-mono text-cyan-300 focus:outline-none focus:border-cyan-400"
+              className="w-full sm:w-auto sm:max-w-[240px] rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-1.5 text-xs font-mono text-cyan-300 focus:outline-none focus:border-cyan-400"
             >
               <option value="">Quick Pick ONU MAC...</option>
               {onus.map((o) => (
@@ -1806,7 +2063,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </select>
             <button
               type="submit"
-              className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white cursor-pointer"
+              className="w-full sm:w-auto px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white cursor-pointer"
             >
               Audit MAC
             </button>
@@ -1857,15 +2114,15 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         </div>
 
         {/* Search, PON Filter, Status Filter & Fault Toggle */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-xs">
+          <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2">
             <select
               value={linePonFilter}
               onChange={(e) => {
                 setLinePonFilter(e.target.value);
                 setLinePage(1);
               }}
-              className="rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white"
+              className="w-full sm:w-auto rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white"
             >
               <option value="All">All 4 PON ({onus.length})</option>
               {['PON1', 'PON2', 'PON3', 'PON4'].map((p) => (
@@ -1889,7 +2146,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 );
                 setLinePage(1);
               }}
-              className="rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white"
+              className="w-full sm:w-auto rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white"
             >
               <option value="All">সব লাইন ও অনু ({onus.length})</option>
               <option value="ActiveOnu">Active অনু ({activeCount})</option>
@@ -1905,7 +2162,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineTechFilter(e.target.value as 'All' | 'XPON' | 'EPON' | 'GPON');
                 setLinePage(1);
               }}
-              className="rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-cyan-200 font-mono"
+              className="w-full sm:w-auto rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-cyan-200 font-mono"
             >
               <option value="All">All Tech (XPON {techCounts.xpon} · EPON {techCounts.epon})</option>
               <option value="XPON">XPON ({techCounts.xpon})</option>
@@ -1918,7 +2175,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineFaultOnly((v) => !v);
                 setLinePage(1);
               }}
-              className={`px-3 py-1.5 rounded-lg border cursor-pointer font-medium ${
+              className={`w-full sm:w-auto px-3 py-1.5 rounded-lg border cursor-pointer font-medium ${
                 lineFaultOnly
                   ? 'bg-amber-500/20 border-amber-400 text-amber-200'
                   : 'bg-[#110C2E] border-[#342B75] text-[#C4BEE8] hover:text-white'
@@ -1928,7 +2185,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </button>
           </div>
 
-          <div className="relative">
+          <div className="relative w-full lg:w-56">
             <Search className="w-3.5 h-3.5 text-[#8A82BA] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -1938,12 +2195,122 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLinePage(1);
               }}
               placeholder="Search name, MAC, area..."
-              className="w-56 rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-[#7870A6]"
+              className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-[#7870A6]"
             />
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Mobile Card-Based Grid for ONUs & Lines (< md) */}
+        <div className="md:hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {pagedOverviewOnus.length === 0 ? (
+            <div className="sm:col-span-2 rounded-lg bg-[#110C2E] border border-[#28205C] py-8 px-4 text-center text-xs text-[#9E97C8]">
+              {onus.length === 0
+                ? 'কোনো ONU বা পুরনো ডেটা নেই। উপরের "Sync OLT + Billing" বা "OLT & Customers Web একসাথে দেখুন" ব্যবহার করে নতুন লাইভ তথ্য যুক্ত করুন।'
+                : 'কোনো ONU বা লাইন ফিল্টারের সাথে মিলেনি।'}
+            </div>
+          ) : (
+            pagedOverviewOnus.map((onu) => {
+              const cust = customerByOnuId.get(onu.id);
+              const tech = (onu.ponTechnology || 'EPON').toUpperCase();
+              const online = cust ? isMemberOnline(cust, onu) : false;
+              return (
+                <div
+                  key={`mobile-${onu.id}`}
+                  onClick={() => (onInspectLine ? onInspectLine(onu) : onAuditOnu?.(onu.id))}
+                  className="rounded-xl bg-[#110C2E] border border-[#2C2366] hover:border-cyan-400/60 p-3 space-y-2 text-xs cursor-pointer transition-colors"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-mono font-semibold text-cyan-300 tabular-nums">
+                          {onu.ponPortId} / {onu.onuIndex}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.2 rounded text-[9.5px] font-semibold border ${
+                            tech === 'XPON'
+                              ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
+                              : tech === 'GPON'
+                              ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
+                              : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
+                          }`}
+                        >
+                          {tech}
+                        </span>
+                      </div>
+                      <div className="font-medium text-white truncate mt-0.5">{onu.name}</div>
+                      <div className="font-mono text-[10.5px] text-cyan-300 truncate">{onu.mac}</div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div
+                        className={`font-semibold ${
+                          onu.status === 'Online'
+                            ? 'text-emerald-400'
+                            : onu.status === 'LOS'
+                            ? 'text-rose-400'
+                            : onu.status === 'Dying Gasp'
+                            ? 'text-amber-300'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {onu.status}
+                      </div>
+                      <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums">
+                        {Math.round(onu.distanceKm * 1000).toLocaleString()} m
+                      </div>
+                    </div>
+                  </div>
+
+                  {cust && (
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#221A4E] text-[11px]">
+                      <span className="text-white truncate">{cust.fullName}</span>
+                      <span
+                        className={`font-mono shrink-0 ${
+                          online
+                            ? 'text-emerald-400 font-semibold'
+                            : cust.billingStatus === 'Due'
+                            ? 'text-amber-300 font-semibold'
+                            : 'text-rose-400 font-semibold'
+                        }`}
+                      >
+                        {online ? 'Online' : cust.billingStatus} · ৳{cust.monthlyFeeBdt}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-3 gap-1.5 pt-1.5 border-t border-[#221A4E] text-[10.5px] font-mono tabular-nums">
+                    <div>
+                      <div className="text-[9.5px] text-[#8E87B8]">RX / TX</div>
+                      <div
+                        className={
+                          onu.rxPowerDbm === null || onu.rxPowerDbm < -25
+                            ? 'text-rose-400 font-semibold'
+                            : 'text-emerald-300'
+                        }
+                      >
+                        {onu.rxPowerDbm !== null ? onu.rxPowerDbm.toFixed(1) : 'LOS'} /{' '}
+                        {onu.txPowerDbm !== null ? onu.txPowerDbm : '--'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[9.5px] text-[#8E87B8]">Split / TJ</div>
+                      <div className="text-[#C4BEE8]">
+                        {onu.splitterRatio} · {onu.tjCount} TJ
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[9.5px] text-[#8E87B8]">Down / Up</div>
+                      <div className="text-cyan-200">
+                        ↓{onu.rxMbps.toFixed(1)} ↑{onu.txMbps.toFixed(1)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-[#2D2468] text-[#B5AFDA]">
@@ -2275,7 +2642,59 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </button>
           </div>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Card View for Active Alarms (< md) */}
+          <div className="md:hidden space-y-2">
+            {visibleAlarms.length === 0 ? (
+              <div className="py-6 text-center text-xs text-[#9E97C8]">
+                No active alarms. All GPON links and optical transceivers nominal.
+              </div>
+            ) : (
+              visibleAlarms.map((alarm) => (
+                <button
+                  key={`mobile-${alarm.id}`}
+                  type="button"
+                  onClick={() => setSelectedAlarm(alarm)}
+                  className={`w-full text-left rounded-lg bg-[#110C2E] border border-[#28205C] p-3 space-y-1 text-xs cursor-pointer ${
+                    alarm.acknowledged ? 'opacity-55' : ''
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 font-semibold ${
+                        alarm.level === 'Critical'
+                          ? 'text-rose-400'
+                          : alarm.level === 'Major'
+                          ? 'text-fuchsia-400'
+                          : alarm.level === 'Minor'
+                          ? 'text-violet-300'
+                          : 'text-amber-300'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          alarm.level === 'Critical'
+                            ? 'bg-rose-500'
+                            : alarm.level === 'Major'
+                            ? 'bg-fuchsia-500'
+                            : alarm.level === 'Minor'
+                            ? 'bg-violet-500'
+                            : 'bg-amber-400'
+                        }`}
+                      />
+                      <span>{alarm.level} · {alarm.deviceType}</span>
+                    </span>
+                    <span className="font-mono text-[10.5px] text-[#B5AFDA] tabular-nums">
+                      {alarm.time}
+                    </span>
+                  </div>
+                  <div className="text-white font-medium">{alarm.name}</div>
+                  <div className="font-mono text-[11px] text-[#9E97C8] truncate">{alarm.source}</div>
+                </button>
+              ))
+            )}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-[#2D2468] text-[12px] font-medium text-[#D1CCEE]">
@@ -2525,7 +2944,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 max-h-[70vh] overflow-y-auto">
+            <div className="p-4 sm:p-5 max-h-[70vh] overflow-y-auto overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-[#2D2468] text-[#B5AFDA]">

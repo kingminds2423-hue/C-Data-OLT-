@@ -22,6 +22,7 @@ import {
   AutoSyncConfig,
   BillingPortalSummary,
   CustomerProfile,
+  OltPort,
   OltSystemInfo,
   OnuDevice,
 } from '../types/olt';
@@ -50,6 +51,7 @@ interface UnifiedOltBillingSyncModalProps {
     billingSummary?: BillingPortalSummary | null;
     mode: 'merge' | 'replace';
     sysPatch?: Partial<OltSystemInfo>;
+    portUpdates?: Array<Partial<OltPort> & { id: string }>;
   }) => void;
   onClose: () => void;
 }
@@ -85,6 +87,7 @@ export const UnifiedOltBillingSyncModal: React.FC<UnifiedOltBillingSyncModalProp
     ok: boolean;
     message: string;
     sysPatch?: Partial<OltSystemInfo>;
+    portUpdates?: Array<Partial<OltPort> & { id: string }>;
     cloudBlocked?: boolean;
   } | null>(null);
   const [secondaryOltStatus, setSecondaryOltStatus] = useState<{
@@ -225,6 +228,7 @@ export const UnifiedOltBillingSyncModal: React.FC<UnifiedOltBillingSyncModalProp
           cloudUnreachable?: boolean;
           timedOut?: boolean;
           sysInfoPatch?: Record<string, number | string>;
+          portUpdates?: Array<Partial<OltPort> & { id: string }>;
         }>(
           '/api/olt/sync',
           {
@@ -301,6 +305,7 @@ export const UnifiedOltBillingSyncModal: React.FC<UnifiedOltBillingSyncModalProp
         ok: Boolean(oltResp.ok),
         message: msgStr,
         sysPatch: oltResp.sysInfoPatch,
+        portUpdates: Array.isArray(oltResp.portUpdates) ? oltResp.portUpdates : undefined,
         cloudBlocked: isCloudBlocked,
       });
 
@@ -445,6 +450,7 @@ export const UnifiedOltBillingSyncModal: React.FC<UnifiedOltBillingSyncModalProp
       billingSummary: liveBillingSummary,
       mode: syncMode,
       sysPatch: oltStatus?.sysPatch,
+      portUpdates: oltStatus?.portUpdates,
     });
     onClose();
   };

@@ -25,9 +25,21 @@ import {
 import { PwaFailureReason, usePWAInstall } from '../utils/usePWAInstall';
 
 export const OfflineIndicator: React.FC = () => {
-  const { isOnline, serverState, isInstalled, isDevPreviewHost, suggestedSharedUrl } =
-    usePWAInstall();
-  const [dismissedDevTip, setDismissedDevTip] = useState(false);
+  const {
+    isOnline,
+    serverState,
+    isInstalled,
+    isDevPreviewHost,
+    suggestedSharedUrl,
+    openHelperModal,
+  } = usePWAInstall();
+  const [dismissedDevTip, setDismissedDevTip] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('olt_dismissed_dev_tip_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [copiedProd, setCopiedProd] = useState(false);
 
   if (!isOnline) {
@@ -62,12 +74,20 @@ export const OfflineIndicator: React.FC = () => {
     return (
       <div
         role="status"
-        className="bg-indigo-500/20 border-b border-indigo-400/40 text-indigo-100 px-4 py-2 flex flex-wrap items-center justify-center gap-2.5 text-xs"
+        className="bg-amber-500/15 border-b border-amber-400/45 text-amber-100 px-4 py-2 flex flex-wrap items-center justify-center gap-2 text-xs"
       >
         <ShieldAlert className="w-3.5 h-3.5 text-amber-300 shrink-0" />
         <span>
-          আপনি অস্থায়ী Dev Preview (<span className="font-mono">ais-dev</span>) ব্যবহার করছেন। AI Studio-তে আগে <strong>Share / Publish</strong> করলে স্থায়ী লিংক (<span className="font-mono">ais-pre</span>) চালু হবে (Publish না করলে Page not found দেখায়)।
+          সতর্কতা: এই অ্যাপটি অস্থায়ী <span className="font-mono">ais-dev</span> লিংক থেকে ইনস্টল করা — Google AI Studio বন্ধ থাকলে কিছু সময় পর সার্ভার স্লিপ হয়ে যায়। স্থায়ীভাবে চালাতে Published (<span className="font-mono">ais-pre</span>) লিংক থেকে ইনস্টল করুন।
         </span>
+        <a
+          href={suggestedSharedUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold whitespace-nowrap shrink-0"
+        >
+          <span>Open Published App</span>
+        </a>
         <button
           type="button"
           onClick={() => {
@@ -79,14 +99,28 @@ export const OfflineIndicator: React.FC = () => {
               // ignore clipboard errors
             }
           }}
-          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-emerald-500/30 hover:bg-emerald-500/45 border border-emerald-400/45 text-emerald-100 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
         >
           {copiedProd ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-          <span>{copiedProd ? 'Copied!' : 'Copy Published Link'}</span>
+          <span>{copiedProd ? 'Copied!' : 'Copy Link'}</span>
         </button>
         <button
           type="button"
-          onClick={() => setDismissedDevTip(true)}
+          onClick={() => openHelperModal('dev-proxy-auth-block')}
+          className="px-2 py-0.5 rounded bg-amber-500/25 hover:bg-amber-500/40 text-amber-100 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          Fix Guide
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            try {
+              localStorage.setItem('olt_dismissed_dev_tip_v1', '1');
+            } catch {
+              // ignore storage errors
+            }
+            setDismissedDevTip(true);
+          }}
           className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer"
         >
           বুঝেছি
@@ -270,7 +304,7 @@ export const PWAInstallHelperModal: React.FC = () => {
   const [copiedStoreUrl, setCopiedStoreUrl] = useState(false);
   const [activeGuideTab, setActiveGuideTab] = useState<'chrome' | 'manifest'>('chrome');
 
-  if (!helperModalOpen || isInstalled) return null;
+  if (!helperModalOpen) return null;
 
   const banner = describeFailureBanner(failureReason, failureMessage, isInIframe, isIOS);
   const appOriginUrl = typeof window !== 'undefined' ? window.location.origin : '';
@@ -366,24 +400,26 @@ export const PWAInstallHelperModal: React.FC = () => {
             </div>
           </div>
 
-          {/* Specific Fix for "Failed to initialize applet / Failed to load app" on Android WebAPK */}
+          {/* Specific Fix for "Please wait while your application starts..." / "Failed to initialize applet" */}
           <div className="rounded-xl bg-rose-500/12 border border-rose-400/45 p-3.5 space-y-1.5 text-xs">
             <div className="font-semibold text-rose-200 flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
               <span>
-                ইনস্টল করা অ্যাপে &quot;Failed to initialize applet&quot; বা &quot;Failed to load app&quot; দেখালে করণীয়:
+                Google AI Studio না খুললে অ্যাপ না চলা (&quot;Please wait while your application starts...&quot;) সমাধান:
               </span>
             </div>
             <p className="text-[11.5px] text-rose-100/90 leading-relaxed">
-              যদি অ্যাপ খোলার পর নিচে <code className="px-1 py-0.5 rounded bg-black/35 text-rose-200">Chat | Preview | Artifacts</code> বার ও <strong>Failed to initialize applet</strong> আসে, তবে আপনি <strong>Google AI Studio এডিটর</strong> থেকে ইনস্টল করেছেন—সরাসরি OLT অ্যাপ লিংক থেকে নয়।
+              যদি কিছুক্ষণ কাজ করার পর বা AI Studio বন্ধ করলে <strong>&quot;Please wait while your application starts...&quot;</strong> দেখায় এবং AI Studio না খোলা পর্যন্ত না চলে, তবে অ্যাপটি অস্থায়ী <code className="px-1 py-0.5 rounded bg-black/35 text-rose-200">ais-dev</code> প্রিভিউ লিংক থেকে ইনস্টল হয়েছে।
               {isAiStudioWrapper ? ' (এখনো অ্যাপটি AI Studio ফ্রেমের ভেতরে খোলা আছে।)' : ''}
             </p>
             <ol className="list-decimal list-inside text-[11px] text-rose-100/85 space-y-1">
-              <li>হোম স্ক্রিন থেকে ওই নষ্ট অ্যাপ আইকনটি চেপে ধরে <strong>Uninstall</strong> করুন।</li>
               <li>
-                নিচের <strong>Copy Shared URL</strong> চাপুন (অথবা AI Studio থেকে <strong>Share App</strong> লিংক নিন) এবং সরাসরি <strong>Google Chrome</strong>-এ নতুন ট্যাবে পেস্ট করে ওপেন করুন।
+                <strong>ক্রেডিট কার্ড না থাকলে (Publish ছাড়াই):</strong> বর্তমান লিংকটি সরাসরি <strong>Google Chrome</strong>-এ খুলে Chrome মেনু (⋮) → <strong>Add to Home screen → Create shortcut</strong> ব্যবহার করুন এবং একবার পুরো ড্যাশবোর্ড লোড করুন (তাহলে অফলাইন ক্যাশ ও Firebase সিঙ্ক সেভ হয়ে যাবে)।
               </li>
-              <li>পুরোনো ক্যাশ আটকে থাকলে নিচের <strong>Reset App Cache &amp; SW</strong> বাটন চাপুন, তারপর Chrome মেনু থেকে পুনরায় <strong>Add to Home screen</strong> করুন।</li>
+              <li>
+                অথবা AI Studio থেকে প্রজেক্টটি ডাউনলোড/GitHub-এ নিয়ে ফ্রি Node.js হোস্টিংয়ে (যেমন Render) ডিপ্লয় করতে পারেন।
+              </li>
+              <li>পুরোনো ক্যাশ আটকে থাকলে নিচের <strong>Reset App Cache &amp; SW</strong> চাপুন, তারপর রিলোড দিন।</li>
             </ol>
           </div>
 

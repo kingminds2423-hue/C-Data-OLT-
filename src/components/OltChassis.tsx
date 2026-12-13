@@ -1,11 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BatteryCharging,
+  BatteryWarning,
   BellRing,
   ChevronDown,
   ChevronRight,
+  Cpu,
   EyeOff,
+  Fan,
   Flame,
   FolderTree,
   Layers,
@@ -14,6 +18,8 @@ import {
   RotateCcw,
   Signal,
   Sliders,
+  Thermometer,
+  Zap,
 } from 'lucide-react';
 import {
   OltPort,
@@ -27,6 +33,12 @@ import {
   evaluatePonPort,
   PonThresholdEvaluation,
 } from '../utils/ponThresholds';
+import {
+  analyzeUplinkPort,
+  loadUplinkConfigs,
+  UplinkCustomConfig,
+  UplinkTelemetrySummary,
+} from '../utils/uplinkTelemetry';
 
 interface OltChassisProps {
   ports: OltPort[];
@@ -396,6 +408,186 @@ const CopperRj45Icon: React.FC<{ active?: boolean; selected?: boolean; shutdown?
     );
   });
 
+interface VoltageRailEvaluation {
+  voltageV: number;
+  nominalLabel: '12V' | '24V' | '48V';
+  minV: number;
+  maxV: number;
+  warnBelowV: number;
+  critBelowV: number;
+  fillPct: number;
+  severity: 'optimal' | 'warning' | 'critical';
+}
+
+const evaluateVoltageRail = (voltageV: number): VoltageRailEvaluation => {
+  const nominalLabel: '12V' | '24V' | '48V' =
+    voltageV >= 40 ? '48V' : voltageV >= 20 ? '24V' : '12V';
+
+  const bounds =
+    nominalLabel === '48V'
+      ? { minV: 42.0, critBelowV: 44.0, warnBelowV: 46.5, maxV: 56.0 }
+      : nominalLabel === '24V'
+      ? { minV: 21.0, critBelowV: 22.0, warnBelowV: 23.2, maxV: 28.8 }
+      : { minV: 10.5, critBelowV: 11.5, warnBelowV: 12.2, maxV: 14.5 };
+
+  const fillPct = Number(
+    Math.max(
+      0,
+      Math.min(100, ((voltageV - bounds.minV) / (bounds.maxV - bounds.minV)) * 100)
+    ).toFixed(1)
+  );
+
+  let severity: 'optimal' | 'warning' | 'critical' = 'optimal';
+  if (voltageV < bounds.critBelowV) {
+    severity = 'critical';
+  } else if (voltageV < bounds.warnBelowV) {
+    severity = 'warning';
+  }
+
+  return {
+    voltageV,
+    nominalLabel,
+    ...bounds,
+    fillPct,
+    severity,
+  };
+};
+
+interface BatteryUpsTelemetrySummary {
+  available: boolean;
+  batteryRail: VoltageRailEvaluation | null;
+  upsRail: VoltageRailEvaluation | null;
+  inputVoltageV: number | null;
+  chargePct: number | null;
+  isLowBatteryCharge: boolean;
+  batteryState: NonNullable<OltSystemInfo['batteryState']>;
+  upsInputState: NonNullable<OltSystemInfo['upsInputState']>;
+  severity: 'optimal' | 'warning' | 'critical' | 'unavailable';
+  statusLabel: string;
+  ledClass: string;
+  ledTitle: string;
+}
+
+const LOW_BATTERY_WARNING_THRESHOLD_PCT = 20;
+
+const evaluateBatteryUpsTelemetry = (info: OltSystemInfo): BatteryUpsTelemetrySummary => {
+  const hasBat =
+    typeof info.batteryVoltageV === 'number' &&
+    Number.isFinite(info.batteryVoltageV) &&
+    info.batteryVoltageV > 0;
+  const hasUps =
+    typeof info.upsVoltageV === 'number' &&
+    Number.isFinite(info.upsVoltageV) &&
+    info.upsVoltageV > 0;
+  const psuFallbackV =
+    typeof info.psuVoltages?.[0] === 'number' &&
+    Number.isFinite(info.psuVoltages[0]) &&
+    info.psuVoltages[0] > 0
+      ? info.psuVoltages[0]
+      : null;
+
+  const batteryRail = hasBat ? evaluateVoltageRail(info.batteryVoltageV as number) : null;
+  const upsRail = hasUps ? evaluateVoltageRail(info.upsVoltageV as number) : null;
+  const inputVoltageV = upsRail ? upsRail.voltageV : psuFallbackV;
+
+  const chargePct =
+    typeof info.batteryChargePct === 'number' && Number.isFinite(info.batteryChargePct)
+      ? Math.max(0, Math.min(100, Math.round(info.batteryChargePct)))
+      : null;
+  const isLowBatteryCharge =
+    chargePct !== null && chargePct < LOW_BATTERY_WARNING_THRESHOLD_PCT;
+
+  const hasUpsState = Boolean(info.upsInputState && info.upsInputState !== 'Unavailable');
+  const hasBatteryState = Boolean(info.batteryState && info.batteryState !== 'Unavailable');
+  const available = Boolean(
+    batteryRail || upsRail || chargePct !== null || hasUpsState || hasBatteryState
+  );
+
+  const batteryState: NonNullable<OltSystemInfo['batteryState']> =
+    info.batteryState || (available ? 'Float' : 'Unavailable');
+  const upsInputState: NonNullable<OltSystemInfo['upsInputState']> =
+    info.upsInputState || (available ? 'AC Normal' : 'Unavailable');
+
+  if (!available) {
+    return {
+      available: false,
+      batteryRail: null,
+      upsRail: null,
+      inputVoltageV,
+      chargePct: null,
+      isLowBatteryCharge: false,
+      batteryState: 'Unavailable',
+      upsInputState: 'Unavailable',
+      severity: 'unavailable',
+      statusLabel: 'Not Reported',
+      ledClass: 'bg-slate-600',
+      ledTitle: 'BBU: Internal battery / UPS telemetry unavailable',
+    };
+  }
+
+  let severity: 'optimal' | 'warning' | 'critical' = 'optimal';
+  if (
+    batteryRail?.severity === 'critical' ||
+    upsRail?.severity === 'critical' ||
+    batteryState === 'Fault' ||
+    batteryState === 'Low' ||
+    (chargePct !== null && chargePct < 10)
+  ) {
+    severity = 'critical';
+  } else if (
+    isLowBatteryCharge ||
+    batteryRail?.severity === 'warning' ||
+    upsRail?.severity === 'warning' ||
+    batteryState === 'On Battery' ||
+    upsInputState === 'Battery Backup' ||
+    upsInputState === 'Bypass'
+  ) {
+    severity = 'warning';
+  }
+
+  const statusLabel = isLowBatteryCharge
+    ? `Low Battery (${chargePct}%)`
+    : severity === 'critical'
+    ? batteryState === 'Fault'
+      ? 'Battery Fault'
+      : 'Low Voltage'
+    : severity === 'warning'
+    ? batteryState === 'On Battery' || upsInputState === 'Battery Backup'
+      ? 'On Battery'
+      : 'Voltage Margin'
+    : batteryState === 'Charging'
+    ? 'Charging'
+    : 'Nominal';
+
+  const ledClass =
+    severity === 'critical' || isLowBatteryCharge
+      ? 'bg-rose-400 shadow-[0_0_6px_#FB7185] animate-pulse'
+      : severity === 'warning'
+      ? 'bg-amber-400 shadow-[0_0_6px_#FBBF24]'
+      : 'bg-emerald-400 shadow-[0_0_6px_#34D399]';
+
+  const parts: string[] = [];
+  if (chargePct !== null) parts.push(`Charge ${chargePct}%`);
+  if (inputVoltageV !== null) parts.push(`Input ${inputVoltageV.toFixed(2)}V`);
+  if (batteryRail) parts.push(`Battery ${batteryRail.voltageV.toFixed(2)}V (${batteryRail.nominalLabel})`);
+  parts.push(`UPS ${upsInputState}`);
+
+  return {
+    available: true,
+    batteryRail,
+    upsRail,
+    inputVoltageV,
+    chargePct,
+    isLowBatteryCharge,
+    batteryState,
+    upsInputState,
+    severity,
+    statusLabel,
+    ledClass,
+    ledTitle: `BBU ${statusLabel}: ${parts.join(' · ')}`,
+  };
+};
+
 export const OltChassis: React.FC<OltChassisProps> = React.memo(({
   ports,
   onus = [],
@@ -414,6 +606,7 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
   const [highlightedHeatTier, setHighlightedHeatTier] = useState<HeatTier | null>(null);
   const [highlightedRxTier, setHighlightedRxTier] = useState<RxHeatTier | null>(null);
   const [hoveredPonId, setHoveredPonId] = useState<string | null>(null);
+  const [healthTelemetryExpanded, setHealthTelemetryExpanded] = useState(true);
   const [sectorViewEnabled, setSectorViewEnabled] = useState<boolean>(() =>
     readJsonStorage<boolean>(SECTOR_VIEW_STORAGE_KEY, true)
   );
@@ -428,6 +621,19 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
   );
   const [sectorEditorOpen, setSectorEditorOpen] = useState(false);
   const [newSectorInput, setNewSectorInput] = useState('');
+  const [uplinkConfigs, setUplinkConfigs] = useState<Record<string, UplinkCustomConfig>>(() =>
+    loadUplinkConfigs()
+  );
+
+  useEffect(() => {
+    const syncConfigs = () => setUplinkConfigs(loadUplinkConfigs());
+    window.addEventListener('olt-uplink-config-updated', syncConfigs);
+    window.addEventListener('storage', syncConfigs);
+    return () => {
+      window.removeEventListener('olt-uplink-config-updated', syncConfigs);
+      window.removeEventListener('storage', syncConfigs);
+    };
+  }, []);
 
   const ponPorts = useMemo(() => ports.filter((p) => p.group === 'PON'), [ports]);
   const geCopperPorts = useMemo(() => ports.filter((p) => p.group === 'GE_COPPER'), [ports]);
@@ -435,6 +641,30 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
   const xgePorts = useMemo(() => ports.filter((p) => p.group === 'XGE'), [ports]);
   const mgmtPort = useMemo(() => ports.find((p) => p.group === 'MGMT'), [ports]);
   const consolePort = useMemo(() => ports.find((p) => p.group === 'CONSOLE'), [ports]);
+
+  const fiberUplinkSummaries = useMemo<UplinkTelemetrySummary[]>(() => {
+    return [...geSfpPorts, ...xgePorts].map((p) =>
+      analyzeUplinkPort(p, null, uplinkConfigs[p.id])
+    );
+  }, [geSfpPorts, xgePorts, uplinkConfigs]);
+
+  const uplinkSummaryById = useMemo(() => {
+    const map = new Map<string, UplinkTelemetrySummary>();
+    for (const u of fiberUplinkSummaries) map.set(u.port.id, u);
+    return map;
+  }, [fiberUplinkSummaries]);
+
+  const batteryTelemetry = useMemo(
+    () => evaluateBatteryUpsTelemetry(systemInfo),
+    [
+      systemInfo.batteryVoltageV,
+      systemInfo.upsVoltageV,
+      systemInfo.psuVoltages,
+      systemInfo.batteryChargePct,
+      systemInfo.batteryState,
+      systemInfo.upsInputState,
+    ]
+  );
 
   const onusByPon = useMemo(() => {
     const grouped = new Map<string, OnuDevice[]>();
@@ -1016,12 +1246,24 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
       borderBg = 'bg-amber-500/20 border-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.3)]';
     }
 
+    const uplinkInfo = uplinkSummaryById.get(port.id);
+    const uplinkTooltipSuffix =
+      uplinkInfo && uplinkInfo.isFiber
+        ? ` · Tx ${
+            uplinkInfo.txPowerDbm !== null
+              ? `${uplinkInfo.txPowerDbm > 0 ? '+' : ''}${uplinkInfo.txPowerDbm.toFixed(2)} dBm`
+              : '--'
+          } / Rx ${
+            uplinkInfo.rxPowerDbm !== null ? `${uplinkInfo.rxPowerDbm.toFixed(2)} dBm` : '--'
+          } · Len ${uplinkInfo.lengthMeters > 0 ? `${uplinkInfo.lengthMeters}m` : 'Not Set'}`
+        : '';
+
     return (
       <button
         key={port.id}
         type="button"
         onClick={() => onSelectPort(port.id)}
-        title={`${port.label} (${port.slotPort}) — ${port.status} · ${port.speed}`}
+        title={`${port.label} (${port.slotPort}) — ${port.status} · ${port.speed}${uplinkTooltipSuffix}`}
         className={`group flex flex-col items-center gap-1 transition-all duration-150 cursor-pointer focus-visible:outline-none ${
           dimmed ? 'opacity-30' : 'opacity-100'
         }`}
@@ -1436,13 +1678,13 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+          <div className="flex flex-wrap gap-2">
             {ponPorts.map((port) => {
               const currentSector = resolvedPortSectorMap.get(port.id) || 'North';
               return (
                 <label
                   key={port.id}
-                  className="flex flex-col gap-1 rounded-md bg-[#181242] border border-[#2F266B] px-2.5 py-1.5"
+                  className="flex-[1_1_140px] min-w-[136px] flex flex-col gap-1 rounded-md bg-[#181242] border border-[#2F266B] px-2.5 py-1.5"
                 >
                   <span className="text-[11px] font-mono font-semibold text-white tabular-nums">
                     {port.label} <span className="text-[#8E86BD] font-normal">({port.slotPort})</span>
@@ -1467,23 +1709,28 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
       )}
 
       <div className="flex flex-col xl:flex-row items-stretch xl:items-center gap-5">
-        {/* 3D Metallic Rackmount Chassis Frame */}
-        <div className="flex-1 min-w-0 overflow-x-auto">
-          <div className="preserve-dark-surface min-w-[820px]">
-            {/* Top 3D Perspective Bevel */}
-            <div
-              className="h-3.5 mx-2 rounded-t-sm"
-              style={{
-                background: 'linear-gradient(180deg, #2B2464 0%, #201A50 100%)',
-                clipPath: 'polygon(1.2% 0%, 98.8% 0%, 100% 100%, 0% 100%)',
-              }}
-            />
+        {/* 3D Metallic Rackmount Chassis Frame (Horizontal scroll on narrow mobile screens) */}
+        <div className="flex-1 min-w-0">
+          <div className="sm:hidden flex items-center justify-between text-[10px] font-mono text-[#8E87B8] mb-1.5 px-0.5">
+            <span>Chassis Front Panel ({systemInfo.model})</span>
+            <span>Swipe ↔</span>
+          </div>
+          <div className="overflow-x-auto pb-1.5 -mx-1 px-1">
+            <div className="preserve-dark-surface w-full min-w-[620px] sm:min-w-0">
+              {/* Top 3D Perspective Bevel */}
+              <div
+                className="h-3.5 mx-2 rounded-t-sm"
+                style={{
+                  background: 'linear-gradient(180deg, #2B2464 0%, #201A50 100%)',
+                  clipPath: 'polygon(1.2% 0%, 98.8% 0%, 100% 100%, 0% 100%)',
+                }}
+              />
 
-            {/* Main Rack Faceplate */}
-            <div className="rounded-[4px] bg-gradient-to-b from-[#231D54] via-[#1C1647] to-[#17123B] border border-[#393077] px-5 py-3.5 shadow-inner">
-              <div className="flex items-start justify-between gap-4">
+              {/* Main Rack Faceplate */}
+              <div className="rounded-[4px] bg-gradient-to-b from-[#231D54] via-[#1C1647] to-[#17123B] border border-[#393077] px-3.5 sm:px-5 py-3.5 shadow-inner">
+                <div className="flex flex-wrap items-end justify-between gap-x-5 gap-y-4">
                 {/* Left: Model Label + PON Ports (Grouped by Fiber Sectors or Flat) */}
-                <div className="flex flex-col gap-2.5 min-w-0">
+                <div className="flex-1 flex flex-col gap-2.5 min-w-[min(100%,260px)]">
                   <div className="flex flex-wrap items-center gap-3">
                     <span className="text-[13px] font-semibold tracking-wide text-[#D7D2F4]">
                       {systemInfo.model} ({ponPorts.length}-PON)
@@ -1580,18 +1827,18 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
                 </div>
 
                 {/* Middle: GE1-GE4 (Copper) + GE1-GE4 (SFP Combo) */}
-                <div className="flex items-center gap-2 self-end pb-1">
+                <div className="flex flex-wrap items-center gap-2 pb-1">
                   <div className="flex items-center gap-1.5">
                     {geCopperPorts.map(renderPortButton)}
                   </div>
-                  <div className="w-[1px] h-8 bg-[#342B70] mx-0.5 self-start mt-0.5" />
+                  <div className="hidden sm:block w-[1px] h-8 bg-[#342B70] mx-0.5 self-start mt-0.5" />
                   <div className="flex items-center gap-1.5">
                     {geSfpPorts.map(renderPortButton)}
                   </div>
                 </div>
 
                 {/* Right: CONSOLE (above MGMT), XGE1-XGE2, MGMT, and Chassis LEDs */}
-                <div className="flex items-end gap-5 self-end pb-1">
+                <div className="flex flex-wrap items-end gap-4 sm:gap-5 pb-1">
                   <div className="flex flex-col items-end gap-2">
                     {/* Console above MGMT */}
                     {consolePort && (
@@ -1622,16 +1869,46 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
 
                   {/* Status LEDs */}
                   <div className="grid grid-cols-2 gap-x-4 gap-y-2 pb-1 text-[9.5px] font-mono text-[#A8A1D1]">
-                    <div className="flex flex-col items-center gap-0.5">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34D399]" />
+                    <div
+                      className="flex flex-col items-center gap-0.5"
+                      title={`PWR1: ${
+                        typeof systemInfo.psuVoltages?.[0] === 'number'
+                          ? `${systemInfo.psuVoltages[0].toFixed(2)}V`
+                          : systemInfo.powerState
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          systemInfo.powerState === 'Fault'
+                            ? 'bg-rose-400 shadow-[0_0_6px_#FB7185]'
+                            : 'bg-emerald-400 shadow-[0_0_6px_#34D399]'
+                        }`}
+                      />
                       <span>PWR1</span>
                     </div>
                     <div className="flex flex-col items-center gap-0.5">
                       <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34D399]" />
                       <span>SYS</span>
                     </div>
-                    <div className="flex flex-col items-center gap-0.5">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34D399]" />
+                    <div
+                      className="flex flex-col items-center gap-0.5"
+                      title={`PWR2: ${
+                        systemInfo.powerCount >= 2
+                          ? typeof systemInfo.psuVoltages?.[1] === 'number'
+                            ? `${systemInfo.psuVoltages[1].toFixed(2)}V`
+                            : systemInfo.powerState
+                          : 'Not Installed'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          systemInfo.powerCount < 2
+                            ? 'bg-slate-600'
+                            : systemInfo.powerState === 'Fault'
+                            ? 'bg-amber-400 shadow-[0_0_6px_#FBBF24]'
+                            : 'bg-emerald-400 shadow-[0_0_6px_#34D399]'
+                        }`}
+                      />
                       <span>PWR2</span>
                     </div>
                     <div className="flex flex-col items-center gap-0.5">
@@ -1644,8 +1921,8 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
                       />
                       <span>ALM</span>
                     </div>
-                    <div className="flex flex-col items-center gap-0.5">
-                      <span className="w-2 h-2 rounded-full bg-slate-600" />
+                    <div className="flex flex-col items-center gap-0.5" title={batteryTelemetry.ledTitle}>
+                      <span className={`w-2 h-2 rounded-full ${batteryTelemetry.ledClass}`} />
                       <span>BBU</span>
                     </div>
                     <div className="flex flex-col items-center gap-0.5">
@@ -1656,6 +1933,7 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
                 </div>
               </div>
             </div>
+          </div>
           </div>
         </div>
 
@@ -1728,6 +2006,441 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
         </div>
       </div>
 
+      {/* Hardware Health Telemetry + Internal Battery / UPS Voltage Monitor */}
+      <div className="rounded-lg bg-[#120D33]/95 border border-[#2B2263] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setHealthTelemetryExpanded((prev) => !prev)}
+          aria-expanded={healthTelemetryExpanded}
+          className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#16103C] hover:bg-[#1C154A] border-b border-[#261E59] text-left cursor-pointer transition-colors"
+        >
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {healthTelemetryExpanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-[#A69FD1] shrink-0" />
+            )}
+            <Thermometer className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+            <span className="font-semibold text-white">Hardware Health Telemetry</span>
+            <span className="text-[11px] font-mono text-[#9E97C8] tabular-nums">
+              Temp {systemInfo.temperatureC > 0 ? `${systemInfo.temperatureC.toFixed(1)}°C` : '—'}
+              {' · '}
+              PSU {systemInfo.powerState}
+              {' · '}
+              Fans {systemInfo.fanState}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums">
+            {batteryTelemetry.isLowBatteryCharge && (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border bg-rose-500/20 border-rose-400/70 text-rose-200 font-semibold"
+              >
+                <AlertTriangle className="w-3 h-3 text-rose-300 shrink-0" />
+                <span>Low Battery Warning ({batteryTelemetry.chargePct}%)</span>
+              </span>
+            )}
+            {batteryTelemetry.available ? (
+              <span
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border ${
+                  batteryTelemetry.severity === 'critical' || batteryTelemetry.isLowBatteryCharge
+                    ? 'bg-rose-500/15 border-rose-500/50 text-rose-200'
+                    : batteryTelemetry.severity === 'warning'
+                    ? 'bg-amber-500/15 border-amber-500/50 text-amber-200'
+                    : 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                }`}
+              >
+                {batteryTelemetry.severity === 'critical' ||
+                batteryTelemetry.severity === 'warning' ||
+                batteryTelemetry.isLowBatteryCharge ? (
+                  <BatteryWarning className="w-3 h-3" />
+                ) : (
+                  <BatteryCharging className="w-3 h-3" />
+                )}
+                <span>
+                  Bat {batteryTelemetry.chargePct !== null ? `${batteryTelemetry.chargePct}%` : '—'}
+                  {' · '}
+                  In {batteryTelemetry.inputVoltageV !== null ? `${batteryTelemetry.inputVoltageV.toFixed(1)}V` : '—'}
+                  {' · '}
+                  UPS {batteryTelemetry.upsInputState}
+                </span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#32296B] bg-[#181242] text-[#8F88BA]">
+                <BatteryWarning className="w-3 h-3" />
+                <span>BBU/UPS Not Reported</span>
+              </span>
+            )}
+          </div>
+        </button>
+
+        {healthTelemetryExpanded && (
+          <div className="p-3 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-3 items-stretch">
+            {/* Chassis Thermal & Compute */}
+            <div className="xl:col-span-3 rounded-md bg-[#181242] border border-[#2C2366] p-3 flex flex-col justify-between gap-2.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#C8C2EB]">
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <Cpu className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span>Thermal &amp; Compute</span>
+                </span>
+                <span
+                  className={`font-mono text-[10.5px] tabular-nums whitespace-nowrap ${
+                    systemInfo.temperatureC >= 65
+                      ? 'text-rose-300'
+                      : systemInfo.temperatureC >= 55
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                  }`}
+                >
+                  {systemInfo.temperatureC > 0 ? `${systemInfo.temperatureC.toFixed(1)}°C` : '—'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
+                <div className="rounded bg-[#110C30] border border-[#251D58] px-2.5 py-1.5">
+                  <div className="text-[10px] text-[#8E87B8]">CPU Load</div>
+                  <div className="text-sm font-semibold text-white">{systemInfo.cpuPercent}%</div>
+                </div>
+                <div className="rounded bg-[#110C30] border border-[#251D58] px-2.5 py-1.5">
+                  <div className="text-[10px] text-[#8E87B8]">Memory</div>
+                  <div className="text-sm font-semibold text-white">{systemInfo.memoryPercent}%</div>
+                </div>
+              </div>
+              <div className="text-[10px] font-mono text-[#8E87B8] tabular-nums">
+                Free RAM: {systemInfo.memoryFreeMb} MB / {systemInfo.memoryTotalMb} MB
+              </div>
+            </div>
+
+            {/* PSU Voltage Rails & Fans */}
+            <div className="xl:col-span-3 rounded-md bg-[#181242] border border-[#2C2366] p-3 flex flex-col justify-between gap-2.5">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#C8C2EB]">
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  <Zap className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span>PSU Rails &amp; Cooling</span>
+                </span>
+                <span
+                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded border whitespace-nowrap ${
+                    systemInfo.powerState === 'Work' && systemInfo.fanState === 'Work'
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-rose-500/15 border-rose-500/50 text-rose-300'
+                  }`}
+                >
+                  {systemInfo.powerState === 'Work' && systemInfo.fanState === 'Work'
+                    ? 'Healthy'
+                    : 'Fault'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
+                <div className="rounded bg-[#110C30] border border-[#251D58] px-2.5 py-1.5">
+                  <div className="text-[10px] text-[#8E87B8]">
+                    PSU ({systemInfo.powerCount}x)
+                  </div>
+                  <div className="text-xs font-semibold text-white mt-0.5 break-words">
+                    {systemInfo.psuVoltages && systemInfo.psuVoltages.length > 0
+                      ? systemInfo.psuVoltages.map((v) => `${v.toFixed(2)}V`).join(' · ')
+                      : '—'}
+                  </div>
+                </div>
+                <div className="rounded bg-[#110C30] border border-[#251D58] px-2.5 py-1.5">
+                  <div className="text-[10px] text-[#8E87B8] inline-flex items-center gap-1">
+                    <Fan className="w-2.5 h-2.5 text-cyan-300" />
+                    <span>Fans ({systemInfo.fanCount}x)</span>
+                  </div>
+                  <div className="text-xs font-semibold text-white mt-0.5">
+                    {systemInfo.fanRpm && systemInfo.fanRpm.length > 0
+                      ? `${Math.round(
+                          systemInfo.fanRpm.reduce((a, b) => a + b, 0) / systemInfo.fanRpm.length
+                        )} RPM`
+                      : '—'}
+                  </div>
+                </div>
+              </div>
+              <div className="text-[10px] font-mono text-[#8E87B8] tabular-nums">
+                Fan Array:{' '}
+                {systemInfo.fanRpm && systemInfo.fanRpm.length > 0
+                  ? systemInfo.fanRpm.map((r, i) => `F${i + 1} ${r}`).join(' · ')
+                  : 'Not reported'}
+              </div>
+            </div>
+
+            {/* Internal Battery Charge, Input Voltage & UPS Status */}
+            <div className="md:col-span-2 xl:col-span-6 rounded-md bg-[#181242] border border-[#2C2366] p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#C8C2EB]">
+                  {batteryTelemetry.severity === 'critical' ||
+                  batteryTelemetry.severity === 'warning' ||
+                  batteryTelemetry.isLowBatteryCharge ? (
+                    <BatteryWarning className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  ) : (
+                    <BatteryCharging className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  )}
+                  <span>Battery Charge, Input Voltage &amp; UPS Status</span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                  {batteryTelemetry.isLowBatteryCharge && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border bg-rose-500/20 border-rose-400/65 text-rose-200 font-semibold whitespace-nowrap">
+                      <AlertTriangle className="w-3 h-3 text-rose-300" />
+                      <span>Health Warning (&lt;20%)</span>
+                    </span>
+                  )}
+                  <span
+                    className={`px-1.5 py-0.5 rounded border whitespace-nowrap ${
+                      batteryTelemetry.severity === 'critical' || batteryTelemetry.isLowBatteryCharge
+                        ? 'bg-rose-500/15 border-rose-500/50 text-rose-200'
+                        : batteryTelemetry.severity === 'warning'
+                        ? 'bg-amber-500/15 border-amber-500/50 text-amber-200'
+                        : batteryTelemetry.severity === 'optimal'
+                        ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                        : 'bg-[#120D33] border-[#332A73] text-[#8F88BA]'
+                    }`}
+                  >
+                    {batteryTelemetry.statusLabel}
+                  </span>
+                  {batteryTelemetry.available && (
+                    <span className="px-1.5 py-0.5 rounded border border-[#332A73] bg-[#120D33] text-[#B8B2DC] whitespace-nowrap">
+                      UPS: {batteryTelemetry.upsInputState}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {batteryTelemetry.available ? (
+                <div className="space-y-2">
+                  {/* Unified 3-Metric Strip: Charge Level, Input Voltage, UPS Status */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] font-mono tabular-nums">
+                    <div
+                      className={`rounded border px-2.5 py-1.5 ${
+                        batteryTelemetry.isLowBatteryCharge
+                          ? 'bg-rose-500/12 border-rose-400/55'
+                          : 'bg-[#110C30] border-[#251D58]'
+                      }`}
+                    >
+                      <div className="text-[10px] text-[#8E87B8]">Battery Charge</div>
+                      <div
+                        className={`text-sm font-semibold ${
+                          batteryTelemetry.isLowBatteryCharge
+                            ? 'text-rose-300'
+                            : batteryTelemetry.chargePct !== null && batteryTelemetry.chargePct < 45
+                            ? 'text-amber-300'
+                            : 'text-emerald-300'
+                        }`}
+                      >
+                        {batteryTelemetry.chargePct !== null ? `${batteryTelemetry.chargePct}%` : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded bg-[#110C30] border border-[#251D58] px-2.5 py-1.5">
+                      <div className="text-[10px] text-[#8E87B8]">Input Voltage</div>
+                      <div className="text-sm font-semibold text-cyan-200">
+                        {batteryTelemetry.inputVoltageV !== null
+                          ? `${batteryTelemetry.inputVoltageV.toFixed(2)} V`
+                          : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded bg-[#110C30] border border-[#251D58] px-2.5 py-1.5">
+                      <div className="text-[10px] text-[#8E87B8]">UPS Status</div>
+                      <div
+                        className={`text-xs font-semibold truncate mt-0.5 ${
+                          batteryTelemetry.upsInputState === 'Battery Backup' ||
+                          batteryTelemetry.upsInputState === 'Bypass'
+                            ? 'text-amber-300'
+                            : batteryTelemetry.upsInputState === 'AC Normal'
+                            ? 'text-emerald-300'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {batteryTelemetry.upsInputState}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2.5">
+                    {(batteryTelemetry.batteryRail || batteryTelemetry.chargePct !== null) && (
+                      <div className="flex-[1_1_250px] min-w-[min(100%,230px)] rounded bg-[#110C30] border border-[#251D58] px-3 py-2 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
+                          <span className="text-[#9E97C8]">Internal Battery Bank</span>
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#1B1547] border border-[#352B75] text-cyan-200 whitespace-nowrap">
+                            {batteryTelemetry.batteryRail
+                              ? `${batteryTelemetry.batteryRail.nominalLabel} · ${batteryTelemetry.batteryState}`
+                              : batteryTelemetry.batteryState}
+                          </span>
+                        </div>
+
+                        {/* Radial Gauge Chart Display */}
+                        <div className="flex flex-wrap items-center gap-3 py-1">
+                          <div className="relative w-16 h-16 shrink-0 flex items-center justify-center">
+                            <svg className="w-16 h-16 transform -rotate-90" viewBox="0 0 36 36">
+                              <path
+                                className="text-[#1C1647]"
+                                strokeWidth="3.5"
+                                stroke="currentColor"
+                                fill="none"
+                                d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                              />
+                              <path
+                                className={`transition-all duration-500 ${
+                                  batteryTelemetry.isLowBatteryCharge ||
+                                  batteryTelemetry.severity === 'critical'
+                                    ? 'text-rose-400'
+                                    : batteryTelemetry.severity === 'warning'
+                                    ? 'text-amber-400'
+                                    : 'text-emerald-400'
+                                }`}
+                                strokeDasharray={`${batteryTelemetry.chargePct ?? 0}, 100`}
+                                strokeWidth="3.5"
+                                strokeLinecap="round"
+                                stroke="currentColor"
+                                fill="none"
+                                d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                              />
+                            </svg>
+                            <div className="absolute inset-0 flex flex-col items-center justify-center text-center font-mono">
+                              <span
+                                className={`text-xs font-bold tabular-nums ${
+                                  batteryTelemetry.isLowBatteryCharge ? 'text-rose-300' : 'text-white'
+                                }`}
+                              >
+                                {batteryTelemetry.chargePct !== null
+                                  ? `${batteryTelemetry.chargePct}%`
+                                  : '—'}
+                              </span>
+                              <span className="text-[9px] text-[#8E87B8] leading-none">SoC</span>
+                            </div>
+                          </div>
+
+                          <div className="flex-1 min-w-[160px] space-y-1 font-mono tabular-nums">
+                            <div className="flex flex-wrap items-baseline justify-between gap-1.5">
+                              <span
+                                className={`text-base font-bold ${
+                                  batteryTelemetry.batteryRail?.severity === 'critical'
+                                    ? 'text-rose-300'
+                                    : batteryTelemetry.batteryRail?.severity === 'warning'
+                                    ? 'text-amber-300'
+                                    : 'text-emerald-300'
+                                }`}
+                              >
+                                {batteryTelemetry.batteryRail
+                                  ? `${batteryTelemetry.batteryRail.voltageV.toFixed(2)} V`
+                                  : '—'}
+                              </span>
+                              {batteryTelemetry.chargePct !== null && (
+                                <span className="text-[10px] text-cyan-300 font-semibold bg-cyan-950/40 px-1.5 py-0.5 rounded border border-cyan-800/50 whitespace-nowrap">
+                                  ~{Math.round((batteryTelemetry.chargePct / 100) * 340)} min runtime
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-[#9E97C8] truncate">
+                              Est. UPS Backup @ 42W Chassis Load
+                            </div>
+                          </div>
+                        </div>
+
+                        {batteryTelemetry.batteryRail && (
+                          <>
+                            <div className="h-1.5 rounded-full bg-[#1C1647] overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-300 ${
+                                  batteryTelemetry.batteryRail.severity === 'critical'
+                                    ? 'bg-rose-400'
+                                    : batteryTelemetry.batteryRail.severity === 'warning'
+                                    ? 'bg-amber-400'
+                                    : 'bg-emerald-400'
+                                }`}
+                                style={{ width: `${batteryTelemetry.batteryRail.fillPct}%` }}
+                              />
+                            </div>
+                            <div className="flex justify-between text-[9.5px] font-mono text-[#7C75A6] tabular-nums">
+                              <span>Min {batteryTelemetry.batteryRail.minV.toFixed(1)}V</span>
+                              <span>Warn &lt;{batteryTelemetry.batteryRail.warnBelowV.toFixed(1)}V</span>
+                              <span>Max {batteryTelemetry.batteryRail.maxV.toFixed(1)}V</span>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {batteryTelemetry.upsRail && (
+                      <div className="flex-[1_1_220px] min-w-[min(100%,210px)] rounded bg-[#110C30] border border-[#251D58] px-3 py-2 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px]">
+                          <span className="text-[#9E97C8]">UPS / DC Bus Input</span>
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#1B1547] border border-[#352B75] text-cyan-200 whitespace-nowrap">
+                            {batteryTelemetry.upsRail.nominalLabel} Bus
+                          </span>
+                        </div>
+                        <div className="flex items-baseline justify-between font-mono tabular-nums">
+                          <span
+                            className={`text-base font-bold ${
+                              batteryTelemetry.upsRail.severity === 'critical'
+                                ? 'text-rose-300'
+                                : batteryTelemetry.upsRail.severity === 'warning'
+                                ? 'text-amber-300'
+                                : 'text-cyan-200'
+                            }`}
+                          >
+                            {batteryTelemetry.upsRail.voltageV.toFixed(2)} V
+                          </span>
+                          <span className="text-[10.5px] text-[#9E97C8]">
+                            {batteryTelemetry.upsInputState}
+                          </span>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-[#1C1647] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              batteryTelemetry.upsRail.severity === 'critical'
+                                ? 'bg-rose-400'
+                                : batteryTelemetry.upsRail.severity === 'warning'
+                                ? 'bg-amber-400'
+                                : 'bg-cyan-400'
+                            }`}
+                            style={{ width: `${batteryTelemetry.upsRail.fillPct}%` }}
+                          />
+                        </div>
+                        <div className="flex justify-between text-[9.5px] font-mono text-[#7C75A6] tabular-nums">
+                          <span>Min {batteryTelemetry.upsRail.minV.toFixed(1)}V</span>
+                          <span>Warn &lt;{batteryTelemetry.upsRail.warnBelowV.toFixed(1)}V</span>
+                          <span>Max {batteryTelemetry.upsRail.maxV.toFixed(1)}V</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {(batteryTelemetry.isLowBatteryCharge ||
+                    batteryTelemetry.severity === 'warning' ||
+                    batteryTelemetry.severity === 'critical') && (
+                    <div
+                      role="alert"
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] border ${
+                        batteryTelemetry.isLowBatteryCharge || batteryTelemetry.severity === 'critical'
+                          ? 'bg-rose-500/15 border-rose-500/45 text-rose-200'
+                          : 'bg-amber-500/15 border-amber-500/45 text-amber-200'
+                      }`}
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {batteryTelemetry.isLowBatteryCharge
+                          ? `Low battery charge health warning (${batteryTelemetry.chargePct}% < 20%) — verify AC mains and UPS battery reserve immediately.`
+                          : batteryTelemetry.severity === 'critical'
+                          ? 'Battery/UPS voltage below critical reserve threshold — inspect rectifier & battery bank.'
+                          : 'Running on backup margin or voltage approaching low threshold — verify AC mains & charger.'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded bg-[#110C30] border border-dashed border-[#2C2366] px-3 py-3 text-[11px] text-[#8F88BA] flex items-center gap-2">
+                  <BatteryWarning className="w-4 h-4 text-[#6F689C] shrink-0" />
+                  <span>
+                    BBU / UPS battery charge and input voltage telemetry is not reported by this OLT or sensors are currently offline.
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Live PON Segment Strip: Bandwidth Utilization Mode */}
       {overlayMode === 'bandwidth' && ponStatsList.length > 0 && (
         <div className="pt-2 border-t border-[#261E59] space-y-3">
@@ -1779,7 +2492,7 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
                 )}
 
                 {!isCollapsed && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
                     {items.map((item) => {
                       const heat = HEAT_STYLES[item.tier];
                       const isHighlighted = inspectedPon?.port.id === item.port.id;
@@ -1791,7 +2504,7 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
                           onClick={() => onSelectPort(item.port.id)}
                           onMouseEnter={() => setHoveredPonId(item.port.id)}
                           onMouseLeave={() => setHoveredPonId(null)}
-                          className={`text-left rounded-lg px-3 py-2 border transition-all cursor-pointer ${
+                          className={`w-full text-left rounded-lg px-3 py-2.5 border transition-all cursor-pointer flex flex-col justify-between ${
                             hasAlert
                               ? 'bg-rose-500/10 border-rose-400/70'
                               : isHighlighted
@@ -1847,11 +2560,11 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
                               {item.activeOnuCount}/{item.totalOnuCount} ONUs
                             </span>
                           </div>
-                          <div className="mt-0.5 flex items-center justify-between text-[10px] text-[#857DB5] truncate">
-                            <span className={`truncate ${hasAlert ? 'text-rose-300 font-medium' : ''}`}>
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-[#857DB5] min-w-0">
+                            <span className={`truncate min-w-0 ${hasAlert ? 'text-rose-300 font-medium' : ''}`}>
                               {hasAlert ? item.evalInfo.alertSummary.join(' · ') : item.port.description}
                             </span>
-                            <span className="font-mono shrink-0 ml-2 tabular-nums">
+                            <span className="font-mono shrink-0 whitespace-nowrap tabular-nums">
                               ↓{item.downMbps.toFixed(0)}M ↑{item.upMbps.toFixed(0)}M
                             </span>
                           </div>
@@ -1919,7 +2632,7 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
                 )}
 
                 {!isCollapsed && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
                     {items.map((item) => {
                       const rxHeat = RX_HEAT_STYLES[item.rxTier];
                       const isHighlighted = inspectedPon?.port.id === item.port.id;
@@ -1936,7 +2649,7 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
                           key={item.port.id}
                           onMouseEnter={() => setHoveredPonId(item.port.id)}
                           onMouseLeave={() => setHoveredPonId(null)}
-                          className={`rounded-lg px-3 py-2 border transition-all flex flex-col justify-between gap-1.5 ${
+                          className={`w-full rounded-lg px-3 py-2.5 border transition-all flex flex-col justify-between gap-1.5 ${
                             item.rxTier === 'failing'
                               ? 'bg-rose-500/10 border-rose-400/65'
                               : item.rxTier === 'marginal'
@@ -2069,6 +2782,116 @@ export const OltChassis: React.FC<OltChassisProps> = React.memo(({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Fiber Uplink SFP Telemetry Strip (GE5–GE8 & XGE Optical Cable TX/RX & Length Meter) */}
+      {fiberUplinkSummaries.length > 0 && (
+        <div className="pt-2 border-t border-[#261E59] space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs">
+              <Network className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              <span className="font-semibold text-white">
+                Optical Uplink SFP Telemetry (GE5–GE8 &amp; XGE)
+              </span>
+              <span className="text-[11px] font-mono text-[#9E97C8] tabular-nums">
+                {fiberUplinkSummaries.filter((u) => u.isUp).length}/{fiberUplinkSummaries.length} Up
+              </span>
+            </div>
+            {onOpenPortInsights && (
+              <button
+                type="button"
+                onClick={() => onOpenPortInsights()}
+                className="text-[11px] font-medium text-cyan-300 hover:text-cyan-200 cursor-pointer"
+              >
+                Open Uplink Insights →
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
+            {fiberUplinkSummaries
+              .filter((u) => u.isUp || u.txPowerDbm !== null || u.rxPowerDbm !== null || u.lengthMeters > 0 || selectedPortId === u.port.id)
+              .map((u) => {
+                const isSelected = selectedPortId === u.port.id;
+                const lengthBadge =
+                  u.lengthMeters > 0
+                    ? `${u.lengthMeters.toLocaleString()} m${
+                        u.lengthSource === 'optical-estimated' ? ' (Est)' : ''
+                      }`
+                    : 'Not Set';
+                return (
+                  <button
+                    key={u.port.id}
+                    type="button"
+                    onClick={() => onSelectPort(u.port.id)}
+                    className={`w-full text-left rounded-lg px-3 py-2.5 border transition-all cursor-pointer space-y-1.5 ${
+                      isSelected
+                        ? 'bg-[#1E1752] border-amber-400/70'
+                        : u.isUp
+                        ? 'bg-[#120D33] border-emerald-500/40 hover:border-cyan-400/60'
+                        : 'bg-[#120D33] border-[#271F5A] hover:border-[#3E3388]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            u.isUp ? 'bg-emerald-400' : 'bg-slate-500'
+                          }`}
+                        />
+                        <span className="text-xs font-mono font-semibold text-white">
+                          {u.port.label}
+                        </span>
+                        <span className="text-[10px] font-mono text-[#8D85BA]">
+                          ({u.port.slotPort})
+                        </span>
+                      </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border tabular-nums ${
+                          u.isUp
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                            : 'bg-slate-700/30 text-slate-400 border-slate-600/40'
+                        }`}
+                      >
+                        {u.port.status} · {u.port.speed}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1 border-t border-white/10 text-[10.5px] font-mono tabular-nums">
+                      <span className="text-slate-200">
+                        Tx:{' '}
+                        <span className="text-white font-semibold">
+                          {u.txPowerDbm !== null
+                            ? `${u.txPowerDbm > 0 ? '+' : ''}${u.txPowerDbm.toFixed(2)} dBm`
+                            : '--'}
+                        </span>
+                      </span>
+                      <span className="text-emerald-300 text-right">
+                        Rx:{' '}
+                        <span className="font-semibold">
+                          {u.rxPowerDbm !== null ? `${u.rxPowerDbm.toFixed(2)} dBm` : '--'}
+                        </span>
+                      </span>
+                      <span className="text-cyan-200">
+                        Len: <span className="font-semibold">{lengthBadge}</span>
+                      </span>
+                      <span className="text-[#B5AFDA] text-right">
+                        ↓{u.downloadMbps.toFixed(0)}M ↑{u.uploadMbps.toFixed(0)}M
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-[#857DB5] min-w-0">
+                      <span className="truncate min-w-0">{u.peerName}</span>
+                      <span className="font-mono shrink-0 tabular-nums">
+                        {u.temperatureC !== null ? `${u.temperatureC.toFixed(1)}°C` : '--'}
+                        {u.biasMa !== null ? ` · ${u.biasMa.toFixed(1)}mA` : ''}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+          </div>
         </div>
       )}
     </section>

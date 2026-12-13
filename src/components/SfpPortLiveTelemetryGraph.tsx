@@ -36,9 +36,9 @@ export interface SfpPortStreamSummary {
 
 export interface SfpPortMetricPoint {
   time: string;
-  txPowerDbm: number;
-  rxPowerDbm: number;
-  temperatureC: number;
+  txPowerDbm: number | null;
+  rxPowerDbm: number | null;
+  temperatureC: number | null;
   totalMbps: number;
   downloadMbps: number;
   uploadMbps: number;
@@ -50,6 +50,7 @@ interface SfpPortLiveTelemetryGraphProps {
   selectedPortId: string;
   onSelectPortId: (portId: string) => void;
   isStreaming: boolean;
+  isDemoMode?: boolean;
 }
 
 type ViewLayoutMode = 'focused' | 'matrix';
@@ -63,13 +64,14 @@ function formatClockTime(d: Date): string {
 function buildInitialBufferForPort(
   summary: SfpPortStreamSummary,
   ponHistory: PonBandwidthSample[],
-  maxPoints: number
+  maxPoints: number,
+  isDemoMode: boolean
 ): SfpPortMetricPoint[] {
   const { port, downloadMbps, uploadMbps } = summary;
   const isUp = port.status === 'Up';
-  const baseTx = port.txPowerDbm ?? (isUp ? 4.2 : -40);
-  const baseRx = port.rxPowerDbm ?? (isUp ? -18.5 : -40);
-  const baseTemp = port.temperatureC ?? (isUp ? 41.5 : 29.0);
+  const baseTx = port.txPowerDbm;
+  const baseRx = port.rxPowerDbm;
+  const baseTemp = port.temperatureC;
 
   const historySlice = ponHistory.slice(-Math.min(maxPoints, 24));
   const points: SfpPortMetricPoint[] = historySlice.map((sample, idx) => {
@@ -81,13 +83,26 @@ function buildInitialBufferForPort(
     const up = isUp
       ? Number((ponSample?.upMbps ?? sfpSample?.upMbps ?? uploadMbps).toFixed(1))
       : 0;
-    const wave = Math.sin(idx * 0.65);
+    const wave = isDemoMode ? Math.sin(idx * 0.65) : 0;
+
+    const rawTx = sfpSample?.txPowerDbm ?? baseTx;
+    const rawRx = sfpSample?.rxPowerDbm ?? baseRx;
+    const rawTemp = sfpSample?.temperatureC ?? baseTemp;
 
     return {
       time: sample.time,
-      txPowerDbm: Number((baseTx + (isUp ? wave * 0.04 : 0)).toFixed(2)),
-      rxPowerDbm: Number((baseRx + (isUp ? wave * 0.08 : 0)).toFixed(2)),
-      temperatureC: Number((baseTemp + wave * (isUp ? 0.35 : 0.1)).toFixed(1)),
+      txPowerDbm:
+        rawTx !== null && Number.isFinite(rawTx)
+          ? Number((rawTx + (isUp ? wave * 0.04 : 0)).toFixed(2))
+          : null,
+      rxPowerDbm:
+        rawRx !== null && Number.isFinite(rawRx)
+          ? Number((rawRx + (isUp ? wave * 0.08 : 0)).toFixed(2))
+          : null,
+      temperatureC:
+        rawTemp !== null && Number.isFinite(rawTemp)
+          ? Number((rawTemp + wave * (isUp ? 0.35 : 0.1)).toFixed(1))
+          : null,
       totalMbps: Number((down + up).toFixed(1)),
       downloadMbps: down,
       uploadMbps: up,
@@ -97,9 +112,9 @@ function buildInitialBufferForPort(
   if (points.length === 0) {
     points.push({
       time: formatClockTime(new Date()),
-      txPowerDbm: Number(baseTx.toFixed(2)),
-      rxPowerDbm: Number(baseRx.toFixed(2)),
-      temperatureC: Number(baseTemp.toFixed(1)),
+      txPowerDbm: baseTx !== null && Number.isFinite(baseTx) ? Number(baseTx.toFixed(2)) : null,
+      rxPowerDbm: baseRx !== null && Number.isFinite(baseRx) ? Number(baseRx.toFixed(2)) : null,
+      temperatureC: baseTemp !== null && Number.isFinite(baseTemp) ? Number(baseTemp.toFixed(1)) : null,
       totalMbps: Number((downloadMbps + uploadMbps).toFixed(1)),
       downloadMbps: Number(downloadMbps.toFixed(1)),
       uploadMbps: Number(uploadMbps.toFixed(1)),
@@ -115,6 +130,7 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
   selectedPortId,
   onSelectPortId,
   isStreaming,
+  isDemoMode = false,
 }) => {
   const [layoutMode, setLayoutMode] = useState<ViewLayoutMode>('focused');
   const [focusedPortId, setFocusedPortId] = useState<string>(() => {
@@ -145,13 +161,18 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
       const next: Record<string, SfpPortMetricPoint[]> = { ...prev };
       for (const summary of sfpSummaries) {
         if (!next[summary.port.id] || next[summary.port.id].length === 0) {
-          next[summary.port.id] = buildInitialBufferForPort(summary, ponHistory, windowPoints);
+          next[summary.port.id] = buildInitialBufferForPort(
+            summary,
+            ponHistory,
+            windowPoints,
+            isDemoMode
+          );
           changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [sfpSummaries, ponHistory, windowPoints]);
+  }, [sfpSummaries, ponHistory, windowPoints, isDemoMode]);
 
   // Live 1.5s multi-metric streaming tick across ALL SFP ports independently
   useEffect(() => {
@@ -166,44 +187,56 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
           const existing =
             prev[port.id] && prev[port.id].length > 0
               ? prev[port.id]
-              : buildInitialBufferForPort(summary, ponHistory, windowPoints);
+              : buildInitialBufferForPort(summary, ponHistory, windowPoints, isDemoMode);
           const last = existing[existing.length - 1];
           const isUp = port.status === 'Up';
 
-          const txBase = port.txPowerDbm ?? (isUp ? 4.2 : -40);
-          const rxBase = port.rxPowerDbm ?? (isUp ? -18.5 : -40);
-          const tempBase = port.temperatureC ?? (isUp ? 41.5 : 29.0);
+          const txBase = port.txPowerDbm;
+          const rxBase = port.rxPowerDbm;
+          const tempBase = port.temperatureC;
 
-          const nextDown = isUp
+          const nextDown = !isUp
+            ? 0
+            : isDemoMode
             ? Number(
                 Math.max(
                   0,
                   downloadMbps + (Math.random() - 0.48) * Math.max(1.8, downloadMbps * 0.045)
                 ).toFixed(1)
               )
-            : 0;
-          const nextUp = isUp
+            : Number(downloadMbps.toFixed(1));
+          const nextUp = !isUp
+            ? 0
+            : isDemoMode
             ? Number(
                 Math.max(
                   0,
                   uploadMbps + (Math.random() - 0.48) * Math.max(0.7, uploadMbps * 0.05)
                 ).toFixed(1)
               )
-            : 0;
+            : Number(uploadMbps.toFixed(1));
 
-          // Smooth random-walk temperature drift tethered to transceiver sensor baseline
           const prevTemp = last?.temperatureC ?? tempBase;
-          const tempMeanPull = (tempBase - prevTemp) * 0.25;
-          const nextTemp = Number(
-            Math.max(15, Math.min(85, prevTemp + tempMeanPull + (Math.random() - 0.5) * 0.35)).toFixed(1)
-          );
+          const nextTemp =
+            tempBase !== null && Number.isFinite(tempBase)
+              ? isDemoMode && prevTemp !== null
+                ? Number(
+                    Math.max(
+                      15,
+                      Math.min(85, prevTemp + (tempBase - prevTemp) * 0.25 + (Math.random() - 0.5) * 0.35)
+                    ).toFixed(1)
+                  )
+                : Number(tempBase.toFixed(1))
+              : null;
 
-          const nextTx = Number(
-            (txBase + (isUp ? (Math.random() - 0.5) * 0.08 : 0)).toFixed(2)
-          );
-          const nextRx = Number(
-            (rxBase + (isUp ? (Math.random() - 0.5) * 0.14 : 0)).toFixed(2)
-          );
+          const nextTx =
+            txBase !== null && Number.isFinite(txBase)
+              ? Number((txBase + (isDemoMode && isUp ? (Math.random() - 0.5) * 0.08 : 0)).toFixed(2))
+              : null;
+          const nextRx =
+            rxBase !== null && Number.isFinite(rxBase)
+              ? Number((rxBase + (isDemoMode && isUp ? (Math.random() - 0.5) * 0.14 : 0)).toFixed(2))
+              : null;
 
           const sample: SfpPortMetricPoint = {
             time: nowLabel,
@@ -222,12 +255,17 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
     }, 1500);
 
     return () => clearInterval(timer);
-  }, [isStreaming, sfpSummaries, ponHistory, windowPoints]);
+  }, [isStreaming, sfpSummaries, ponHistory, windowPoints, isDemoMode]);
 
   const handleResetBuffers = () => {
     const fresh: Record<string, SfpPortMetricPoint[]> = {};
     for (const summary of sfpSummaries) {
-      fresh[summary.port.id] = buildInitialBufferForPort(summary, ponHistory, windowPoints);
+      fresh[summary.port.id] = buildInitialBufferForPort(
+        summary,
+        ponHistory,
+        windowPoints,
+        isDemoMode
+      );
     }
     setPortStreams(fresh);
   };
@@ -469,12 +507,14 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
             <div className="space-y-0.5">
               <div className="text-[11px] text-[#9E97C8]">Optical Tx / OLT Rx</div>
               <div className="font-mono tabular-nums text-base sm:text-lg font-semibold text-white">
-                {latestPoint
+                {latestPoint?.txPowerDbm !== null && latestPoint?.txPowerDbm !== undefined
                   ? `${latestPoint.txPowerDbm > 0 ? '+' : ''}${latestPoint.txPowerDbm.toFixed(2)}`
                   : '--'}{' '}
                 <span className="text-xs text-[#8B83B8]">/</span>{' '}
                 <span className="text-cyan-300">
-                  {latestPoint ? `${latestPoint.rxPowerDbm.toFixed(2)}` : '--'}
+                  {latestPoint?.rxPowerDbm !== null && latestPoint?.rxPowerDbm !== undefined
+                    ? `${latestPoint.rxPowerDbm.toFixed(2)}`
+                    : '--'}
                 </span>{' '}
                 <span className="text-xs font-normal text-[#9E97C8]">dBm</span>
               </div>
@@ -499,7 +539,9 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
             <div className="space-y-0.5">
               <div className="text-[11px] text-[#9E97C8]">Transceiver Temp</div>
               <div className="font-mono tabular-nums text-base sm:text-lg font-semibold text-amber-300">
-                {latestPoint ? `${latestPoint.temperatureC.toFixed(1)}` : '--'}{' '}
+                {latestPoint?.temperatureC !== null && latestPoint?.temperatureC !== undefined
+                  ? `${latestPoint.temperatureC.toFixed(1)}`
+                  : '--'}{' '}
                 <span className="text-xs font-normal text-[#9E97C8]">°C</span>
               </div>
               <div
@@ -554,10 +596,16 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
                   </div>
                   <div className="flex items-center gap-4 text-[11px] font-mono tabular-nums">
                     <span className="text-emerald-300">
-                      ● Tx: {latestPoint ? `${latestPoint.txPowerDbm.toFixed(2)} dBm` : '--'}
+                      ● Tx:{' '}
+                      {latestPoint?.txPowerDbm !== null && latestPoint?.txPowerDbm !== undefined
+                        ? `${latestPoint.txPowerDbm.toFixed(2)} dBm`
+                        : '--'}
                     </span>
                     <span className="text-cyan-300">
-                      ● OLT Rx: {latestPoint ? `${latestPoint.rxPowerDbm.toFixed(2)} dBm` : '--'}
+                      ● OLT Rx:{' '}
+                      {latestPoint?.rxPowerDbm !== null && latestPoint?.rxPowerDbm !== undefined
+                        ? `${latestPoint.rxPowerDbm.toFixed(2)} dBm`
+                        : '--'}
                     </span>
                   </div>
                 </div>
@@ -603,6 +651,7 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
                         stroke="#10B981"
                         strokeWidth={2.2}
                         dot={false}
+                        connectNulls
                         isAnimationActive={false}
                       />
                       <Line
@@ -612,6 +661,7 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
                         stroke="#06B6D4"
                         strokeWidth={2}
                         dot={false}
+                        connectNulls
                         isAnimationActive={false}
                       />
                     </LineChart>
@@ -629,7 +679,10 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
                   </div>
                   <div className="flex items-center gap-4 text-[11px] font-mono tabular-nums">
                     <span className="text-amber-300">
-                      ● Temp: {latestPoint ? `${latestPoint.temperatureC.toFixed(1)} °C` : '--'}
+                      ● Temp:{' '}
+                      {latestPoint?.temperatureC !== null && latestPoint?.temperatureC !== undefined
+                        ? `${latestPoint.temperatureC.toFixed(1)} °C`
+                        : '--'}
                     </span>
                     <span className="text-rose-300">-- Alert Threshold: 65.0 °C</span>
                   </div>
@@ -682,6 +735,7 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
                         stroke="#F59E0B"
                         strokeWidth={2.2}
                         fill="url(#sfpTempGrad)"
+                        connectNulls
                         isAnimationActive={false}
                       />
                     </AreaChart>
@@ -830,16 +884,23 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
                   <div>
                     <div className="text-[#8B83B8] text-[10px]">Tx / Rx</div>
                     <div className="text-emerald-300 font-semibold">
-                      {last ? `${last.txPowerDbm.toFixed(1)}` : '--'}/
+                      {last?.txPowerDbm !== null && last?.txPowerDbm !== undefined
+                        ? `${last.txPowerDbm.toFixed(1)}`
+                        : '--'}
+                      /
                       <span className="text-cyan-300">
-                        {last ? `${last.rxPowerDbm.toFixed(1)}` : '--'}
+                        {last?.rxPowerDbm !== null && last?.rxPowerDbm !== undefined
+                          ? `${last.rxPowerDbm.toFixed(1)}`
+                          : '--'}
                       </span>
                     </div>
                   </div>
                   <div>
                     <div className="text-[#8B83B8] text-[10px]">Temp</div>
                     <div className="text-amber-300 font-semibold">
-                      {last ? `${last.temperatureC.toFixed(1)}°C` : '--'}
+                      {last?.temperatureC !== null && last?.temperatureC !== undefined
+                        ? `${last.temperatureC.toFixed(1)}°C`
+                        : '--'}
                     </div>
                   </div>
                   <div className="text-right">
@@ -904,6 +965,7 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
                           stroke="#10B981"
                           strokeWidth={1.6}
                           dot={false}
+                          connectNulls
                           isAnimationActive={false}
                         />
                       )}
@@ -916,6 +978,7 @@ export const SfpPortLiveTelemetryGraph: React.FC<SfpPortLiveTelemetryGraphProps>
                           stroke="#F59E0B"
                           strokeWidth={1.6}
                           dot={false}
+                          connectNulls
                           isAnimationActive={false}
                         />
                       )}

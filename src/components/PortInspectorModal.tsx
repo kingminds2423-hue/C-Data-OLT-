@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   Network,
@@ -11,10 +12,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { OltPort, OnuDevice } from '../types/olt';
+import { computePortRoadAndReceiveMetrics } from '../utils/ponSfpRoadTelemetry';
 import {
   analyzeUplinkPort,
   isUplinkPort,
   loadUplinkConfigs,
+  saveUplinkConfig,
 } from '../utils/uplinkTelemetry';
 
 interface PortInspectorModalProps {
@@ -24,6 +27,8 @@ interface PortInspectorModalProps {
   onUpdatePort: (portId: string, patch: Partial<OltPort>) => void;
   onNavigateToOnu: (ponPortId: string) => void;
   onOpenPortInsights?: (portId: string) => void;
+  onOpenOpticalHealthDiagnostic?: (portId: string) => void;
+  readOnly?: boolean;
 }
 
 export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(({
@@ -33,6 +38,8 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
   onUpdatePort,
   onNavigateToOnu,
   onOpenPortInsights,
+  onOpenOpticalHealthDiagnostic,
+  readOnly = false,
 }) => {
   const [description, setDescription] = useState(port.description);
   const [pvid, setPvid] = useState(port.pvid);
@@ -54,11 +61,26 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
 
   const isUplink = isUplinkPort(port);
 
+  const [uplinkConfigVersion, setUplinkConfigVersion] = useState(0);
+  useEffect(() => {
+    const sync = () => setUplinkConfigVersion((v) => v + 1);
+    window.addEventListener('olt-uplink-config-updated', sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener('olt-uplink-config-updated', sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+
   const uplinkSummary = useMemo(() => {
     if (!isUplink) return null;
     const cfgs = loadUplinkConfigs();
     return analyzeUplinkPort(port, null, cfgs[port.id]);
-  }, [isUplink, port]);
+  }, [isUplink, port, uplinkConfigVersion]);
+
+  const roadMetrics = useMemo(() => {
+    return computePortRoadAndReceiveMetrics(port, connectedOnus, uplinkSummary, null);
+  }, [port, connectedOnus, uplinkSummary]);
 
   const maxOnuDistanceMeters = useMemo(() => {
     if (connectedOnus.length === 0) return null;
@@ -72,8 +94,17 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
     return Number.isFinite(parsed) && parsed >= 0 ? Math.round(parsed) : null;
   }, [measuredCableInput]);
 
+  const effectiveLengthMeters =
+    port.measuredCableLengthMeters !== null &&
+    port.measuredCableLengthMeters !== undefined &&
+    port.measuredCableLengthMeters > 0
+      ? port.measuredCableLengthMeters
+      : isUplink && uplinkSummary && uplinkSummary.lengthMeters > 0
+      ? uplinkSummary.lengthMeters
+      : null;
+
   const fiberVerification = useMemo(() => {
-    const meters = port.measuredCableLengthMeters;
+    const meters = effectiveLengthMeters;
     if (meters === null || meters === undefined) {
       return {
         status: 'unverified' as const,
@@ -92,17 +123,24 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
         detail: `Measured ${meters.toLocaleString()} m is shorter than farthest ONU (${maxOnuDistanceMeters.toLocaleString()} m) · Est. fiber loss ~${lossEstDb} dB`,
       };
     }
+    const sourceText =
+      isUplink && uplinkSummary?.lengthSource === 'optical-estimated'
+        ? 'Optical Budget Estimate'
+        : isUplink && uplinkSummary?.lengthSource === 'configured'
+        ? 'Configured Span'
+        : 'Installation Verified';
     return {
       status: 'verified' as const,
-      label: 'Installation Verified',
+      label: sourceText,
       detail:
         maxOnuDistanceMeters !== null
           ? `Covers farthest ONU (${maxOnuDistanceMeters.toLocaleString()} m) · Est. fiber attenuation ~${lossEstDb} dB`
-          : `Span verified (${(meters / 1000).toFixed(2)} km) · Est. fiber loss ~${lossEstDb} dB`,
+          : `Span ${(meters / 1000).toFixed(3)} km (${meters.toLocaleString()} m) · Est. fiber loss ~${lossEstDb} dB`,
     };
-  }, [port.measuredCableLengthMeters, maxOnuDistanceMeters]);
+  }, [effectiveLengthMeters, maxOnuDistanceMeters, isUplink, uplinkSummary?.lengthSource]);
 
   const handleToggleAdmin = () => {
+    if (readOnly) return;
     const nextEnabled = !port.adminEnabled;
     const nextStatus = !nextEnabled
       ? 'Shutdown'
@@ -114,6 +152,18 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
 
   const handleSavePortMeta = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
+    if (isUplink) {
+      const existing = loadUplinkConfigs()[port.id] || {};
+      const nextLen =
+        activeMeasuredMeters !== null && activeMeasuredMeters > 0 ? activeMeasuredMeters : undefined;
+      saveUplinkConfig(port.id, {
+        ...existing,
+        peerName: description.trim() || existing.peerName,
+        cableLengthMeters: nextLen,
+        tgHops: nextLen ? existing.tgHops : undefined,
+      });
+    }
     onUpdatePort(port.id, {
       description,
       pvid: Number(pvid) || 1,
@@ -155,40 +205,77 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
         </div>
 
         <div className="p-5 space-y-5">
-          {/* Optical DDM Telemetry & Fiber Installation Verification (for Fiber ports) */}
+          {/* Optical DDM Telemetry & Road Exit vs Receive Power (for Fiber ports) */}
           {port.media === 'Fiber' && (
             <div className="space-y-3">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
                 <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
-                  <div className="text-[11px] text-[#9A92C6]">TX Power</div>
-                  <div className="text-sm font-mono font-semibold text-cyan-300 tabular-nums mt-1">
-                    {port.txPowerDbm !== null ? `${port.txPowerDbm.toFixed(2)} dBm` : 'N/A'}
+                  <div className="text-[11px] text-[#9A92C6]">SFP Tx (মডিউল)</div>
+                  <div className="text-sm font-mono font-semibold text-white tabular-nums mt-1">
+                    {roadMetrics.sfpTxDbm !== null
+                      ? `${roadMetrics.sfpTxDbm > 0 ? '+' : ''}${roadMetrics.sfpTxDbm.toFixed(2)} dBm`
+                      : 'N/A'}
                   </div>
                 </div>
-                <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
-                  <div className="text-[11px] text-[#9A92C6]">RX Power</div>
-                  <div className="text-sm font-mono font-semibold text-emerald-300 tabular-nums mt-1">
-                    {port.rxPowerDbm !== null ? `${port.rxPowerDbm.toFixed(2)} dBm` : 'No Signal'}
+                <div className="rounded-lg bg-[#120D33] border border-cyan-500/45 p-3">
+                  <div className="text-[11px] text-cyan-200">রোডে বের হয়েছে (Road Out)</div>
+                  <div className="text-sm font-mono font-bold text-cyan-300 tabular-nums mt-1">
+                    {roadMetrics.roadExitDbm !== null
+                      ? `${roadMetrics.roadExitDbm > 0 ? '+' : ''}${roadMetrics.roadExitDbm.toFixed(2)} dBm`
+                      : 'No Signal'}
                   </div>
+                  {roadMetrics.roadFirstTjDbm !== null && (
+                    <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
+                      ১ম TJ (~{roadMetrics.firstTjDistanceM}m): {roadMetrics.roadFirstTjDbm.toFixed(1)} dBm
+                    </div>
+                  )}
+                </div>
+                <div className="rounded-lg bg-[#120D33] border border-emerald-500/35 p-3">
+                  <div className="text-[11px] text-emerald-200">OLT রিসিভ (RX)</div>
+                  <div className="text-sm font-mono font-semibold text-emerald-300 tabular-nums mt-1">
+                    {roadMetrics.oltRxDbm !== null ? `${roadMetrics.oltRxDbm.toFixed(2)} dBm` : 'No Signal'}
+                  </div>
+                  {roadMetrics.roadBudgetLossDb !== null && (
+                    <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
+                      লিংক লস: -{roadMetrics.roadBudgetLossDb.toFixed(2)} dB
+                    </div>
+                  )}
+                </div>
+                <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
+                  <div className="text-[11px] text-[#9A92C6]">
+                    {port.group === 'PON' ? 'ONU রিসিভ (Avg/Min)' : 'SFP Temp'}
+                  </div>
+                  {port.group === 'PON' ? (
+                    <>
+                      <div className="text-sm font-mono font-semibold text-slate-100 tabular-nums mt-1">
+                        {roadMetrics.onuAvgRxDbm !== null ? `${roadMetrics.onuAvgRxDbm.toFixed(1)} dBm` : '--'}
+                      </div>
+                      <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
+                        Min {roadMetrics.onuWorstRxDbm !== null ? `${roadMetrics.onuWorstRxDbm.toFixed(1)} dBm` : '--'}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="text-sm font-mono font-semibold text-slate-100 tabular-nums mt-1">
+                      {port.temperatureC !== null ? `${port.temperatureC.toFixed(1)} °C` : 'N/A'}
+                    </div>
+                  )}
                 </div>
                 <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
                   <div className="flex items-center gap-1 text-[11px] text-[#9A92C6]">
                     <Thermometer className="w-3 h-3" />
-                    <span>SFP Temp</span>
+                    <span>Temp / Bias / VCC</span>
                   </div>
                   <div className="text-sm font-mono font-semibold text-slate-100 tabular-nums mt-1">
-                    {port.temperatureC !== null ? `${port.temperatureC.toFixed(1)} °C` : 'N/A'}
+                    {port.temperatureC !== null ? `${port.temperatureC.toFixed(1)}°C` : '--'} ·{' '}
+                    {port.biasMa !== null ? `${port.biasMa.toFixed(1)}mA` : '--'}
+                  </div>
+                  <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
+                    Supply: {port.voltageV !== null ? `${port.voltageV.toFixed(2)} V` : '--'}
                   </div>
                 </div>
-                <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
-                  <div className="flex items-center gap-1 text-[11px] text-[#9A92C6]">
-                    <Zap className="w-3 h-3" />
-                    <span>Bias / Volt</span>
-                  </div>
-                  <div className="text-sm font-mono font-semibold text-slate-100 tabular-nums mt-1">
-                    {port.biasMa !== null ? `${port.biasMa} mA` : 'N/A'}
-                  </div>
-                </div>
+              </div>
+              <div className="text-[11px] font-mono text-cyan-200/90 bg-[#120D33] border border-[#28205C] rounded-lg px-3 py-2">
+                {roadMetrics.stageSummaryBn}
               </div>
 
               {/* Quick Fiber Installation Verification Strip */}
@@ -246,53 +333,69 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                     {port.measuredCableLengthMeters !== null &&
                     port.measuredCableLengthMeters !== undefined
                       ? `${port.measuredCableLengthMeters.toLocaleString()} m`
+                      : effectiveLengthMeters !== null
+                      ? `${effectiveLengthMeters.toLocaleString()} m (${
+                          uplinkSummary?.lengthSource === 'optical-estimated' ? 'Est.' : 'Config'
+                        })`
+                      : roadMetrics.displayLengthM > 0
+                      ? `${roadMetrics.displayLengthM.toLocaleString()} m${isUplink ? '' : ' (ONU Max)'}`
                       : 'Not Measured'}
                   </div>
-                  {port.measuredCableLengthMeters !== null &&
-                    port.measuredCableLengthMeters !== undefined && (
-                      <div className="text-[11px] font-mono text-cyan-300 tabular-nums">
-                        {(port.measuredCableLengthMeters / 1000).toFixed(2)} km span
-                      </div>
-                    )}
+                  {(effectiveLengthMeters !== null || roadMetrics.displayLengthM > 0) && (
+                    <div className="text-[11px] font-mono text-cyan-300 tabular-nums">
+                      {((effectiveLengthMeters ?? roadMetrics.displayLengthM) / 1000).toFixed(3)}{' '}
+                      km{roadMetrics.avgOnuM > 0 ? ` · Avg ${roadMetrics.avgOnuM}m` : ' span'}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
           )}
 
-          {/* Traffic & Error Counters */}
+          {/* Traffic (Total / DL / UL), Ping & Error Counters */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
+              <div className="text-[#9A92C6]">Total BW ({roadMetrics.utilizationPct}%)</div>
+              <div className="font-mono text-cyan-300 font-semibold tabular-nums mt-1">
+                {roadMetrics.totalMbps.toFixed(1)} Mbps
+              </div>
+              <div className="text-[10.5px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
+                ↓{roadMetrics.downloadMbps.toFixed(1)} / ↑{roadMetrics.uploadMbps.toFixed(1)} M
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
               <div className="text-[#9A92C6]">
-                {isUplink ? 'Download (RX from Core)' : 'Live RX Rate'}
+                {isUplink ? 'Download / Upload' : 'Download (OLT Tx)'}
               </div>
               <div className="font-mono text-emerald-300 font-semibold tabular-nums mt-1">
-                {port.rxMbps.toFixed(2)} Mbps
+                ↓ {roadMetrics.downloadMbps.toFixed(2)} Mbps
+              </div>
+              <div className="text-[10.5px] font-mono text-amber-300 tabular-nums mt-0.5">
+                ↑ {roadMetrics.uploadMbps.toFixed(2)} Mbps
               </div>
             </div>
             <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
-              <div className="text-[#9A92C6]">
-                {isUplink ? 'Upload (TX to Core)' : 'Live TX Rate'}
-              </div>
-              <div className="font-mono text-amber-300 font-semibold tabular-nums mt-1">
-                {port.txMbps.toFixed(2)} Mbps
-              </div>
-            </div>
-            <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
-              <div className="text-[#9A92C6]">
-                {isUplink ? 'Ping & Loss' : 'Packets (RX/TX)'}
-              </div>
-              <div className="font-mono text-slate-200 tabular-nums mt-1">
-                {uplinkSummary
-                  ? `${
-                      uplinkSummary.pingMs !== null ? `${uplinkSummary.pingMs} ms` : 'Timeout'
-                    } (${uplinkSummary.packetLossPct}%)`
-                  : `${(port.packetsRx / 1000).toFixed(1)}k / ${(port.packetsTx / 1000).toFixed(1)}k`}
+              <div className="text-[#9A92C6]">Ping &amp; Loss</div>
+              <div
+                className={`font-mono font-semibold tabular-nums mt-1 ${
+                  roadMetrics.pingMs === null
+                    ? 'text-rose-300'
+                    : roadMetrics.pingMs > 18 || roadMetrics.packetLossPct > 1
+                    ? 'text-amber-300'
+                    : 'text-emerald-300'
+                }`}
+              >
+                {roadMetrics.pingMs !== null ? `${roadMetrics.pingMs} ms` : 'Timeout'} (
+                {roadMetrics.packetLossPct}%)
               </div>
             </div>
             <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
               <div className="text-[#9A92C6]">CRC / Drops</div>
               <div className="font-mono text-slate-200 tabular-nums mt-1">
                 {port.crcErrors} / {port.dropErrors}
+              </div>
+              <div className="text-[10.5px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
+                Pkts {(port.packetsRx / 1000).toFixed(0)}k / {(port.packetsTx / 1000).toFixed(0)}k
               </div>
             </div>
           </div>
@@ -356,8 +459,9 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
               <input
                 type="text"
                 value={description}
+                disabled={readOnly}
                 onChange={(e) => setDescription(e.target.value)}
-                className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-sm text-white focus:outline-none focus:border-violet-400"
+                className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-sm text-white focus:outline-none focus:border-violet-400 disabled:opacity-70"
               />
             </div>
             <div>
@@ -367,8 +471,9 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                 min={1}
                 max={4094}
                 value={pvid}
+                disabled={readOnly}
                 onChange={(e) => setPvid(Number(e.target.value))}
-                className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-violet-400"
+                className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-sm font-mono text-white focus:outline-none focus:border-violet-400 disabled:opacity-70"
               />
             </div>
             {port.media === 'Fiber' && (
@@ -383,26 +488,46 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                   step={1}
                   placeholder="e.g. 1420"
                   value={measuredCableInput}
+                  disabled={readOnly}
                   onChange={(e) => setMeasuredCableInput(e.target.value)}
-                  className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-sm font-mono text-cyan-200 placeholder:text-[#6D659C] focus:outline-none focus:border-cyan-400"
+                  className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-sm font-mono text-cyan-200 placeholder:text-[#6D659C] focus:outline-none focus:border-cyan-400 disabled:opacity-70"
                 />
               </div>
             )}
             <div className="sm:col-span-4 flex flex-wrap items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                onClick={handleToggleAdmin}
-                className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
-                  port.adminEnabled
-                    ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25'
-                    : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
-                }`}
-              >
-                <Power className="w-3.5 h-3.5" />
-                <span>{port.adminEnabled ? 'Admin Shutdown Port' : 'Admin Enable Port'}</span>
-              </button>
+              {!readOnly ? (
+                <button
+                  type="button"
+                  onClick={handleToggleAdmin}
+                  className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                    port.adminEnabled
+                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25'
+                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                  }`}
+                >
+                  <Power className="w-3.5 h-3.5" />
+                  <span>{port.adminEnabled ? 'Admin Shutdown Port' : 'Admin Enable Port'}</span>
+                </button>
+              ) : (
+                <span className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/35 text-xs font-semibold text-amber-200">
+                  Read-Only Port Inspection
+                </span>
+              )}
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {port.media === 'Fiber' && onOpenOpticalHealthDiagnostic && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenOpticalHealthDiagnostic(port.id);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1B1648] hover:bg-[#272066] text-emerald-300 border border-emerald-500/45 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Activity className="w-3.5 h-3.5" />
+                    <span>Optical Health Diagnostic</span>
+                  </button>
+                )}
                 {isUplink && onOpenPortInsights && (
                   <button
                     type="button"
@@ -410,7 +535,7 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                       onClose();
                       onOpenPortInsights(port.id);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white border border-cyan-400/50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white border border-cyan-400/50 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Network className="w-3.5 h-3.5" />
                     <span>Port Insights</span>
@@ -423,18 +548,20 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                       onNavigateToOnu(port.id);
                       onClose();
                     }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#251E5D] hover:bg-[#31287A] text-indigo-100 border border-[#3E3394] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#251E5D] hover:bg-[#31287A] text-indigo-100 border border-[#3E3394] whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Radio className="w-3.5 h-3.5 text-emerald-400" />
                     <span>View {connectedOnus.length} ONUs</span>
                   </button>
                 )}
-                <button
-                  type="submit"
-                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-violet-600 hover:bg-violet-500 text-white transition-colors cursor-pointer"
-                >
-                  Apply Settings
-                </button>
+                {!readOnly && (
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-lg text-xs font-semibold bg-violet-600 hover:bg-violet-500 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Apply Settings
+                  </button>
+                )}
               </div>
             </div>
           </form>

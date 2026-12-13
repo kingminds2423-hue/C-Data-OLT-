@@ -20,12 +20,13 @@ const SESSION_PROFILE_KEY = 'olt_session_profile_v1';
 const REMEMBER_DEVICE_KEY = 'olt_remember_device_v1';
 const PERSONAL_WORK_STORAGE_KEY = 'olt_personal_work_v1';
 
-export type AppSessionRole = 'admin' | 'staff' | 'member';
+export type AppSessionRole = 'admin' | 'staff' | 'share_partner' | 'member';
 
 export interface AppSessionState {
   unlocked: boolean;
   operatorName: string;
   role: AppSessionRole;
+  activeProfileId?: string;
   staffId?: string;
   staffPhone?: string;
   userId?: string;
@@ -34,6 +35,7 @@ export interface AppSessionState {
   accountRole?: string;
   areaZone?: string;
   bio?: string;
+  avatarUrl?: string;
   createdAt?: string;
 }
 
@@ -152,14 +154,19 @@ function parseStoredProfile(raw: string | null): Partial<UserAccountProfile> {
   }
 }
 
+function normalizeSessionRole(rawRole: string | null | undefined): AppSessionRole {
+  if (rawRole === 'staff') return 'staff';
+  if (rawRole === 'share_partner') return 'share_partner';
+  if (rawRole === 'member') return 'member';
+  return 'admin';
+}
+
 export function getInitialSessionState(): AppSessionState {
   try {
     if (localStorage.getItem(REMEMBER_DEVICE_KEY) === 'true') {
       const rememberedUser =
         localStorage.getItem(SESSION_USER_KEY) || getStoredOltAuth()?.username || 'adminisp';
-      const rawRole = localStorage.getItem(SESSION_ROLE_KEY);
-      const role: AppSessionRole =
-        rawRole === 'staff' ? 'staff' : rawRole === 'member' ? 'member' : 'admin';
+      const role = normalizeSessionRole(localStorage.getItem(SESSION_ROLE_KEY));
       const staffId = localStorage.getItem(SESSION_STAFF_ID_KEY) || undefined;
       const staffPhone = localStorage.getItem(SESSION_STAFF_PHONE_KEY) || undefined;
       const profile = parseStoredProfile(localStorage.getItem(SESSION_PROFILE_KEY));
@@ -167,6 +174,7 @@ export function getInitialSessionState(): AppSessionState {
         unlocked: true,
         operatorName: rememberedUser,
         role,
+        activeProfileId: localStorage.getItem('olt_active_team_profile_id_v1') || undefined,
         staffId,
         staffPhone,
         userId: profile.id,
@@ -175,15 +183,14 @@ export function getInitialSessionState(): AppSessionState {
         accountRole: profile.role,
         areaZone: profile.areaZone,
         bio: profile.bio,
+        avatarUrl: profile.avatarUrl,
         createdAt: profile.createdAt,
       };
     }
     if (sessionStorage.getItem(SESSION_UNLOCKED_KEY) === 'true') {
       const sessionUser =
         sessionStorage.getItem(SESSION_USER_KEY) || getStoredOltAuth()?.username || 'adminisp';
-      const rawRole = sessionStorage.getItem(SESSION_ROLE_KEY);
-      const role: AppSessionRole =
-        rawRole === 'staff' ? 'staff' : rawRole === 'member' ? 'member' : 'admin';
+      const role = normalizeSessionRole(sessionStorage.getItem(SESSION_ROLE_KEY));
       const staffId = sessionStorage.getItem(SESSION_STAFF_ID_KEY) || undefined;
       const staffPhone = sessionStorage.getItem(SESSION_STAFF_PHONE_KEY) || undefined;
       const profile = parseStoredProfile(sessionStorage.getItem(SESSION_PROFILE_KEY));
@@ -191,6 +198,7 @@ export function getInitialSessionState(): AppSessionState {
         unlocked: true,
         operatorName: sessionUser,
         role,
+        activeProfileId: localStorage.getItem('olt_active_team_profile_id_v1') || undefined,
         staffId,
         staffPhone,
         userId: profile.id,
@@ -199,6 +207,7 @@ export function getInitialSessionState(): AppSessionState {
         accountRole: profile.role,
         areaZone: profile.areaZone,
         bio: profile.bio,
+        avatarUrl: profile.avatarUrl,
         createdAt: profile.createdAt,
       };
     }
@@ -217,14 +226,21 @@ export function markSessionUnlocked(
   rememberDevice: boolean,
   options?: {
     role?: AppSessionRole;
+    activeProfileId?: string;
     staffId?: string;
     staffPhone?: string;
     profile?: Partial<UserAccountProfile>;
   }
 ): void {
-  const role: AppSessionRole =
-    options?.role === 'staff' ? 'staff' : options?.role === 'member' ? 'member' : 'admin';
+  const role: AppSessionRole = normalizeSessionRole(options?.role);
   const profileJson = options?.profile ? JSON.stringify(options.profile) : null;
+  if (options?.activeProfileId) {
+    try {
+      localStorage.setItem('olt_active_team_profile_id_v1', options.activeProfileId);
+    } catch {
+      // ignore
+    }
+  }
 
   try {
     sessionStorage.setItem(SESSION_UNLOCKED_KEY, 'true');
@@ -396,6 +412,31 @@ export async function updateRegisteredUserProfile(patch: {
     return { ok: true, user: data.user };
   } catch {
     return { ok: false, error: 'Network error while updating profile.' };
+  }
+}
+
+export async function resetRegisteredUserPassword(input: {
+  identifier: string;
+  verifyContact: string;
+  newPassword: string;
+}): Promise<{ ok: boolean; username?: string; error?: string }> {
+  try {
+    const resp = await fetch('/api/auth/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      username?: string;
+      error?: string;
+    };
+    if (!resp.ok || !data.ok) {
+      return { ok: false, error: data.error || 'পাসওয়ার্ড রিসেট করা যায়নি।' };
+    }
+    return { ok: true, username: data.username };
+  } catch {
+    return { ok: false, error: 'সার্ভারের সাথে সংযোগ করা যায়নি।' };
   }
 }
 

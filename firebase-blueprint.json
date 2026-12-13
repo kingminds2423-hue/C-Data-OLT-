@@ -352,6 +352,70 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CompanyProfile": {
+      "title": "CompanyProfile",
+      "description": "Company branding displayed persistently in the top bar (Admin-editable, team-readable).",
+      "type": "object",
+      "properties": {
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "directorName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "logoDataUrl": { "type": "string", "maxLength": 180000 },
+        "address": { "type": "string", "maxLength": 200 },
+        "mobile": { "type": "string", "maxLength": 40 },
+        "gmail": { "type": "string", "maxLength": 120 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "companyName",
+        "directorName",
+        "address",
+        "mobile",
+        "gmail",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TeamAccessProfile": {
+      "title": "TeamAccessProfile",
+      "description": "Admin-managed role profiles (Admin, Staff, Share Partner) with per-portal visibility permissions and strict read-only lock for non-admins.",
+      "type": "object",
+      "properties": {
+        "profileId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "role": { "type": "string", "enum": ["admin", "staff", "share_partner"] },
+        "designationBn": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "gmail": { "type": "string", "maxLength": 120 },
+        "areaZone": { "type": "string", "maxLength": 80 },
+        "sharePercent": { "type": "number" },
+        "avatarDataUrl": { "type": "string", "maxLength": 180000 },
+        "active": { "type": "boolean" },
+        "canViewFinancials": { "type": "boolean" },
+        "canSearchDetails": { "type": "boolean" },
+        "canEditPortals": { "type": "boolean" },
+        "allowedPortalsJson": { "type": "string", "maxLength": 1000 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "profileId",
+        "fullName",
+        "username",
+        "role",
+        "active",
+        "canEditPortals",
+        "allowedPortalsJson",
+        "ownerUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -402,6 +466,14 @@
     "/workspace_chunks/{chunkId}": {
       "schema": { "$ref": "#/entities/WorkspaceChunk" },
       "description": "User-scoped sharded ONU and Customer chunks fetched during chunked-restore hydration."
+    },
+    "/company_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/CompanyProfile" },
+      "description": "Company branding and contact info displayed persistently in top bar; admin or owner writable."
+    },
+    "/team_profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/TeamAccessProfile" },
+      "description": "Admin-managed Admin, Staff, and Share Partner access profiles with per-portal view permissions."
     }
   }
 }

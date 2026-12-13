@@ -302,6 +302,8 @@ async function runInstallDiagnosticsInternal(autoOpenOnError = false): Promise<v
   const shouldAutoOpen =
     autoOpenOnError &&
     !sharedState.isInstalled &&
+    !sharedState.isInIframe &&
+    !sharedState.isAiStudioWrapper &&
     !wasDismissedThisSession() &&
     (manifestStatus === 'invalid' || swStatus === 'error');
 
@@ -372,7 +374,7 @@ async function pingBackendHealth(): Promise<boolean> {
     try {
       const res = await fetch(`/health?__p=${Date.now()}`, {
         cache: 'no-store',
-        credentials: 'same-origin',
+        credentials: 'include',
         ...(controller ? { signal: controller.signal } : {}),
       });
       if (abortTid !== null) window.clearTimeout(abortTid);
@@ -870,7 +872,11 @@ function initPwaBoot() {
           module: 'PWA/SW',
           message: `Service Worker registration failed: ${message}`,
         });
-        const shouldAutoOpen = !sharedState.isInstalled && !wasDismissedThisSession();
+        const shouldAutoOpen =
+          !sharedState.isInstalled &&
+          !sharedState.isInIframe &&
+          !sharedState.isAiStudioWrapper &&
+          !wasDismissedThisSession();
         emitState({
           swStatus: 'error',
           swError: message,

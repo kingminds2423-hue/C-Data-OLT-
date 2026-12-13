@@ -1,6 +1,22 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { lazyWithRetry } from './utils/lazyWithRetry';
-import { AlertTriangle, CheckCircle2, Menu, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  AlertTriangle,
+  CheckCircle2,
+  Home,
+  Lock,
+  Mail,
+  MapPin,
+  Menu,
+  Moon,
+  Pencil,
+  Phone,
+  ShieldCheck,
+  Smartphone,
+  Sun,
+  X,
+} from 'lucide-react';
 import {
   INITIAL_ALARMS,
   INITIAL_ALARM_TREND,
@@ -18,6 +34,7 @@ import {
   AlarmEntry,
   AutoSyncConfig,
   BillingPortalSummary,
+  CompanyProfileSettings,
   CustomerProfile,
   CustomerWebLink,
   DbaProfile,
@@ -37,11 +54,13 @@ import {
   OnuStatus,
   PonBandwidthSample,
   PonThresholdConfig,
+  PortalPermissionKey,
   PortStatus,
   SnmpScannerConfig,
   SnmpScannerStatus,
   SpeedTestResult,
   SyslogEntry,
+  TeamMemberProfile,
   TrafficPoint,
   UserAccountProfile,
   VlanEntry,
@@ -49,6 +68,12 @@ import {
 } from './types/olt';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth, formatFirebaseAuthError } from './lib/firebase';
+import {
+  bindSafeNetworkSync,
+  cancelActiveSync,
+  isAbortLikeError,
+  runSafeSync,
+} from './lib/safeSync';
 import { safeSyncData } from './utils/safeApiFetch';
 import {
   clearPendingServerResync,
@@ -57,10 +82,14 @@ import {
   isInvalidOrPageNotFoundResponse,
 } from './utils/storageIntegrityCheck';
 import {
+  loadCompanyProfileFromFirestore,
+  loadTeamProfilesFromFirestore,
   loadWorkspaceSnapshotClientFromFirestore,
+  saveCompanyProfileToFirestore,
   saveFiberHealthAlertToFirestore,
   saveFieldWorkOrderToFirestore,
   saveSpeedTestResultToFirestore,
+  saveTeamProfilesToFirestore,
   saveWarmRebootScheduleToFirestore,
   saveWorkspaceChunksClientToFirestore,
   saveWorkspaceSnapshotClientToFirestore,
@@ -70,8 +99,18 @@ import {
   syncFieldStaffMemberToFirestore,
 } from './lib/firebaseSyncService';
 import { DEFAULT_WHATSAPP_GROUP_URL } from './utils/whatsappReport';
+import {
+  DEFAULT_OLT_SMS_ALERT_CONFIG,
+  DEFAULT_OLT_SMS_GATEWAY_INFO,
+  fetchOltSmsAlertState,
+  OltSmsAlertConfig,
+  OltSmsGatewayPublicInfo,
+  triggerOltSmsAlert,
+  updateOltSmsAlertConfig,
+} from './utils/oltSmsAlerts';
 import { ErpOrbitalHub } from './components/ErpOrbitalHub';
-import { ErpSidebar } from './components/ErpSidebar';
+import type { PortalSectionKey } from './components/SynchronizedPortalsMatrix';
+import { AuthSidebarPanel, ErpSidebar } from './components/ErpSidebar';
 import {
   OfflineIndicator,
   PWAInstallHelperModal,
@@ -80,8 +119,9 @@ import {
 import { recordAppDiagnosticLog } from './utils/storageIntegrityCheck';
 import { OltChassis } from './components/OltChassis';
 import { OverviewView } from './components/OverviewView';
+import { UplinkSfpBar } from './components/UplinkSfpBar';
+import { isUplinkPort, loadUplinkConfigs, saveUplinkConfig } from './utils/uplinkTelemetry';
 import type { OltBackupPayload } from './components/GoogleDriveBackupCard';
-import { OltLoginScreen } from './components/OltLoginScreen';
 import { DeploymentView } from './components/DeploymentView';
 const BandwidthView = lazyWithRetry(() =>
   import('./components/BandwidthView').then((m) => ({ default: m.BandwidthView }))
@@ -123,8 +163,18 @@ const OpticalCableAuditorView = lazyWithRetry(() =>
     default: m.OpticalCableAuditorView,
   }))
 );
+const AiIntelligenceView = lazyWithRetry(() =>
+  import('./components/AiIntelligenceView').then((m) => ({
+    default: m.AiIntelligenceView,
+  }))
+);
 const PortInspectorModal = lazyWithRetry(() =>
   import('./components/PortInspectorModal').then((m) => ({ default: m.PortInspectorModal }))
+);
+const OpticalHealthDiagnosticModal = lazyWithRetry(() =>
+  import('./components/OpticalHealthDiagnosticModal').then((m) => ({
+    default: m.OpticalHealthDiagnosticModal,
+  }))
 );
 const PortInsightsModal = lazyWithRetry(() =>
   import('./components/PortInsightsModal').then((m) => ({ default: m.PortInsightsModal }))
@@ -150,6 +200,23 @@ const PersonalWorkDashboardView = lazyWithRetry(() =>
     default: m.PersonalWorkDashboardView,
   }))
 );
+const ProfileSettingsModal = lazyWithRetry(() =>
+  import('./components/ProfileSettingsModal').then((m) => ({
+    default: m.ProfileSettingsModal,
+  }))
+);
+import {
+  canProfileAccessPortal,
+  canProfileAccessTab,
+  fetchOrgStateFromServer,
+  loadActiveProfileId,
+  loadCompanySettings,
+  loadTeamProfiles,
+  saveActiveProfileId,
+  saveCompanySettings,
+  saveOrgStateToServer,
+  saveTeamProfiles,
+} from './utils/orgProfileStore';
 import {
   OPEN_STORE_LISTING_EVENT,
   clearStoreLandingRoute,
@@ -201,7 +268,7 @@ import {
   type LocalHealthCheckReport,
 } from './utils/localStateHealthCheck';
 
-const THIRTY_MIN_MS = 30 * 60 * 1000;
+const SIXTY_MIN_MS = 60 * 60 * 1000;
 
 function isFiberSfpPort(p: OltPort): boolean {
   return (
@@ -212,13 +279,75 @@ function isFiberSfpPort(p: OltPort): boolean {
   );
 }
 
-function appendAndTrim30MinHistory(
+function appendAndTrim60MinHistory(
   prev: PonBandwidthSample[],
   nextPt: PonBandwidthSample
 ): PonBandwidthSample[] {
-  const cutoff = (nextPt.timestampMs ?? Date.now()) - THIRTY_MIN_MS;
+  const cutoff = (nextPt.timestampMs ?? Date.now()) - SIXTY_MIN_MS;
   const filtered = prev.filter((item) => (item.timestampMs ?? cutoff) >= cutoff);
-  return [...filtered.slice(-539), nextPt];
+  return [...filtered.slice(-1079), nextPt];
+}
+
+const SYSLOG_CIRCULAR_BUFFER_CAPACITY = 500;
+
+interface SyslogCircularBuffer {
+  capacity: number;
+  slots: Array<SyslogEntry | undefined>;
+  writeIndex: number;
+  size: number;
+  sequence: number;
+}
+
+function createSyslogCircularBuffer(
+  initialEntries: SyslogEntry[],
+  capacity = SYSLOG_CIRCULAR_BUFFER_CAPACITY
+): SyslogCircularBuffer {
+  const safeCapacity = Math.max(1, capacity);
+  const slots = new Array<SyslogEntry | undefined>(safeCapacity);
+  const capped = initialEntries.slice(0, safeCapacity);
+  // Seed oldest-to-newest so wrap-around always overwrites the oldest entry
+  const chronological = [...capped].reverse();
+  let writeIndex = 0;
+  for (const entry of chronological) {
+    slots[writeIndex] = entry;
+    writeIndex = (writeIndex + 1) % safeCapacity;
+  }
+  return {
+    capacity: safeCapacity,
+    slots,
+    writeIndex,
+    size: chronological.length,
+    sequence: chronological.length,
+  };
+}
+
+function pushSyslogCircularBuffer(
+  prev: SyslogCircularBuffer,
+  entryWithoutId: Omit<SyslogEntry, 'id'>
+): SyslogCircularBuffer {
+  const nextSeq = prev.sequence + 1;
+  const nextSlots = prev.slots.slice();
+  nextSlots[prev.writeIndex] = {
+    id: `log-${Date.now()}-${nextSeq}`,
+    ...entryWithoutId,
+  };
+  return {
+    capacity: prev.capacity,
+    slots: nextSlots,
+    writeIndex: (prev.writeIndex + 1) % prev.capacity,
+    size: Math.min(prev.size + 1, prev.capacity),
+    sequence: nextSeq,
+  };
+}
+
+function readSyslogsNewestFirst(ring: SyslogCircularBuffer): SyslogEntry[] {
+  const result: SyslogEntry[] = [];
+  for (let i = 0; i < ring.size; i += 1) {
+    const idx = (ring.writeIndex - 1 - i + ring.capacity) % ring.capacity;
+    const entry = ring.slots[idx];
+    if (entry) result.push(entry);
+  }
+  return result;
 }
 
 function buildPonSample(
@@ -273,14 +402,42 @@ function buildPonSample(
         : p.status === 'Up'
         ? Number((Math.max(0, p.txMbps) * factor).toFixed(1))
         : 0;
+      const ponPortOnus =
+        p.group === 'PON' ? onusList.filter((o) => o.ponPortId === p.id) : [];
+      const ponOnuRxVals = ponPortOnus
+        .map((o) => o.rxPowerDbm)
+        .filter((v): v is number => v !== null && Number.isFinite(v));
+      const ponAvgOnuRx =
+        ponOnuRxVals.length > 0
+          ? ponOnuRxVals.reduce((s, v) => s + v, 0) / ponOnuRxVals.length
+          : null;
+      const ponAvgDistKm =
+        ponPortOnus.length > 0
+          ? ponPortOnus.reduce((s, o) => s + (o.distanceKm || 0), 0) / ponPortOnus.length
+          : 0.5;
+      const fallbackPonTx =
+        p.group === 'PON' && p.status === 'Up' && ponPortOnus.length > 0
+          ? ponAvgOnuRx !== null
+            ? Number(Math.min(6.5, Math.max(3.2, ponAvgOnuRx + 23.6 + ponAvgDistKm * 0.35)).toFixed(2))
+            : 5.0
+          : null;
+      const baseTxPower =
+        p.txPowerDbm !== null && Number.isFinite(p.txPowerDbm) ? p.txPowerDbm : fallbackPonTx;
+      const baseRxPower =
+        p.rxPowerDbm !== null && Number.isFinite(p.rxPowerDbm)
+          ? p.rxPowerDbm
+          : p.group === 'PON' && p.status === 'Up'
+          ? ponAvgOnuRx
+          : null;
+
       const delta = perSfpDelta?.[p.id];
       const txPowerDbm =
-        p.txPowerDbm !== null && Number.isFinite(p.txPowerDbm)
-          ? Number((p.txPowerDbm + (p.status === 'Up' ? delta?.txDelta ?? 0 : 0)).toFixed(2))
+        baseTxPower !== null
+          ? Number((baseTxPower + (p.status === 'Up' ? delta?.txDelta ?? 0 : 0)).toFixed(2))
           : null;
       const rxPowerDbm =
-        p.rxPowerDbm !== null && Number.isFinite(p.rxPowerDbm)
-          ? Number((p.rxPowerDbm + (p.status === 'Up' ? delta?.rxDelta ?? 0 : 0)).toFixed(2))
+        baseRxPower !== null
+          ? Number((baseRxPower + (p.status === 'Up' ? delta?.rxDelta ?? 0 : 0)).toFixed(2))
           : null;
       const temperatureC =
         p.temperatureC !== null && Number.isFinite(p.temperatureC)
@@ -298,7 +455,53 @@ function buildPonSample(
       };
     }
   }
-  return { time, timestampMs: tsMs, perPon, perSfp };
+
+  // Aggregate bidirectional traffic per VLAN ID from active ONUs (scaled proportionally to PON port counters)
+  const perVlan: Record<number, { downMbps: number; upMbps: number; totalMbps: number }> = {};
+  for (const p of portsList) {
+    if (p.group !== 'PON' || p.status !== 'Up') continue;
+    const ponPt = perPon[p.id];
+    if (!ponPt) continue;
+    const pOnus = onusList.filter(
+      (o) => o.ponPortId === p.id && o.status === 'Online' && o.active
+    );
+    if (pOnus.length === 0) continue;
+
+    const vlanBuckets = new Map<number, { rawDown: number; rawUp: number; count: number }>();
+    let sumRawDown = 0;
+    let sumRawUp = 0;
+    for (const o of pOnus) {
+      const vid = Number.isFinite(o.vlanId) && o.vlanId > 0 ? Math.round(o.vlanId) : 201;
+      const cur = vlanBuckets.get(vid) || { rawDown: 0, rawUp: 0, count: 0 };
+      const rDown = Math.max(0, o.rxMbps || 0);
+      const rUp = Math.max(0, o.txMbps || 0);
+      cur.rawDown += rDown;
+      cur.rawUp += rUp;
+      cur.count += 1;
+      sumRawDown += rDown;
+      sumRawUp += rUp;
+      vlanBuckets.set(vid, cur);
+    }
+
+    for (const [vid, bucket] of vlanBuckets.entries()) {
+      const downShare =
+        sumRawDown > 0 ? bucket.rawDown / sumRawDown : bucket.count / pOnus.length;
+      const upShare =
+        sumRawUp > 0 ? bucket.rawUp / sumRawUp : bucket.count / pOnus.length;
+      const addDown = ponPt.downMbps * downShare;
+      const addUp = ponPt.upMbps * upShare;
+      const existing = perVlan[vid] || { downMbps: 0, upMbps: 0, totalMbps: 0 };
+      const nextDown = Number((existing.downMbps + addDown).toFixed(1));
+      const nextUp = Number((existing.upMbps + addUp).toFixed(1));
+      perVlan[vid] = {
+        downMbps: nextDown,
+        upMbps: nextUp,
+        totalMbps: Number((nextDown + nextUp).toFixed(1)),
+      };
+    }
+  }
+
+  return { time, timestampMs: tsMs, perPon, perSfp, perVlan };
 }
 
 function buildInitialPonHistory(
@@ -307,7 +510,7 @@ function buildInitialPonHistory(
 ): PonBandwidthSample[] {
   const samples: PonBandwidthSample[] = [];
   const nowMs = Date.now();
-  const totalPoints = 60; // 60 points × 30s = 30-minute rolling baseline
+  const totalPoints = 120; // 120 points × 30s = 60-minute rolling baseline
   for (let i = totalPoints - 1; i >= 0; i--) {
     const tsMs = nowMs - i * 30_000;
     const dt = new Date(tsMs);
@@ -345,6 +548,61 @@ export default function App() {
   const [authSession, setAuthSession] = useState<AppSessionState>(() =>
     getInitialSessionState()
   );
+  const [companySettings, setCompanySettings] = useState<CompanyProfileSettings>(() =>
+    loadCompanySettings()
+  );
+  const [teamProfiles, setTeamProfiles] = useState<TeamMemberProfile[]>(() =>
+    loadTeamProfiles()
+  );
+  const [activeProfileId, setActiveProfileId] = useState<string>(() =>
+    loadActiveProfileId()
+  );
+  const [profileSettingsOpen, setProfileSettingsOpen] = useState<boolean>(false);
+  const [profileSettingsInitialTab, setProfileSettingsInitialTab] = useState<
+    'my-profile' | 'company-info' | 'role-access' | 'switch-account'
+  >('my-profile');
+
+  const activeProfile = useMemo<TeamMemberProfile>(() => {
+    const byId = teamProfiles.find((p) => p.id === activeProfileId);
+    if (byId) return byId;
+    if (authSession.role === 'staff') {
+      return teamProfiles.find((p) => p.role === 'staff') || teamProfiles[0];
+    }
+    if (authSession.role === 'member') {
+      return teamProfiles.find((p) => p.role === 'share_partner') || teamProfiles[0];
+    }
+    return teamProfiles.find((p) => p.role === 'admin') || teamProfiles[0];
+  }, [teamProfiles, activeProfileId, authSession.role]);
+
+  const isAdminProfile =
+    activeProfile.role === 'admin' && authSession.role === 'admin';
+  const isReadOnlyProfile = !isAdminProfile || !activeProfile.canEditPortals;
+  const canViewFinancials = isAdminProfile
+    ? true
+    : Boolean(activeProfile.canViewFinancials);
+  const isReadOnlyRef = useRef<boolean>(isReadOnlyProfile);
+  isReadOnlyRef.current = isReadOnlyProfile;
+  const activeProfileRef = useRef<TeamMemberProfile>(activeProfile);
+  activeProfileRef.current = activeProfile;
+
+  useEffect(() => {
+    let active = true;
+    void fetchOrgStateFromServer().then((srv) => {
+      if (!active || !srv) return;
+      if (srv.company) {
+        setCompanySettings(srv.company);
+        saveCompanySettings(srv.company);
+      }
+      if (srv.profiles && srv.profiles.length > 0) {
+        setTeamProfiles(srv.profiles);
+        saveTeamProfiles(srv.profiles);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const [deepLinkSpeedCustomerCode, setDeepLinkSpeedCustomerCode] = useState<string | null>(() => {
     try {
       const sp = new URLSearchParams(window.location.search).get('speedtest');
@@ -376,6 +634,7 @@ export default function App() {
         'configuration',
         'statistics',
         'maintenance',
+        'ai-intelligence',
         'live-olt',
       ];
       if (savedTab && validTabs.includes(savedTab)) return savedTab;
@@ -385,15 +644,42 @@ export default function App() {
     }
     return 'overview';
   });
-  const [showErpHub, setShowErpHub] = useState<boolean>(false);
+  const hasJoinInviteCode = (() => {
+    try {
+      const code = new URLSearchParams(window.location.search).get('join');
+      return Boolean(code && code.trim());
+    } catch {
+      return false;
+    }
+  })();
+  const [showErpHub, setShowErpHub] = useState<boolean>(
+    () => !deepLinkSpeedCustomerCode && !hasJoinInviteCode
+  );
+  const [hubResetToken, setHubResetToken] = useState<number>(0);
+  const [portalSection, setPortalSection] = useState<PortalSectionKey>('olt');
+  const [navHistory, setNavHistory] = useState<Array<{ kind: 'hub' } | { kind: 'tab'; tab: NavTab }>>([]);
+  const prevNavScreenRef = useRef<{ kind: 'hub' } | { kind: 'tab'; tab: NavTab }>(
+    !deepLinkSpeedCustomerCode && !hasJoinInviteCode
+      ? { kind: 'hub' }
+      : { kind: 'tab', tab: activeTab }
+  );
+  const skipNavHistoryPushRef = useRef<boolean>(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(() => hasJoinInviteCode);
+  const [requestedAuthPanel, setRequestedAuthPanel] = useState<AuthSidebarPanel | null>(null);
   const [fieldHubState, setFieldHubState] = useState<FieldHubState>({
     teamInviteCode: 'DIP-4829',
     staff: [],
     tasks: [],
   });
   const [fieldSseConnected, setFieldSseConnected] = useState(false);
+  const [oltSmsAlertConfig, setOltSmsAlertConfig] = useState<OltSmsAlertConfig>(
+    DEFAULT_OLT_SMS_ALERT_CONFIG
+  );
+  const [oltSmsGatewayInfo, setOltSmsGatewayInfo] = useState<OltSmsGatewayPublicInfo>(
+    DEFAULT_OLT_SMS_GATEWAY_INFO
+  );
+  const [oltSmsUpdating, setOltSmsUpdating] = useState(false);
   const [lang, setLang] = useState<'en' | 'bn'>('en');
   const [theme, setTheme] = useState<AppTheme>(() => getInitialTheme());
 
@@ -441,11 +727,46 @@ export default function App() {
     let savedCores: Record<string, FiberCableCoreCount> = {};
     try {
       savedCores = loadPonCableCoreCounts();
-      if (localStorage.getItem('olt_clean_slate_v1') === 'cleared') {
+      const savedUplinkCfgs = loadUplinkConfigs();
+      const flag = localStorage.getItem('olt_clean_slate_v1');
+      const savedPortsRaw = localStorage.getItem('olt_custom_ports_v1');
+      if (savedPortsRaw) {
+        const parsedPorts = JSON.parse(savedPortsRaw) as unknown;
+        if (Array.isArray(parsedPorts) && parsedPorts.length > 0) {
+          return (parsedPorts as OltPort[]).map((p) => {
+            const savedLen = savedUplinkCfgs[p.id]?.cableLengthMeters;
+            const resolvedLen =
+              flag !== 'cleared' && typeof savedLen === 'number' && savedLen > 0
+                ? Math.round(savedLen)
+                : p.measuredCableLengthMeters ?? null;
+            return p.group === 'PON'
+              ? {
+                  ...p,
+                  cableCoreCount:
+                    savedCores[p.id] ?? p.cableCoreCount ?? DEFAULT_FIBER_CABLE_CORES,
+                  measuredCableLengthMeters: resolvedLen,
+                }
+              : {
+                  ...p,
+                  measuredCableLengthMeters: resolvedLen,
+                };
+          });
+        }
+      }
+      if (flag === 'cleared') {
         return INITIAL_PORTS.map((p) => ({
           ...p,
+          status: p.group === 'PON' ? 'Down' : p.status,
           cableCoreCount:
-            p.group === 'PON' ? savedCores[p.id] ?? p.cableCoreCount ?? DEFAULT_FIBER_CABLE_CORES : p.cableCoreCount,
+            p.group === 'PON'
+              ? savedCores[p.id] ?? p.cableCoreCount ?? DEFAULT_FIBER_CABLE_CORES
+              : p.cableCoreCount,
+          txPowerDbm: null,
+          rxPowerDbm: null,
+          temperatureC: null,
+          voltageV: null,
+          biasMa: null,
+          measuredCableLengthMeters: null,
           rxMbps: 0,
           txMbps: 0,
           packetsRx: 0,
@@ -453,6 +774,39 @@ export default function App() {
           crcErrors: 0,
           dropErrors: 0,
         }));
+      }
+      if (flag === 'custom') {
+        return INITIAL_PORTS.map((p) => {
+          const isActiveFiberUplink =
+            (p.group === 'GE_SFP' || p.group === 'XGE') && p.status === 'Up';
+          const savedLen = savedUplinkCfgs[p.id]?.cableLengthMeters;
+          const resolvedLen =
+            typeof savedLen === 'number' && savedLen > 0
+              ? Math.round(savedLen)
+              : isActiveFiberUplink
+              ? p.measuredCableLengthMeters ?? null
+              : null;
+          return {
+            ...p,
+            status: p.group === 'PON' ? 'Down' : p.status,
+            cableCoreCount:
+              p.group === 'PON'
+                ? savedCores[p.id] ?? p.cableCoreCount ?? DEFAULT_FIBER_CABLE_CORES
+                : p.cableCoreCount,
+            txPowerDbm: isActiveFiberUplink ? p.txPowerDbm : null,
+            rxPowerDbm: isActiveFiberUplink ? p.rxPowerDbm : null,
+            temperatureC: isActiveFiberUplink ? p.temperatureC : null,
+            voltageV: isActiveFiberUplink ? p.voltageV : null,
+            biasMa: isActiveFiberUplink ? p.biasMa : null,
+            measuredCableLengthMeters: resolvedLen,
+            rxMbps: 0,
+            txMbps: 0,
+            packetsRx: 0,
+            packetsTx: 0,
+            crcErrors: 0,
+            dropErrors: 0,
+          };
+        });
       }
     } catch {
       // ignore
@@ -602,7 +956,10 @@ export default function App() {
     }
     return INITIAL_DBA_PROFILES;
   });
-  const [syslogs, setSyslogs] = useState<SyslogEntry[]>(INITIAL_SYSLOGS);
+  const [syslogBuffer, setSyslogBuffer] = useState<SyslogCircularBuffer>(() =>
+    createSyslogCircularBuffer(INITIAL_SYSLOGS, SYSLOG_CIRCULAR_BUFFER_CAPACITY)
+  );
+  const syslogs = useMemo(() => readSyslogsNewestFirst(syslogBuffer), [syslogBuffer]);
   const [hardwareSnapshots, setHardwareSnapshots] = useState<HardwareHealthSnapshot[]>(() => {
     try {
       const saved = localStorage.getItem('olt_hardware_snapshots_v1');
@@ -722,6 +1079,8 @@ export default function App() {
     }
     return [];
   });
+  const fiberHealthAlertsRef = useRef<FiberHealthAlert[]>(fiberHealthAlerts);
+  fiberHealthAlertsRef.current = fiberHealthAlerts;
   const [firebaseUserEmail, setFirebaseUserEmail] = useState<string | null>(null);
   const rxHistoryRef = useRef<
     Record<string, Array<{ ts: number; rx: number | null; status: OnuDevice['status'] }>>
@@ -730,6 +1089,7 @@ export default function App() {
   // Chassis selection & legend filter
   const [selectedPortId, setSelectedPortId] = useState<string | null>(null);
   const [portInsightsPortId, setPortInsightsPortId] = useState<string | null>(null);
+  const [opticalDiagnosticPortId, setOpticalDiagnosticPortId] = useState<string | null>(null);
   const [highlightedStatus, setHighlightedStatus] = useState<PortStatus | null>(null);
 
   // Cross-tab deep linking state
@@ -737,7 +1097,15 @@ export default function App() {
   const [onuPonFilter, setOnuPonFilter] = useState<string>('All');
   const [pendingInspectOnuId, setPendingInspectOnuId] = useState<string | null>(null);
   const [deploymentSubTab, setDeploymentSubTab] = useState<
-    'topology' | 'discovery' | 'splitters' | 'splitter-management' | 'audit' | 'cable-routes' | 'map'
+    | 'topology'
+    | 'core-schematic'
+    | 'discovery'
+    | 'splitters'
+    | 'splitter-management'
+    | 'audit'
+    | 'cable-routes'
+    | 'map'
+    | 'customer-fiber-map'
   >('topology');
   const [auditOnuId, setAuditOnuId] = useState<string | null>(null);
   const [cableAuditorOnuId, setCableAuditorOnuId] = useState<string | null>(null);
@@ -762,7 +1130,9 @@ export default function App() {
   // PON custom thresholds & PON-by-PON bandwidth time series
   const [ponThresholds, setPonThresholds] = useState<PonThresholdConfig>(() => loadPonThresholds());
   const [ponTrafficHistory, setPonTrafficHistory] = useState<PonBandwidthSample[]>(() =>
-    buildInitialPonHistory(ports, onus)
+    datasetState === 'demo'
+      ? buildInitialPonHistory(ports, onus)
+      : [buildPonSample(ports, onus)]
   );
 
   // Guarded OLT + Billing Permanent Fixed & Auto-Sync configuration (1m default)
@@ -1012,6 +1382,7 @@ export default function App() {
               updatedAtMs?: number;
               snapshot?: {
                 datasetState?: 'demo' | 'custom' | 'cleared';
+                ports?: OltPort[];
                 onus?: OnuDevice[];
                 customers?: CustomerProfile[];
                 fiberSplitters?: FiberSplitterUnit[];
@@ -1065,9 +1436,7 @@ export default function App() {
               st.updatedAtMs ||
               (st.updatedAt ? Date.parse(st.updatedAt) : 0) ||
               0;
-            const isOutdated = serverMs > localUpdatedMs;
 
-            if (!forceResync && !storageEvicted && !isOutdated && !effectiveWs.shouldRestore) return;
             const hasRestorablePayload = Boolean(
               (st.datasetState && st.datasetState !== 'demo') ||
                 (Array.isArray(st.onus) && st.onus.length > 0) ||
@@ -1086,6 +1455,15 @@ export default function App() {
             skipWorkspacePersistRef.current = true;
             if (forceResync) clearPendingServerResync();
 
+            if (Array.isArray(st.ports) && st.ports.length > 0) {
+              const restoredPorts = st.ports as OltPort[];
+              setPorts(restoredPorts);
+              try {
+                localStorage.setItem('olt_custom_ports_v1', JSON.stringify(restoredPorts));
+              } catch {
+                // ignore
+              }
+            }
             if (Array.isArray(st.onus)) {
               setOnus(st.onus);
               try {
@@ -1186,6 +1564,9 @@ export default function App() {
           }
         )
         .catch(async (err: unknown) => {
+          if (cancelled || syncAbortController.signal.aborted || isAbortLikeError(err)) {
+            return;
+          }
           const recoveredFromChunks = await applyChunkedRestoreFallback(
             'app-workspace-restore-network-error'
           );
@@ -1404,6 +1785,120 @@ export default function App() {
     return () => clearTimeout(id);
   }, [toast]);
 
+  const portsRef = useRef<OltPort[]>(ports);
+  portsRef.current = ports;
+  const liveUplinkRatesAtRef = useRef<Record<string, number>>({});
+
+  const persistPortsState = useCallback((nextPorts: OltPort[]) => {
+    portsRef.current = nextPorts;
+    setPorts(nextPorts);
+    try {
+      localStorage.setItem('olt_custom_ports_v1', JSON.stringify(nextPorts));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const applyPortUpdates = useCallback(
+    (updates: Array<Partial<OltPort> & { id: string }>) => {
+      if (!Array.isArray(updates) || updates.length === 0) return;
+      const updateMap = new Map<string, Partial<OltPort> & { id: string }>();
+      const registerAlias = (key: string, u: Partial<OltPort> & { id: string }) => {
+        if (key && !updateMap.has(key)) updateMap.set(key, u);
+      };
+      const nowMs = Date.now();
+      for (const u of updates) {
+        const upId = String(u.id || '').trim().toUpperCase();
+        registerAlias(upId, u);
+        if (u.label) registerAlias(String(u.label).trim().toUpperCase(), u);
+        if (u.slotPort) registerAlias(String(u.slotPort).trim().toUpperCase(), u);
+        if (/^GE[1-4]$/.test(upId)) registerAlias(`GE_CU_${upId.slice(2)}`, u);
+        if (/^GE[5-8]$/.test(upId)) registerAlias(`GE_SFP_${Number(upId.slice(2)) - 4}`, u);
+        if (/^GE_CU_[1-4]$/.test(upId)) registerAlias(`GE${upId.slice(-1)}`, u);
+        if (/^GE_SFP_[1-4]$/.test(upId)) registerAlias(`GE${Number(upId.slice(-1)) + 4}`, u);
+
+        if (
+          u.group !== 'PON' &&
+          typeof u.rxMbps === 'number' &&
+          typeof u.txMbps === 'number' &&
+          (u.rxMbps > 0 || u.txMbps > 0)
+        ) {
+          liveUplinkRatesAtRef.current[upId] = nowMs;
+        }
+      }
+      const savedUplinkCfgs = loadUplinkConfigs();
+      setPorts((prev) => {
+        const nextPorts = prev.map((p) => {
+          const patch =
+            updateMap.get(p.id.toUpperCase()) ||
+            updateMap.get(p.label.toUpperCase()) ||
+            updateMap.get(p.slotPort.toUpperCase());
+          if (!patch) return p;
+          const nextStatus = patch.status ?? p.status;
+          const linkStillUp = nextStatus === 'Up';
+          const savedCfgLen = savedUplinkCfgs[p.id]?.cableLengthMeters;
+          const incomingLen =
+            typeof patch.measuredCableLengthMeters === 'number' &&
+            Number.isFinite(patch.measuredCableLengthMeters) &&
+            patch.measuredCableLengthMeters > 0
+              ? patch.measuredCableLengthMeters
+              : undefined;
+          const resolvedLen =
+            incomingLen ??
+            (typeof savedCfgLen === 'number' && savedCfgLen > 0 ? Math.round(savedCfgLen) : undefined) ??
+            p.measuredCableLengthMeters;
+          return {
+            ...p,
+            ...patch,
+            id: p.id,
+            label: p.label,
+            slotPort: p.slotPort,
+            alias: p.alias,
+            txPowerDbm:
+              patch.txPowerDbm !== undefined && patch.txPowerDbm !== null
+                ? patch.txPowerDbm
+                : linkStillUp
+                ? p.txPowerDbm
+                : null,
+            rxPowerDbm:
+              patch.rxPowerDbm !== undefined && patch.rxPowerDbm !== null
+                ? patch.rxPowerDbm
+                : linkStillUp
+                ? p.rxPowerDbm
+                : null,
+            temperatureC:
+              patch.temperatureC !== undefined && patch.temperatureC !== null
+                ? patch.temperatureC
+                : linkStillUp
+                ? p.temperatureC
+                : null,
+            voltageV:
+              patch.voltageV !== undefined && patch.voltageV !== null
+                ? patch.voltageV
+                : linkStillUp
+                ? p.voltageV
+                : null,
+            biasMa:
+              patch.biasMa !== undefined && patch.biasMa !== null
+                ? patch.biasMa
+                : linkStillUp
+                ? p.biasMa
+                : null,
+            measuredCableLengthMeters: resolvedLen ?? null,
+          };
+        });
+        portsRef.current = nextPorts;
+        try {
+          localStorage.setItem('olt_custom_ports_v1', JSON.stringify(nextPorts));
+        } catch {
+          // ignore
+        }
+        return nextPorts;
+      });
+    },
+    []
+  );
+
   // Sync PON port rates & traffic series from actual loaded ONUs when not in demo mode
   useEffect(() => {
     if (datasetState === 'demo') return;
@@ -1423,41 +1918,49 @@ export default function App() {
       ponStats.set(o.ponPortId, cur);
     }
 
-    setPorts((prev) => {
-      const activeFiberUplinks = prev.filter(
-        (p) => (p.group === 'GE_SFP' || p.group === 'XGE') && p.status === 'Up'
-      );
-      const activeCopperUplinks =
-        activeFiberUplinks.length === 0
-          ? prev.filter((p) => p.group === 'GE_COPPER' && p.status === 'Up')
-          : [];
-      const activeUplinkIds = new Set(
-        (activeFiberUplinks.length > 0 ? activeFiberUplinks : activeCopperUplinks).map((p) => p.id)
-      );
-      const divisor = Math.max(1, activeUplinkIds.size);
+    const prevPorts = portsRef.current;
+    const activeFiberUplinks = prevPorts.filter(
+      (p) => (p.group === 'GE_SFP' || p.group === 'XGE') && p.status === 'Up'
+    );
+    const activeCopperUplinks =
+      activeFiberUplinks.length === 0
+        ? prevPorts.filter((p) => p.group === 'GE_COPPER' && p.status === 'Up')
+        : [];
+    const activeUplinkIds = new Set(
+      (activeFiberUplinks.length > 0 ? activeFiberUplinks : activeCopperUplinks).map((p) => p.id)
+    );
+    const divisor = Math.max(1, activeUplinkIds.size);
+    const nowMs = Date.now();
 
-      return prev.map((p) => {
-        if (p.group !== 'PON') {
-          if (onus.length === 0) {
-            return { ...p, rxMbps: 0, txMbps: 0 };
-          }
-          if (activeUplinkIds.has(p.id)) {
-            return {
-              ...p,
-              rxMbps: Number((totalRx / divisor).toFixed(1)),
-              txMbps: Number((totalTx / divisor).toFixed(1)),
-            };
-          }
+    const nextPorts = prevPorts.map((p) => {
+      if (p.group !== 'PON') {
+        // Keep real OLT CGI hardware uplink Mbps if refreshed recently (< 5 min)
+        const liveRateTs = liveUplinkRatesAtRef.current[p.id.toUpperCase()] || 0;
+        if (liveRateTs > 0 && nowMs - liveRateTs < 5 * 60 * 1000) {
           return p;
         }
-        const st = ponStats.get(p.id);
-        return {
-          ...p,
-          rxMbps: st ? Number(st.tx.toFixed(1)) : 0,
-          txMbps: st ? Number(st.rx.toFixed(1)) : 0,
-        };
-      });
+        if (onus.length === 0) {
+          return { ...p, rxMbps: 0, txMbps: 0 };
+        }
+        if (activeUplinkIds.has(p.id)) {
+          return {
+            ...p,
+            rxMbps: Number((totalRx / divisor).toFixed(1)),
+            txMbps: Number((totalTx / divisor).toFixed(1)),
+          };
+        }
+        return p;
+      }
+      const st = ponStats.get(p.id);
+      return {
+        ...p,
+        status: st && st.online > 0 ? ('Up' as const) : p.status,
+        rxMbps: st ? Number(st.tx.toFixed(1)) : 0,
+        txMbps: st ? Number(st.rx.toFixed(1)) : 0,
+      };
     });
+
+    persistPortsState(nextPorts);
 
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, '0');
@@ -1476,10 +1979,10 @@ export default function App() {
           ]
     );
     setPonTrafficHistory((prev) => {
-      const nextPt = buildPonSample(ports, onus, `${hh}:${mm}:${ss}`, undefined, now.getTime());
-      return appendAndTrim30MinHistory(prev, nextPt);
+      const nextPt = buildPonSample(nextPorts, onus, `${hh}:${mm}:${ss}`, undefined, now.getTime());
+      return appendAndTrim60MinHistory(prev, nextPt);
     });
-  }, [onus, datasetState]);
+  }, [onus, datasetState, persistPortsState]);
 
   // Live telemetry polling: only simulate fake jitter in demo mode; otherwise reflect real ONUs
   useEffect(() => {
@@ -1500,6 +2003,13 @@ export default function App() {
           temperatureC: Number(
             Math.max(43.2, Math.min(44.8, prev.temperatureC + (Math.random() - 0.5) * 0.2)).toFixed(1)
           ),
+          ...(typeof prev.batteryVoltageV === 'number' && prev.batteryVoltageV > 0
+            ? {
+                batteryVoltageV: Number(
+                  Math.max(13.56, Math.min(13.72, prev.batteryVoltageV + (Math.random() - 0.5) * 0.04)).toFixed(2)
+                ),
+              }
+            : {}),
         }));
 
         setTrafficSeries((prev) => {
@@ -1526,7 +2036,7 @@ export default function App() {
             };
           }
           const nextPt = buildPonSample(ports, onus, tsLabel, factors, tsMs, sfpDelta);
-          return appendAndTrim30MinHistory(prev, nextPt);
+          return appendAndTrim60MinHistory(prev, nextPt);
         });
       } else {
         const baseRx = onus.reduce(
@@ -1547,7 +2057,7 @@ export default function App() {
         ]);
         setPonTrafficHistory((prev) => {
           const nextPt = buildPonSample(ports, onus, tsLabel, undefined, tsMs);
-          return appendAndTrim30MinHistory(prev, nextPt);
+          return appendAndTrim60MinHistory(prev, nextPt);
         });
       }
     }, 3500);
@@ -1559,15 +2069,18 @@ export default function App() {
     (severity: SyslogEntry['severity'], module: string, message: string) => {
       const now = new Date();
       const ts = `${now.toISOString().slice(0, 10)} ${now.toTimeString().slice(0, 8)}`;
-      setSyslogs((prev) => [
-        { id: `log-${Date.now()}`, timestamp: ts, severity, module, message },
-        ...prev.slice(0, 49),
-      ]);
+      setSyslogBuffer((prev) =>
+        pushSyslogCircularBuffer(prev, { timestamp: ts, severity, module, message })
+      );
     },
     []
   );
 
   const handleSaveConfig = useCallback(() => {
+    if (isReadOnlyRef.current) {
+      notify('Staff / Share Partner মোডে কনফিগারেশন সেভ করার অনুমতি নেই।');
+      return;
+    }
     setUnsavedChanges(false);
     appendSyslog('INFO', 'CONFIG', 'Running configuration written to flash NVRAM.');
     notify(
@@ -1579,10 +2092,38 @@ export default function App() {
 
   const handleUpdatePort = useCallback(
     (portId: string, patch: Partial<OltPort>) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Staff বা Share Partner পোর্ট সেটিংস পরিবর্তন করতে পারবেন না।');
+        return;
+      }
       if (patch.cableCoreCount) {
         savePonCableCoreCount(portId, patch.cableCoreCount);
       }
-      setPorts((prev) => prev.map((p) => (p.id === portId ? { ...p, ...patch } : p)));
+      const targetPort = portsRef.current.find((p) => p.id === portId);
+      if (targetPort && isUplinkPort(targetPort) && patch.measuredCableLengthMeters !== undefined) {
+        const existingCfg = loadUplinkConfigs()[portId] || {};
+        const nextLen =
+          typeof patch.measuredCableLengthMeters === 'number' &&
+          Number.isFinite(patch.measuredCableLengthMeters) &&
+          patch.measuredCableLengthMeters > 0
+            ? Math.round(patch.measuredCableLengthMeters)
+            : undefined;
+        saveUplinkConfig(portId, {
+          ...existingCfg,
+          cableLengthMeters: nextLen,
+          tgHops: nextLen ? existingCfg.tgHops : undefined,
+        });
+      }
+      setPorts((prev) => {
+        const nextPorts = prev.map((p) => (p.id === portId ? { ...p, ...patch } : p));
+        portsRef.current = nextPorts;
+        try {
+          localStorage.setItem('olt_custom_ports_v1', JSON.stringify(nextPorts));
+        } catch {
+          // ignore
+        }
+        return nextPorts;
+      });
       setUnsavedChanges(true);
       appendSyslog('NOTICE', 'PORT', `Updated interface ${portId} configuration.`);
       notify(`Port ${portId} settings applied.`);
@@ -1592,6 +2133,10 @@ export default function App() {
 
   const handleChangePonCableCores = useCallback(
     (ponPortId: string, cores: FiberCableCoreCount) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ক্যাবল কোর পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       savePonCableCoreCount(ponPortId, cores);
       setPorts((prev) =>
         prev.map((p) => (p.id === ponPortId ? { ...p, cableCoreCount: cores } : p))
@@ -1604,6 +2149,10 @@ export default function App() {
 
   const handleApplyAllPonCableCores = useCallback(
     (cores: FiberCableCoreCount) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ক্যাবল কোর পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       setPorts((prev) => {
         const ponIds = prev.filter((p) => p.group === 'PON').map((p) => p.id);
         saveAllPonCableCoreCounts(cores, ponIds);
@@ -1801,6 +2350,10 @@ export default function App() {
 
   const handleUpdateSnmpScannerConfig = useCallback(
     async (patch: Partial<SnmpScannerConfig>, runImmediate = false) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: SNMP Scanner সেটিংস পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       const merged: SnmpScannerConfig = {
         ...snmpScannerConfig,
         ...patch,
@@ -1912,6 +2465,10 @@ export default function App() {
 
   const handleDismissPendingOnu = useCallback(
     async (discId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Pending ONU ডিসমিস করার অনুমতি নেই।');
+        return;
+      }
       const next = discoveredOnus.filter((d) => d.id !== discId);
       persistDiscoveredOnus(next);
       try {
@@ -1935,6 +2492,10 @@ export default function App() {
   );
 
   const handleClearDismissedPendingMacs = useCallback(async () => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: ডিসমিস করা MAC তালিকা মুছে ফেলার অনুমতি নেই।');
+      return;
+    }
     try {
       const resp = await fetch('/api/olt/snmp-scanner/clear-dismissed', {
         method: 'POST',
@@ -1967,6 +2528,10 @@ export default function App() {
     discId: string,
     config: { name: string; location: string; vlanId: number; lineProfile: string }
   ) => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: ONU অনুমোদন করার অনুমতি নেই।');
+      return;
+    }
     const disc = discoveredOnus.find((d) => d.id === discId);
     if (!disc) return;
     const nextIndex = Math.max(0, ...onus.map((o) => o.onuIndex)) + 1;
@@ -2030,6 +2595,10 @@ export default function App() {
 
   const handleRebootOnu = useCallback(
     (onuId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ONU রিবুট করার অনুমতি নেই।');
+        return;
+      }
       const target = onus.find((o) => o.id === onuId);
       if (!target) return;
       appendSyslog('NOTICE', 'ONU-OAM', `Sent warm reboot command to ${target.name} (${target.sn}).`);
@@ -2040,6 +2609,10 @@ export default function App() {
 
   const handleDeleteOnu = useCallback(
     (onuId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ONU মুছে ফেলার অনুমতি নেই।');
+        return;
+      }
       const target = onus.find((o) => o.id === onuId);
       persistOnus(onus.filter((o) => o.id !== onuId));
       setUnsavedChanges(true);
@@ -2053,6 +2626,10 @@ export default function App() {
 
   const handleUpdateOnu = useCallback(
     (onuId: string, patch: Partial<OnuDevice>) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ONU তথ্য পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       persistOnus(onus.map((o) => (o.id === onuId ? { ...o, ...patch } : o)));
       setUnsavedChanges(true);
       notify('ONU configuration updated.');
@@ -2062,6 +2639,10 @@ export default function App() {
 
   const handleBatchRebootOnus = useCallback(
     (onuIds: string[]) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ONU রিবুট করার অনুমতি নেই।');
+        return;
+      }
       if (onuIds.length === 0) return;
       appendSyslog(
         'NOTICE',
@@ -2075,6 +2656,10 @@ export default function App() {
 
   const handleBatchDeleteOnus = useCallback(
     (onuIds: string[]) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ONU মুছে ফেলার অনুমতি নেই।');
+        return;
+      }
       if (onuIds.length === 0) return;
       const idSet = new Set(onuIds);
       const next = onus.filter((o) => !idSet.has(o.id));
@@ -2092,6 +2677,10 @@ export default function App() {
 
   const handleBatchMigrateVlan = useCallback(
     (onuIds: string[], targetVlanId: number) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: VLAN পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       if (onuIds.length === 0 || !Number.isFinite(targetVlanId) || targetVlanId < 1) return;
       const idSet = new Set(onuIds);
       const next = onus.map((o) => (idSet.has(o.id) ? { ...o, vlanId: targetVlanId } : o));
@@ -2109,6 +2698,10 @@ export default function App() {
 
   const handleBatchMoveOnus = useCallback(
     (onuIds: string[], targetPonPortId: string, targetVlanId?: number) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ONU পোর্ট পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       if (onuIds.length === 0 || !targetPonPortId) return;
       const idSet = new Set(onuIds);
       const next = onus.map((o) =>
@@ -2140,6 +2733,10 @@ export default function App() {
 
   const handleBatchRenameOnus = useCallback(
     (updates: Array<{ id: string; name: string }>) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: ONU নাম পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       if (updates.length === 0) return;
       const nameMap = new Map(updates.map((u) => [u.id, u.name]));
       const next = onus.map((o) => (nameMap.has(o.id) ? { ...o, name: nameMap.get(o.id)! } : o));
@@ -2155,8 +2752,57 @@ export default function App() {
     [onus, persistOnus, appendSyslog, notify]
   );
 
+  const handleReauthorizeOnuResult = useCallback(
+    (
+      onu: OnuDevice,
+      ok: boolean,
+      message: string,
+      commandsCount: number,
+      transport?: string
+    ) => {
+      const transportTag = transport ? ` via ${transport.toUpperCase()}` : '';
+      appendSyslog(
+        ok ? 'INFO' : 'ERROR',
+        'ONU-AUTH',
+        `${ok ? 'Re-authorized' : 'Re-authorization failed for'} ${onu.name} (${onu.ponPortId}/${onu.onuIndex}, MAC ${onu.mac}, ${commandsCount} cmds${transportTag}): ${message}`
+      );
+      if (ok) {
+        const nowStr = new Date().toISOString().slice(0, 19).replace('T', ' ');
+        setOnus((prev) =>
+          prev.map((item) =>
+            item.id === onu.id
+              ? { ...item, active: true, lastSeen: nowStr }
+              : item
+          )
+        );
+      }
+    },
+    [appendSyslog]
+  );
+
+  const handleReauthorizeBatchComplete = useCallback(
+    (summary: { succeeded: number; failed: number; total: number }) => {
+      if (summary.failed === 0 && summary.succeeded > 0) {
+        notify(`${summary.succeeded}টি ONU সফলভাবে OLT-তে Re-authorize হয়েছে।`);
+      } else if (summary.succeeded > 0 && summary.failed > 0) {
+        notify(
+          `Re-authorization সম্পন্ন: ${summary.succeeded}টি সফল, ${summary.failed}টি ব্যর্থ হয়েছে।`
+        );
+      } else if (summary.failed > 0) {
+        notify(
+          `${summary.failed}টি ONU Re-authorize ব্যর্থ হয়েছে — বিস্তারিত Queue প্যানেলে দেখুন।`
+        );
+      }
+    },
+    [notify]
+  );
+
   const handleUpdatePonThresholds = useCallback(
     (next: PonThresholdConfig) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Threshold পরিবর্তনের অনুমতি নেই।');
+        return;
+      }
       setPonThresholds(next);
       savePonThresholds(next);
       setUnsavedChanges(true);
@@ -2172,6 +2818,10 @@ export default function App() {
 
   const handleAcknowledgeAlarm = useCallback(
     (alarmId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: অ্যালার্ম পরিবর্তনের অনুমতি নেই।');
+        return;
+      }
       setAlarms((prev) =>
         prev.map((a) => (a.id === alarmId ? { ...a, acknowledged: true } : a))
       );
@@ -2182,6 +2832,10 @@ export default function App() {
 
   const handleClearAlarm = useCallback(
     (alarmId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: অ্যালার্ম মুছে ফেলার অনুমতি নেই।');
+        return;
+      }
       setAlarms((prev) => prev.filter((a) => a.id !== alarmId));
       notify('Alarm cleared from active table.');
     },
@@ -2198,6 +2852,10 @@ export default function App() {
   };
 
   const handleCreateVlan = (vlan: VlanEntry) => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: VLAN তৈরি করার অনুমতি নেই।');
+      return;
+    }
     persistVlans([...vlans, vlan].sort((a, b) => a.id - b.id));
     setUnsavedChanges(true);
     appendSyslog('INFO', 'VLAN', `Created VLAN ${vlan.id} (${vlan.name}).`);
@@ -2205,12 +2863,20 @@ export default function App() {
   };
 
   const handleDeleteVlan = (vlanId: number) => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: VLAN মুছে ফেলার অনুমতি নেই।');
+      return;
+    }
     persistVlans(vlans.filter((v) => v.id !== vlanId));
     setUnsavedChanges(true);
     notify(`VLAN ${vlanId} removed.`);
   };
 
   const handleToggleVlanPort = (vlanId: number, portId: string) => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: VLAN পোর্ট পরিবর্তনের অনুমতি নেই।');
+      return;
+    }
     persistVlans(
       vlans.map((v) => {
         if (v.id !== vlanId) return v;
@@ -2239,6 +2905,10 @@ export default function App() {
   };
 
   const handleCreateDbaProfile = (profile: DbaProfile) => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: DBA প্রোফাইল তৈরি করার অনুমতি নেই।');
+      return;
+    }
     const next = [...dbaProfiles, profile];
     setDbaProfiles(next);
     try {
@@ -2251,6 +2921,10 @@ export default function App() {
   };
 
   const handleResetCounters = useCallback(() => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: কাউন্টার রিসেট করার অনুমতি নেই।');
+      return;
+    }
     setPorts((prev) =>
       prev.map((p) => ({
         ...p,
@@ -2283,6 +2957,11 @@ export default function App() {
   };
 
   const handleConfirmReboot = () => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: OLT রিবুট করার অনুমতি নেই।');
+      setRebootModalOpen(false);
+      return;
+    }
     let progress = 0;
     setRebootingProgress(0);
     const timer = setInterval(() => {
@@ -2305,11 +2984,29 @@ export default function App() {
     [ports, selectedPortId]
   );
 
-  // Isolate OltChassis from high-frequency CPU/temperature/uptime ticks inside systemInfo
+  // Isolate OltChassis from high-frequency uptime ticks while keeping hardware telemetry fresh
   const chassisSystemInfo = useMemo<OltSystemInfo>(
     () => systemInfo,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [systemInfo.model, systemInfo.hostname, systemInfo.serialNumber]
+    [
+      systemInfo.model,
+      systemInfo.hostname,
+      systemInfo.serialNumber,
+      systemInfo.temperatureC,
+      systemInfo.cpuPercent,
+      systemInfo.memoryPercent,
+      systemInfo.powerCount,
+      systemInfo.powerState,
+      systemInfo.fanCount,
+      systemInfo.fanState,
+      systemInfo.fanRpm,
+      systemInfo.psuVoltages,
+      systemInfo.batteryVoltageV,
+      systemInfo.upsVoltageV,
+      systemInfo.batteryChargePct,
+      systemInfo.batteryState,
+      systemInfo.upsInputState,
+    ]
   );
 
   const selectedPortConnectedOnus = useMemo(
@@ -2388,6 +3085,11 @@ export default function App() {
 
 
   const handleClearAllPreviousData = () => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: ডেটা মুছে ফেলার অনুমতি নেই।');
+      setClearConfirmOpen(false);
+      return;
+    }
     setOnus([]);
     setCustomers([]);
     persistFiberSplitters([]);
@@ -2401,19 +3103,30 @@ export default function App() {
       memoryPercent: 0,
       memoryFreeMb: prev.memoryTotalMb,
       temperatureC: 0,
+      batteryVoltageV: null,
+      upsVoltageV: null,
+      batteryChargePct: null,
+      batteryState: 'Unavailable',
+      upsInputState: 'Unavailable',
     }));
     setTrafficSeries((prev) => prev.map((pt) => ({ ...pt, txMbps: 0, rxMbps: 0 })));
-    setPorts((prev) =>
-      prev.map((p) => ({
-        ...p,
-        rxMbps: 0,
-        txMbps: 0,
-        packetsRx: 0,
-        packetsTx: 0,
-        crcErrors: 0,
-        dropErrors: 0,
-      }))
-    );
+    const clearedPorts: OltPort[] = portsRef.current.map((p) => ({
+      ...p,
+      status: p.group === 'PON' ? 'Down' : p.status,
+      txPowerDbm: null,
+      rxPowerDbm: null,
+      temperatureC: null,
+      voltageV: null,
+      biasMa: null,
+      measuredCableLengthMeters: null,
+      rxMbps: 0,
+      txMbps: 0,
+      packetsRx: 0,
+      packetsTx: 0,
+      crcErrors: 0,
+      dropErrors: 0,
+    }));
+    persistPortsState(clearedPorts);
     try {
       localStorage.setItem('olt_custom_onus_v1', JSON.stringify([]));
       localStorage.setItem('olt_customers_v1', JSON.stringify([]));
@@ -2433,6 +3146,10 @@ export default function App() {
 
   const handleAddCustomer = useCallback(
     (customer: CustomerProfile) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Staff বা Share Partner কাস্টমার যোগ করতে পারবেন না।');
+        return;
+      }
       persistCustomers([customer, ...customers]);
       setUnsavedChanges(true);
       appendSyslog(
@@ -2449,6 +3166,10 @@ export default function App() {
 
   const handleUpdateCustomer = useCallback(
     (id: string, patch: Partial<CustomerProfile>) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Staff বা Share Partner কাস্টমার তথ্য Edit করতে পারবেন না।');
+        return;
+      }
       persistCustomers(customers.map((c) => (c.id === id ? { ...c, ...patch } : c)));
       setUnsavedChanges(true);
       notify('কাস্টমার তথ্য আপডেট করা হয়েছে।');
@@ -2458,6 +3179,10 @@ export default function App() {
 
   const handleDeleteCustomer = useCallback(
     (id: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Staff বা Share Partner কাস্টমার Delete করতে পারবেন না।');
+        return;
+      }
       const target = customers.find((c) => c.id === id);
       persistCustomers(customers.filter((c) => c.id !== id));
       setUnsavedChanges(true);
@@ -2467,6 +3192,10 @@ export default function App() {
   );
 
   const handleAutoImportCustomersFromOnus = useCallback(() => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: নতুন কাস্টমার ইম্পোর্ট করার অনুমতি নেই।');
+      return;
+    }
     const linkedIds = new Set(customers.map((c) => c.linkedOnuId).filter(Boolean));
     const missing = onus.filter((o) => !linkedIds.has(o.id));
     if (missing.length === 0) {
@@ -2503,6 +3232,10 @@ export default function App() {
 
   const handleAddSplitter = useCallback(
     (payload: Omit<FiberSplitterUnit, 'id' | 'createdAt' | 'updatedAt'>) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: স্প্লিটার যোগ করার অনুমতি নেই।');
+        return;
+      }
       const nowIso = new Date().toISOString();
       const created: FiberSplitterUnit = {
         ...payload,
@@ -2525,6 +3258,10 @@ export default function App() {
 
   const handleUpdateSplitter = useCallback(
     (splitterId: string, patch: Partial<Omit<FiberSplitterUnit, 'id' | 'createdAt'>>) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: স্প্লিটার পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       const target = fiberSplitters.find((s) => s.id === splitterId);
       if (!target) return;
       const nextRatio = patch.ratio || target.ratio;
@@ -2568,6 +3305,10 @@ export default function App() {
 
   const handleDeleteSplitter = useCallback(
     (splitterId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: স্প্লিটার মুছে ফেলার অনুমতি নেই।');
+        return;
+      }
       const target = fiberSplitters.find((s) => s.id === splitterId);
       persistFiberSplitters(fiberSplitters.filter((s) => s.id !== splitterId));
       if (onus.some((o) => o.fiberRoute?.splitterId === splitterId)) {
@@ -2587,6 +3328,10 @@ export default function App() {
   );
 
   const handleAutoGenerateSplitters = useCallback(() => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: স্প্লিটার তৈরি করার অনুমতি নেই।');
+      return;
+    }
     const nextSplitters = deriveSplittersFromOnus(onus, ports, fiberSplitters);
     const addedCount = Math.max(0, nextSplitters.length - fiberSplitters.length);
     persistFiberSplitters(nextSplitters);
@@ -2636,6 +3381,10 @@ export default function App() {
 
   const handleAssignOnuToSplitter = useCallback(
     (onuId: string, splitter: FiberSplitterUnit, coreSlot?: number) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: স্প্লিটার অ্যাসাইন করার অনুমতি নেই।');
+        return;
+      }
       const targetOnu = onus.find((o) => o.id === onuId);
       if (!targetOnu) return;
       persistOnus(
@@ -2666,6 +3415,10 @@ export default function App() {
 
   const handleUnassignOnuFromSplitter = useCallback(
     (onuId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: স্প্লিটার পরিবর্তনের অনুমতি নেই।');
+        return;
+      }
       const targetOnu = onus.find((o) => o.id === onuId);
       if (!targetOnu) return;
       persistOnus(
@@ -2685,6 +3438,10 @@ export default function App() {
   );
 
   const handleReconcileCustomerLinks = useCallback(() => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: কাস্টমার লিংক পরিবর্তনের অনুমতি নেই।');
+      return;
+    }
     const result = reconcileCustomerOnuLinks(onus, customers);
     persistCustomers(result.updatedCustomers);
     setUnsavedChanges(true);
@@ -2717,6 +3474,10 @@ export default function App() {
   };
 
   const handleAddHardwareSnapshot = (snap: HardwareHealthSnapshot) => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: স্ন্যাপশট সেভ করার অনুমতি নেই।');
+      return;
+    }
     persistSnapshots([snap, ...hardwareSnapshots]);
     setUnsavedChanges(true);
     appendSyslog(
@@ -2728,6 +3489,10 @@ export default function App() {
   };
 
   const handleDeleteHardwareSnapshot = (id: string) => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: স্ন্যাপশট মুছে ফেলার অনুমতি নেই।');
+      return;
+    }
     persistSnapshots(hardwareSnapshots.filter((s) => s.id !== id));
     notify('Hardware health snapshot removed.');
   };
@@ -2750,6 +3515,7 @@ export default function App() {
     billingSummary: incomingBillingSummary,
     mode,
     sysPatch,
+    portUpdates,
     silent = false,
   }: {
     onus?: OnuDevice[];
@@ -2757,6 +3523,7 @@ export default function App() {
     billingSummary?: BillingPortalSummary | null;
     mode: 'merge' | 'replace';
     sysPatch?: Partial<OltSystemInfo>;
+    portUpdates?: Array<Partial<OltPort> & { id: string }>;
     silent?: boolean;
   }) => {
     const isLeavingDemo = datasetState === 'demo';
@@ -2857,6 +3624,132 @@ export default function App() {
       persistBillingSummary(incomingBillingSummary);
     }
 
+    if (isLeavingDemo || (portUpdates && portUpdates.length > 0)) {
+      const updateMap = new Map<string, Partial<OltPort> & { id: string }>();
+      const registerAlias = (key: string, u: Partial<OltPort> & { id: string }) => {
+        if (key && !updateMap.has(key)) updateMap.set(key, u);
+      };
+      const nowMs = Date.now();
+      for (const u of portUpdates || []) {
+        const upId = String(u.id || '').trim().toUpperCase();
+        registerAlias(upId, u);
+        if (u.label) registerAlias(String(u.label).trim().toUpperCase(), u);
+        if (u.slotPort) registerAlias(String(u.slotPort).trim().toUpperCase(), u);
+        if (/^GE[1-4]$/.test(upId)) registerAlias(`GE_CU_${upId.slice(2)}`, u);
+        if (/^GE[5-8]$/.test(upId)) registerAlias(`GE_SFP_${Number(upId.slice(2)) - 4}`, u);
+        if (/^GE_CU_[1-4]$/.test(upId)) registerAlias(`GE${upId.slice(-1)}`, u);
+        if (/^GE_SFP_[1-4]$/.test(upId)) registerAlias(`GE${Number(upId.slice(-1)) + 4}`, u);
+
+        if (
+          u.group !== 'PON' &&
+          typeof u.rxMbps === 'number' &&
+          typeof u.txMbps === 'number' &&
+          (u.rxMbps > 0 || u.txMbps > 0)
+        ) {
+          liveUplinkRatesAtRef.current[upId] = nowMs;
+        }
+      }
+      const savedUplinkCfgs = loadUplinkConfigs();
+      const hasLiveOltPortUpdates = Boolean(portUpdates && portUpdates.length > 0);
+      const nextPorts = portsRef.current.map((p) => {
+        const savedCfgLen = savedUplinkCfgs[p.id]?.cableLengthMeters;
+        const patch =
+          updateMap.get(p.id.toUpperCase()) ||
+          updateMap.get(p.label.toUpperCase()) ||
+          updateMap.get(p.slotPort.toUpperCase());
+        const shouldResetDemoPort =
+          isLeavingDemo &&
+          (p.group === 'PON' ||
+            (hasLiveOltPortUpdates &&
+              (!patch ||
+                patch.status !== 'Up' ||
+                (patch.txPowerDbm !== undefined && patch.txPowerDbm !== null) ||
+                (patch.rxPowerDbm !== undefined && patch.rxPowerDbm !== null))));
+        const basePort = shouldResetDemoPort
+          ? {
+              ...p,
+              txPowerDbm: null,
+              rxPowerDbm: null,
+              temperatureC: null,
+              voltageV: null,
+              biasMa: null,
+              measuredCableLengthMeters:
+                typeof savedCfgLen === 'number' && savedCfgLen > 0 ? Math.round(savedCfgLen) : null,
+              rxMbps: 0,
+              txMbps: 0,
+              packetsRx: 0,
+              packetsTx: 0,
+              crcErrors: 0,
+              dropErrors: 0,
+            }
+          : isLeavingDemo
+          ? {
+              ...p,
+              measuredCableLengthMeters:
+                typeof savedCfgLen === 'number' && savedCfgLen > 0
+                  ? Math.round(savedCfgLen)
+                  : p.measuredCableLengthMeters,
+            }
+          : p;
+        if (!patch) return basePort;
+        const nextStatus = patch.status ?? basePort.status;
+        const linkStillUp = nextStatus === 'Up';
+        const incomingLen =
+          typeof patch.measuredCableLengthMeters === 'number' &&
+          Number.isFinite(patch.measuredCableLengthMeters) &&
+          patch.measuredCableLengthMeters > 0
+            ? patch.measuredCableLengthMeters
+            : undefined;
+        const resolvedLen =
+          incomingLen ??
+          (typeof savedCfgLen === 'number' && savedCfgLen > 0 ? Math.round(savedCfgLen) : undefined) ??
+          basePort.measuredCableLengthMeters;
+        return {
+          ...basePort,
+          ...patch,
+          id: p.id,
+          label: p.label,
+          slotPort: p.slotPort,
+          alias: p.alias,
+          txPowerDbm:
+            patch.txPowerDbm !== undefined && patch.txPowerDbm !== null
+              ? patch.txPowerDbm
+              : linkStillUp
+              ? basePort.txPowerDbm
+              : null,
+          rxPowerDbm:
+            patch.rxPowerDbm !== undefined && patch.rxPowerDbm !== null
+              ? patch.rxPowerDbm
+              : linkStillUp
+              ? basePort.rxPowerDbm
+              : null,
+          temperatureC:
+            patch.temperatureC !== undefined && patch.temperatureC !== null
+              ? patch.temperatureC
+              : linkStillUp
+              ? basePort.temperatureC
+              : null,
+          voltageV:
+            patch.voltageV !== undefined && patch.voltageV !== null
+              ? patch.voltageV
+              : linkStillUp
+              ? basePort.voltageV
+              : null,
+          biasMa:
+            patch.biasMa !== undefined && patch.biasMa !== null
+              ? patch.biasMa
+              : linkStillUp
+              ? basePort.biasMa
+              : null,
+          measuredCableLengthMeters: resolvedLen ?? null,
+        };
+      });
+      persistPortsState(nextPorts);
+      if (isLeavingDemo) {
+        setPonTrafficHistory([buildPonSample(nextPorts, finalOnus)]);
+      }
+    }
+
     if (sysPatch) {
       setSystemInfo((prev) => ({ ...prev, ...sysPatch }));
     }
@@ -2942,66 +3835,84 @@ export default function App() {
       autoSyncInFlightRef.current = true;
       setAutoSyncing(true);
       try {
-        const [oltResp, olt2Resp, billingResp] = await Promise.all([
-          autoSyncConfig.oltUrl
-            ? postJsonWithRetry<{
-                ok?: boolean;
-                rawText?: string;
-                message?: string;
-                cloudUnreachable?: boolean;
-                timedOut?: boolean;
-                sysInfoPatch?: Record<string, number | string>;
-              }>(
-                '/api/olt/sync',
-                {
-                  url: autoSyncConfig.oltUrl,
-                  username: autoSyncConfig.oltUsername || undefined,
-                  password: autoSyncConfig.oltPassword || undefined,
-                  oltSlot: 'primary',
-                },
-                'OLT-1 sync failed.'
-              )
-            : Promise.resolve(null),
-          autoSyncConfig.secondaryOltUrl
-            ? postJsonWithRetry<{
-                ok?: boolean;
-                rawText?: string;
-                message?: string;
-                cloudUnreachable?: boolean;
-                timedOut?: boolean;
-                sysInfoPatch?: Record<string, number | string>;
-              }>(
-                '/api/olt/sync',
-                {
-                  url: autoSyncConfig.secondaryOltUrl,
-                  username: (autoSyncConfig.secondaryOltUsername || autoSyncConfig.oltUsername) || undefined,
-                  password: autoSyncConfig.secondaryOltPassword || autoSyncConfig.oltPassword || undefined,
-                  oltSlot: 'secondary',
-                },
-                'OLT-2 (103.148.72.28) sync failed.'
-              )
-            : Promise.resolve(null),
-          autoSyncConfig.billingUrl
-            ? postJsonWithRetry<{
-                ok?: boolean;
-                rawText?: string;
-                message?: string;
-                sessionUrl?: string;
-                loggedIn?: boolean;
-                billingSummary?: BillingPortalSummary;
-              }>(
-                '/api/billing/sync',
-                {
-                  url: autoSyncConfig.billingUrl,
-                  username: autoSyncConfig.billingUsername || undefined,
-                  password: autoSyncConfig.billingPassword || undefined,
-                },
-                'Billing sync failed.'
-              )
-            : Promise.resolve(null),
-        ]);
+        const syncOutcome = await runSafeSync(
+          async (signal) => {
+            if (signal.aborted || cancelled) return null;
+            const [oltResp, olt2Resp, billingResp] = await Promise.all([
+              autoSyncConfig.oltUrl
+                ? postJsonWithRetry<{
+                    ok?: boolean;
+                    rawText?: string;
+                    message?: string;
+                    cloudUnreachable?: boolean;
+                    timedOut?: boolean;
+                    sysInfoPatch?: Record<string, number | string>;
+                    portUpdates?: Array<Partial<OltPort> & { id: string }>;
+                  }>(
+                    '/api/olt/sync',
+                    {
+                      url: autoSyncConfig.oltUrl,
+                      username: autoSyncConfig.oltUsername || undefined,
+                      password: autoSyncConfig.oltPassword || undefined,
+                      oltSlot: 'primary',
+                    },
+                    'OLT-1 sync failed.',
+                    1,
+                    signal
+                  )
+                : Promise.resolve(null),
+              autoSyncConfig.secondaryOltUrl
+                ? postJsonWithRetry<{
+                    ok?: boolean;
+                    rawText?: string;
+                    message?: string;
+                    cloudUnreachable?: boolean;
+                    timedOut?: boolean;
+                    sysInfoPatch?: Record<string, number | string>;
+                    portUpdates?: Array<Partial<OltPort> & { id: string }>;
+                  }>(
+                    '/api/olt/sync',
+                    {
+                      url: autoSyncConfig.secondaryOltUrl,
+                      username: (autoSyncConfig.secondaryOltUsername || autoSyncConfig.oltUsername) || undefined,
+                      password: autoSyncConfig.secondaryOltPassword || autoSyncConfig.oltPassword || undefined,
+                      oltSlot: 'secondary',
+                    },
+                    'OLT-2 (103.148.72.28) sync failed.',
+                    1,
+                    signal
+                  )
+                : Promise.resolve(null),
+              autoSyncConfig.billingUrl
+                ? postJsonWithRetry<{
+                    ok?: boolean;
+                    rawText?: string;
+                    message?: string;
+                    sessionUrl?: string;
+                    loggedIn?: boolean;
+                    billingSummary?: BillingPortalSummary;
+                  }>(
+                    '/api/billing/sync',
+                    {
+                      url: autoSyncConfig.billingUrl,
+                      username: autoSyncConfig.billingUsername || undefined,
+                      password: autoSyncConfig.billingPassword || undefined,
+                    },
+                    'Billing sync failed.',
+                    1,
+                    signal
+                  )
+                : Promise.resolve(null),
+            ]);
 
-        if (cancelled) return;
+            if (signal.aborted || cancelled) return null;
+            return { oltResp, olt2Resp, billingResp };
+          },
+          { timeoutMs: 45000 }
+        );
+
+        if (!syncOutcome || cancelled) return;
+        const { oltResp, olt2Resp, billingResp } = syncOutcome;
 
         const parsedOlt1 =
           oltResp?.rawText && typeof oltResp.rawText === 'string'
@@ -3055,7 +3966,8 @@ export default function App() {
         if (
           incomingOnus.length > 0 ||
           linked.customers.length > 0 ||
-          billingResp?.billingSummary
+          billingResp?.billingSummary ||
+          (oltResp?.portUpdates && oltResp.portUpdates.length > 0)
         ) {
           latestSyncRefs.current.applySync({
             onus: incomingOnus.length > 0 ? incomingOnus : undefined,
@@ -3063,6 +3975,7 @@ export default function App() {
             billingSummary: billingResp?.billingSummary || undefined,
             mode: 'merge',
             sysPatch: oltResp?.sysInfoPatch,
+            portUpdates: oltResp?.portUpdates,
             silent: true,
           });
         }
@@ -3138,6 +4051,7 @@ export default function App() {
       cancelled = true;
       clearTimeout(initialTimer);
       clearInterval(timer);
+      cancelActiveSync();
     };
   }, [
     autoSyncConfig.enabled,
@@ -3153,6 +4067,16 @@ export default function App() {
     autoSyncConfig.billingPassword,
     manualSyncTick,
   ]);
+
+  // Trigger safe single-flight sync on network reconnect and abort active syncs on pagehide/unmount
+  useEffect(() => {
+    return bindSafeNetworkSync(
+      async (signal) => {
+        return await safeSyncData(signal);
+      },
+      { timeoutMs: 15000 }
+    );
+  }, []);
 
   // Notify once if Firestore daily write quota is temporarily reached while keeping local/server backup running
   useEffect(() => {
@@ -3177,18 +4101,25 @@ export default function App() {
       return;
     }
     let cancelled = false;
+    const backupAbortController = new AbortController();
     const timer = setTimeout(async () => {
+      if (cancelled || backupAbortController.signal.aborted) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const idToken = auth.currentUser
         ? await auth.currentUser.getIdToken().catch(() => null)
         : null;
-      if (cancelled) return;
+      if (cancelled || backupAbortController.signal.aborted) return;
       const snapshotPayload = {
         datasetState,
         onus,
         customers,
+        ports,
         fiberSplitters,
         discoveredOnus,
         vlans,
+        systemInfo,
+        alarms,
+        fiberHealthAlerts,
         dbaProfiles,
         ponThresholds,
         billingSummary,
@@ -3198,7 +4129,9 @@ export default function App() {
       };
       const clientHandlesFirestore = Boolean(auth.currentUser?.emailVerified);
       if (clientHandlesFirestore) {
-        void saveWorkspaceSnapshotClientToFirestore(snapshotPayload).catch(() => undefined);
+        void saveWorkspaceSnapshotClientToFirestore(snapshotPayload, {
+          signal: backupAbortController.signal,
+        }).catch(() => undefined);
         if (onus.length > 0 || customers.length > 0) {
           void saveWorkspaceChunksClientToFirestore({
             onus,
@@ -3220,6 +4153,7 @@ export default function App() {
           // Avoid double-writing the same ~500KB snapshot on both client and server
           skipFirestore: clientHandlesFirestore,
         }),
+        signal: backupAbortController.signal,
       })
         .then(async (r) => {
           if (!r.ok) {
@@ -3237,6 +4171,9 @@ export default function App() {
           }
         })
         .catch((err: unknown) => {
+          if (cancelled || backupAbortController.signal.aborted || isAbortLikeError(err)) {
+            return;
+          }
           if (typeof navigator === 'undefined' || navigator.onLine) {
             recordAppDiagnosticLog({
               severity: 'WARNING',
@@ -3252,11 +4189,13 @@ export default function App() {
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      backupAbortController.abort('cancelled_by_user_or_unmount');
     };
   }, [
     datasetState,
     onus,
     customers,
+    ports,
     fiberSplitters,
     discoveredOnus,
     vlans,
@@ -3303,26 +4242,49 @@ export default function App() {
       createdAt: options?.profile?.createdAt,
     });
     if (role === 'staff') {
+      const matchedStaff =
+        teamProfiles.find(
+          (p) => p.role === 'staff' && p.username.toLowerCase() === operatorName.toLowerCase()
+        ) || teamProfiles.find((p) => p.role === 'staff');
+      if (matchedStaff) {
+        setActiveProfileId(matchedStaff.id);
+        saveActiveProfileId(matchedStaff.id);
+      }
       setActiveTab('field-staff');
       setShowErpHub(false);
-    } else if (options?.targetTab) {
-      setActiveTab(options.targetTab);
-      try {
-        localStorage.setItem('olt_active_tab_v1', options.targetTab);
-      } catch {
-        // ignore
-      }
-      setShowErpHub(false);
     } else if (role === 'member') {
-      setActiveTab('my-dashboard');
-      try {
-        localStorage.setItem('olt_active_tab_v1', 'my-dashboard');
-      } catch {
-        // ignore
+      const matchedPartner =
+        teamProfiles.find(
+          (p) =>
+            p.role === 'share_partner' &&
+            p.username.toLowerCase() === operatorName.toLowerCase()
+        ) || teamProfiles.find((p) => p.role === 'share_partner');
+      if (matchedPartner) {
+        setActiveProfileId(matchedPartner.id);
+        saveActiveProfileId(matchedPartner.id);
+      }
+      if (options?.targetTab) {
+        setActiveTab(options.targetTab);
       }
       setShowErpHub(false);
     } else {
-      setShowErpHub(true);
+      const matchedAdmin =
+        teamProfiles.find(
+          (p) => p.role === 'admin' && p.username.toLowerCase() === operatorName.toLowerCase()
+        ) || teamProfiles.find((p) => p.role === 'admin');
+      if (matchedAdmin) {
+        setActiveProfileId(matchedAdmin.id);
+        saveActiveProfileId(matchedAdmin.id);
+      }
+      if (options?.targetTab) {
+        setActiveTab(options.targetTab);
+        try {
+          localStorage.setItem('olt_active_tab_v1', options.targetTab);
+        } catch {
+          // ignore
+        }
+        setShowErpHub(false);
+      }
     }
     setMobileSidebarOpen(false);
     appendSyslog(
@@ -3333,6 +4295,96 @@ export default function App() {
       } ${operatorName} logged in to OLT console.`
     );
   };
+
+  const handleOpenProfileSettings = useCallback(
+    (initialTab: 'my-profile' | 'company-info' | 'role-access' | 'switch-account' = 'my-profile') => {
+      setProfileSettingsInitialTab(initialTab);
+      setProfileSettingsOpen(true);
+    },
+    []
+  );
+
+  const handleSaveCompanySettings = useCallback(
+    (next: CompanyProfileSettings) => {
+      if (isReadOnlyRef.current) {
+        notify('শুধুমাত্র Admin কোম্পানির তথ্য পরিবর্তন করতে পারবেন।');
+        return;
+      }
+      setCompanySettings(next);
+      saveCompanySettings(next);
+      void saveOrgStateToServer({ company: next, actorRole: 'admin' });
+      void saveCompanyProfileToFirestore(next).catch(() => undefined);
+    },
+    [notify]
+  );
+
+  const handleSaveTeamProfiles = useCallback(
+    (next: TeamMemberProfile[]) => {
+      if (isReadOnlyRef.current) {
+        notify('শুধুমাত্র Admin প্রোফাইল ও পারমিশন পরিবর্তন করতে পারবেন।');
+        return;
+      }
+      setTeamProfiles(next);
+      saveTeamProfiles(next);
+      void saveOrgStateToServer({ profiles: next, actorRole: 'admin' });
+      void saveTeamProfilesToFirestore(next).catch(() => undefined);
+    },
+    [notify]
+  );
+
+  const handleSwitchActiveProfile = useCallback(
+    (profile: TeamMemberProfile) => {
+      setActiveProfileId(profile.id);
+      saveActiveProfileId(profile.id);
+
+      const mappedRole: AppSessionRole =
+        profile.role === 'admin' ? 'admin' : profile.role === 'staff' ? 'staff' : 'member';
+      markSessionUnlocked(profile.username, true, {
+        role: mappedRole,
+        staffPhone: profile.phone,
+        profile: {
+          id: profile.id,
+          username: profile.username,
+          email: profile.gmail,
+          fullName: profile.fullName,
+          phone: profile.phone,
+          role: profile.designationBn,
+          areaZone: profile.areaZone,
+          bio: profile.bio,
+          createdAt: profile.createdAt,
+        },
+      });
+      setAuthSession({
+        unlocked: true,
+        operatorName: profile.username,
+        role: mappedRole,
+        staffPhone: profile.phone,
+        userId: profile.id,
+        fullName: profile.fullName,
+        email: profile.gmail,
+        accountRole: profile.designationBn,
+        areaZone: profile.areaZone,
+        bio: profile.bio,
+        createdAt: profile.createdAt,
+      });
+
+      if (!canProfileAccessTab(profile, activeTab)) {
+        const candidateTabs: NavTab[] = [
+          'live-olt',
+          'customers',
+          'overview',
+          'cable-auditor',
+          'field-staff',
+          'sfp-telemetry',
+          'my-dashboard',
+        ];
+        const fallbackTab =
+          candidateTabs.find((t) => canProfileAccessTab(profile, t)) || 'my-dashboard';
+        setActiveTab(fallbackTab);
+      }
+    },
+    [activeTab]
+  );
 
   const handleUpdateSessionProfile = useCallback(
     (patch: Partial<UserAccountProfile>) => {
@@ -3378,22 +4430,41 @@ export default function App() {
 
   const handleLockApp = useCallback(() => {
     lockOltAppSession();
-    setShowErpHub(false);
-    setMobileSidebarOpen(false);
+    setShowErpHub(true);
+    setSidebarCollapsed(false);
+    setRequestedAuthPanel('login');
     setAuthSession((prev) => ({
       unlocked: false,
       operatorName: prev.operatorName,
       role: prev.role,
     }));
-    notify(lang === 'bn' ? 'অ্যাপ লক করা হয়েছে।' : 'OLT console locked.');
+    notify(lang === 'bn' ? 'অ্যাপ লগআউট / লক করা হয়েছে।' : 'Session locked.');
   }, [lang, notify]);
 
-  // Monitor Firebase operator session & sync helper
+  // Monitor Firebase operator session & sync company/team profile records
   useEffect(() => {
     const unsub = onAuthStateChanged(
       auth,
       (user) => {
         setFirebaseUserEmail(user?.email || null);
+        if (user) {
+          void loadCompanyProfileFromFirestore()
+            .then((cloudCompany) => {
+              if (cloudCompany) {
+                setCompanySettings(cloudCompany);
+                saveCompanySettings(cloudCompany);
+              }
+            })
+            .catch(() => undefined);
+          void loadTeamProfilesFromFirestore()
+            .then((cloudProfiles) => {
+              if (cloudProfiles && cloudProfiles.length > 0) {
+                setTeamProfiles(cloudProfiles);
+                saveTeamProfiles(cloudProfiles);
+              }
+            })
+            .catch(() => undefined);
+        }
       },
       (err) => {
         console.warn('Firebase auth check skipped safely:', formatFirebaseAuthError(err));
@@ -3411,12 +4482,16 @@ export default function App() {
           latestSyncRefs.current.customers,
           latestSyncRefs.current.onus
         );
+        if (!isReadOnlyRef.current) {
+          void saveCompanyProfileToFirestore(companySettings).catch(() => undefined);
+          void saveTeamProfilesToFirestore(teamProfiles).catch(() => undefined);
+        }
         notify(`Firebase Cloud Sync সক্রিয়: ${count} জন কাস্টমার সিঙ্ক হয়েছে।`);
       }
     } catch (err) {
       notify(`Cloud Sign-In failed: ${formatFirebaseAuthError(err)}`);
     }
-  }, [notify]);
+  }, [companySettings, teamProfiles, notify]);
 
   const handleSignOutFirebase = useCallback(async () => {
     try {
@@ -3559,16 +4634,21 @@ export default function App() {
     }
 
     if (newlyDetected.length > 0) {
-      setFiberHealthAlerts((prev) => {
-        const existingIds = new Set(prev.map((a) => a.id));
-        const uniqueNew = newlyDetected.filter((a) => !existingIds.has(a.id));
-        if (uniqueNew.length === 0) return prev;
-        const merged = [...uniqueNew, ...prev].slice(0, 30);
-        try {
-          localStorage.setItem('olt_fiber_health_alerts_v1', JSON.stringify(merged));
-        } catch {
-          // ignore storage errors
-        }
+      const existingIds = new Set(fiberHealthAlertsRef.current.map((a) => a.id));
+      const uniqueNew = newlyDetected.filter((a) => !existingIds.has(a.id));
+      if (uniqueNew.length > 0) {
+        setFiberHealthAlerts((prev) => {
+          const prevIds = new Set(prev.map((a) => a.id));
+          const toAdd = uniqueNew.filter((a) => !prevIds.has(a.id));
+          if (toAdd.length === 0) return prev;
+          const merged = [...toAdd, ...prev].slice(0, 30);
+          try {
+            localStorage.setItem('olt_fiber_health_alerts_v1', JSON.stringify(merged));
+          } catch {
+            // ignore storage errors
+          }
+          return merged;
+        });
         for (const alert of uniqueNew) {
           void saveFiberHealthAlertToFirestore(alert).catch(() => undefined);
           appendSyslog(
@@ -3579,13 +4659,17 @@ export default function App() {
             }).`
           );
         }
-        return merged;
-      });
+      }
     }
   }, [onus, appendSyslog]);
 
   const handleAcknowledgeFiberAlert = useCallback(
     (alertId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Fiber Health Alert পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
+      const target = fiberHealthAlertsRef.current.find((a) => a.id === alertId);
       setFiberHealthAlerts((prev) => {
         const next = prev.map((a) => (a.id === alertId ? { ...a, acknowledged: true } : a));
         try {
@@ -3593,16 +4677,318 @@ export default function App() {
         } catch {
           // ignore
         }
-        const target = next.find((a) => a.id === alertId);
-        if (target) {
-          void saveFiberHealthAlertToFirestore(target).catch(() => undefined);
-        }
         return next;
       });
+      if (target) {
+        void saveFiberHealthAlertToFirestore({ ...target, acknowledged: true }).catch(() => undefined);
+      }
       notify('Fiber Health Alert acknowledged.');
     },
     [notify]
   );
+
+  // Automated OLT Hardware Fault & Fiber Cut SMS Alert Sync & Watcher
+  useEffect(() => {
+    let active = true;
+    void fetchOltSmsAlertState().then((res) => {
+      if (active && res.ok) {
+        setOltSmsAlertConfig(res.config);
+        setOltSmsGatewayInfo(res.gateway);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [fieldHubState.staff.length]);
+
+  const handleUpdateOltSmsAlertConfig = useCallback(
+    async (
+      patch: Partial<
+        Pick<
+          OltSmsAlertConfig,
+          | 'enabled'
+          | 'notifyOnFiberCut'
+          | 'notifyOnHardwareFault'
+          | 'cooldownMinutes'
+          | 'includeJoinedStaff'
+          | 'staffRoutes'
+        >
+      >
+    ) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: OLT SMS Alert সেটিংস পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
+      setOltSmsUpdating(true);
+      try {
+        const res = await updateOltSmsAlertConfig(patch);
+        if (res.ok) {
+          setOltSmsAlertConfig(res.config);
+          setOltSmsGatewayInfo(res.gateway);
+          if (typeof patch.enabled === 'boolean') {
+            if (patch.enabled) {
+              notify(
+                res.gateway.configured
+                  ? `অটো OLT Fault SMS অ্যালার্ট চালু হয়েছে (${res.gateway.provider})।`
+                  : 'অটো OLT Fault SMS অ্যালার্ট চালু হয়েছে (.env-এ SMS Gateway Key যোগ করলে অটো SMS যাবে)।'
+              );
+            } else {
+              notify('অটো OLT Fault SMS অ্যালার্ট বন্ধ করা হয়েছে।');
+            }
+          }
+        } else if (res.error) {
+          notify(res.error);
+        }
+      } finally {
+        setOltSmsUpdating(false);
+      }
+    },
+    [notify]
+  );
+
+  const handleToggleOltSmsAlerts = useCallback(() => {
+    void handleUpdateOltSmsAlertConfig({ enabled: !oltSmsAlertConfig.enabled });
+  }, [handleUpdateOltSmsAlertConfig, oltSmsAlertConfig.enabled]);
+
+  const handleSendTestOltSmsAlert = useCallback(async () => {
+    setOltSmsUpdating(true);
+    try {
+      const res = await triggerOltSmsAlert({
+        category: 'test',
+        faultKey: `test-${Date.now()}`,
+        severity: 'info',
+        title: `${systemInfo.hostname} OLT SMS Gateway Check`,
+        summary: `Test automated fault alert from ${systemInfo.model} (${systemInfo.mgmtIp}).`,
+        oltHost: systemInfo.mgmtIp,
+        component: 'OLT System',
+      });
+      if (res.config) setOltSmsAlertConfig(res.config);
+      if (res.gateway) setOltSmsGatewayInfo(res.gateway);
+      if (res.triggered && res.sms) {
+        notify(`টেস্ট SMS সফলভাবে ${res.sms.sentCount} জন স্টাফকে পাঠানো হয়েছে।`);
+      } else if (res.entry?.status === 'gateway-unconfigured') {
+        notify('.env Secrets-এ SMS_PROVIDER ও SMS_API_KEY যোগ করুন — সার্ভার এন্ডপয়েন্ট প্রস্তুত আছে।');
+      } else if (res.entry?.status === 'no-recipients') {
+        notify('কোনো স্টাফের মোবাইল নম্বর পাওয়া যায়নি। Field Staff-এ স্টাফ নম্বর যোগ করুন।');
+      } else {
+        notify(res.sms?.error || res.error || 'টেস্ট SMS পাঠানো যায়নি।');
+      }
+    } finally {
+      setOltSmsUpdating(false);
+    }
+  }, [notify, systemInfo.hostname, systemInfo.mgmtIp, systemInfo.model]);
+
+  const oltAlertBaselineInitRef = useRef(false);
+  const prevLosOnuIdsRef = useRef<Set<string>>(new Set());
+  const prevFiberAlertIdsRef = useRef<Set<string>>(new Set());
+  const prevAlarmIdsRef = useRef<Set<string>>(new Set());
+  const prevHardwareFaultFlagsRef = useRef<{
+    powerFault: boolean;
+    fanFault: boolean;
+    highTemp: boolean;
+    downPortIds: Set<string>;
+  }>({
+    powerFault: false,
+    fanFault: false,
+    highTemp: false,
+    downPortIds: new Set(),
+  });
+
+  useEffect(() => {
+    const currentLosIds = new Set(onus.filter((o) => o.status === 'LOS').map((o) => o.id));
+    const currentFiberAlertIds = new Set(fiberHealthAlerts.map((a) => a.id));
+    const currentAlarmIds = new Set(alarms.map((a) => a.id));
+    const currentDownPortIds = new Set(
+      ports
+        .filter((p) => p.adminEnabled && (p.status === 'Down' || p.status === 'Unavailable'))
+        .map((p) => p.id)
+    );
+    const powerFaultNow = systemInfo.powerState === 'Fault';
+    const fanFaultNow = systemInfo.fanState === 'Fault';
+    const highTempNow = systemInfo.temperatureC >= 65;
+
+    if (!oltAlertBaselineInitRef.current) {
+      oltAlertBaselineInitRef.current = true;
+      prevLosOnuIdsRef.current = currentLosIds;
+      prevFiberAlertIdsRef.current = currentFiberAlertIds;
+      prevAlarmIdsRef.current = currentAlarmIds;
+      prevHardwareFaultFlagsRef.current = {
+        powerFault: powerFaultNow,
+        fanFault: fanFaultNow,
+        highTemp: highTempNow,
+        downPortIds: currentDownPortIds,
+      };
+      return;
+    }
+
+    const pendingPayloads: Array<Parameters<typeof triggerOltSmsAlert>[0]> = [];
+
+    if (oltSmsAlertConfig.enabled && oltSmsAlertConfig.notifyOnFiberCut) {
+      for (const alert of fiberHealthAlerts) {
+        if (!alert.acknowledged && !prevFiberAlertIdsRef.current.has(alert.id)) {
+          pendingPayloads.push({
+            category: 'fiber-cut',
+            alarmType: 'fiber-cut',
+            faultKey: `fiber-${alert.onuId}-${alert.id}`,
+            severity: alert.severity,
+            title: `${alert.ponPortId} Fiber Alert · ${alert.onuName}`,
+            summary: alert.reason,
+            oltHost: systemInfo.mgmtIp,
+            ponPortId: alert.ponPortId,
+            onuName: alert.onuName,
+            onuMac: alert.onuMac,
+            rxPowerDbm: alert.currentRxDbm <= -34 ? null : alert.currentRxDbm,
+            distanceMeters: alert.distanceMeters,
+          });
+        }
+      }
+
+      for (const onu of onus) {
+        if (onu.status === 'LOS' && !prevLosOnuIdsRef.current.has(onu.id)) {
+          const alreadyFromFiberAlert = pendingPayloads.some(
+            (p) => p.category === 'fiber-cut' && p.onuMac === onu.mac
+          );
+          if (!alreadyFromFiberAlert) {
+            pendingPayloads.push({
+              category: 'fiber-cut',
+              alarmType: 'fiber-cut',
+              faultKey: `los-${onu.id}`,
+              severity: 'critical',
+              title: `${onu.ponPortId} Optical LOS · ${onu.name}`,
+              summary: onu.offlineReason || 'Sudden Optical LOS / Fiber Cut detected on OLT.',
+              oltHost: onu.oltHost || systemInfo.mgmtIp,
+              ponPortId: onu.ponPortId,
+              onuName: onu.name,
+              onuMac: onu.mac,
+              rxPowerDbm: onu.rxPowerDbm,
+              distanceMeters: Math.round((onu.distanceKm || 0) * 1000),
+            });
+          }
+        }
+      }
+    }
+
+    if (oltSmsAlertConfig.enabled && oltSmsAlertConfig.notifyOnHardwareFault) {
+      if (powerFaultNow && !prevHardwareFaultFlagsRef.current.powerFault) {
+        pendingPayloads.push({
+          category: 'hardware-fault',
+          alarmType: 'power-fault',
+          faultKey: `hw-psu-${systemInfo.hostname}`,
+          severity: 'critical',
+          title: `${systemInfo.hostname} PSU / Power Fault`,
+          summary: 'OLT chassis reported Power Supply Fault.',
+          oltHost: systemInfo.mgmtIp,
+          component: 'PSU / Power Supply',
+        });
+      }
+      if (fanFaultNow && !prevHardwareFaultFlagsRef.current.fanFault) {
+        pendingPayloads.push({
+          category: 'hardware-fault',
+          alarmType: 'hardware-fault',
+          faultKey: `hw-fan-${systemInfo.hostname}`,
+          severity: 'critical',
+          title: `${systemInfo.hostname} Cooling Fan Fault`,
+          summary: 'OLT cooling fan unit fault detected.',
+          oltHost: systemInfo.mgmtIp,
+          component: 'Cooling Fan Tray',
+        });
+      }
+      if (highTempNow && !prevHardwareFaultFlagsRef.current.highTemp) {
+        pendingPayloads.push({
+          category: 'hardware-fault',
+          alarmType: 'temperature',
+          faultKey: `hw-temp-${systemInfo.hostname}`,
+          severity: 'warning',
+          title: `${systemInfo.hostname} High Chassis Temp (${systemInfo.temperatureC.toFixed(1)}°C)`,
+          summary: `OLT temperature exceeded safe threshold (${systemInfo.temperatureC.toFixed(1)}°C).`,
+          oltHost: systemInfo.mgmtIp,
+          component: 'OLT Thermal Sensor',
+        });
+      }
+      for (const port of ports) {
+        if (
+          port.adminEnabled &&
+          (port.status === 'Down' || port.status === 'Unavailable') &&
+          !prevHardwareFaultFlagsRef.current.downPortIds.has(port.id)
+        ) {
+          pendingPayloads.push({
+            category: 'hardware-fault',
+            alarmType: 'hardware-fault',
+            faultKey: `hw-port-${port.id}-${port.status}`,
+            severity: 'critical',
+            title: `${port.label} (${port.slotPort}) ${port.status}`,
+            summary: `OLT port ${port.label} entered ${port.status} state unexpectedly.`,
+            oltHost: systemInfo.mgmtIp,
+            ponPortId: port.id,
+            component: `${port.group} SFP / Port`,
+          });
+        }
+      }
+      for (const alarm of alarms) {
+        if (
+          !alarm.acknowledged &&
+          !prevAlarmIdsRef.current.has(alarm.id) &&
+          (alarm.deviceType === 'OLT' || alarm.deviceType === 'FAN' || alarm.deviceType === 'PSU') &&
+          (alarm.level === 'Critical' || alarm.level === 'Major')
+        ) {
+          const alarmText = `${alarm.deviceType} ${alarm.name} ${alarm.details}`;
+          const alarmType =
+            alarm.deviceType === 'PSU' || /psu|power/i.test(alarmText)
+              ? 'power-fault'
+              : /temp|thermal/i.test(alarmText)
+              ? 'temperature'
+              : 'hardware-fault';
+          pendingPayloads.push({
+            category: 'hardware-fault',
+            alarmType,
+            faultKey: `hw-alarm-${alarm.id}`,
+            severity: alarm.level === 'Critical' ? 'critical' : 'warning',
+            title: `${alarm.deviceType} ${alarm.level}: ${alarm.name}`,
+            summary: alarm.details,
+            oltHost: systemInfo.mgmtIp,
+            component: alarm.source || alarm.deviceType,
+          });
+        }
+      }
+    }
+
+    prevLosOnuIdsRef.current = currentLosIds;
+    prevFiberAlertIdsRef.current = currentFiberAlertIds;
+    prevAlarmIdsRef.current = currentAlarmIds;
+    prevHardwareFaultFlagsRef.current = {
+      powerFault: powerFaultNow,
+      fanFault: fanFaultNow,
+      highTemp: highTempNow,
+      downPortIds: currentDownPortIds,
+    };
+
+    if (pendingPayloads.length > 0) {
+      void (async () => {
+        for (const payload of pendingPayloads.slice(0, 3)) {
+          const res = await triggerOltSmsAlert(payload);
+          if (res.config) setOltSmsAlertConfig(res.config);
+          if (res.gateway) setOltSmsGatewayInfo(res.gateway);
+          if (res.triggered && res.sms) {
+            notify(`OLT অটো SMS পাঠানো হয়েছে (${res.sms.sentCount} জন স্টাফ): ${payload.title}`);
+          }
+        }
+      })();
+    }
+  }, [
+    alarms,
+    fiberHealthAlerts,
+    notify,
+    oltSmsAlertConfig.enabled,
+    oltSmsAlertConfig.notifyOnFiberCut,
+    oltSmsAlertConfig.notifyOnHardwareFault,
+    onus,
+    ports,
+    systemInfo.fanState,
+    systemInfo.hostname,
+    systemInfo.mgmtIp,
+    systemInfo.powerState,
+    systemInfo.temperatureC,
+  ]);
 
   // Persistent PON Warm Reboot Scheduler handlers & 30-second evaluator
   const persistWarmSchedules = useCallback((next: WarmRebootSchedule[]) => {
@@ -3616,6 +5002,10 @@ export default function App() {
 
   const handleAddWarmRebootSchedule = useCallback(
     (schedule: WarmRebootSchedule) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Warm Reboot সিডিউল যোগ করার অনুমতি নেই।');
+        return;
+      }
       persistWarmSchedules([schedule, ...warmRebootSchedules]);
       void saveWarmRebootScheduleToFirestore(schedule).catch(() => undefined);
       appendSyslog(
@@ -3624,11 +5014,15 @@ export default function App() {
         `Scheduled recurring warm reboot for ${schedule.ponPortId} at ${schedule.windowTime} (${schedule.recurrence}).`
       );
     },
-    [warmRebootSchedules, persistWarmSchedules, appendSyslog]
+    [warmRebootSchedules, persistWarmSchedules, appendSyslog, notify]
   );
 
   const handleToggleWarmRebootSchedule = useCallback(
     (id: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Warm Reboot সিডিউল পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       const next = warmRebootSchedules.map((s) =>
         s.id === id ? { ...s, enabled: !s.enabled } : s
       );
@@ -3636,11 +5030,15 @@ export default function App() {
       const updated = next.find((s) => s.id === id);
       if (updated) void saveWarmRebootScheduleToFirestore(updated).catch(() => undefined);
     },
-    [warmRebootSchedules, persistWarmSchedules]
+    [warmRebootSchedules, persistWarmSchedules, notify]
   );
 
   const handleDeleteWarmRebootSchedule = useCallback(
     (id: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Warm Reboot সিডিউল ডিলিট করার অনুমতি নেই।');
+        return;
+      }
       persistWarmSchedules(warmRebootSchedules.filter((s) => s.id !== id));
       notify('Warm reboot schedule deleted.');
     },
@@ -3676,9 +5074,13 @@ export default function App() {
 
   const handleRunWarmRebootNow = useCallback(
     (ponPortId: 'PON1' | 'PON2' | 'PON3' | 'PON4') => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: Warm Reboot চালানোর অনুমতি নেই।');
+        return;
+      }
       executePonWarmReboot(ponPortId, false, 'Manual Run');
     },
-    [executePonWarmReboot]
+    [executePonWarmReboot, notify]
   );
 
   useEffect(() => {
@@ -3724,31 +5126,187 @@ export default function App() {
   }, [warmRebootSchedules, executePonWarmReboot, persistWarmSchedules]);
 
   // Stable UI callbacks to preserve React.memo across telemetry ticks
-  const handleSelectTab = useCallback((tab: NavTab) => {
-    setActiveTab(tab);
-    setShowErpHub(false);
-    setMobileSidebarOpen(false);
-    try {
-      localStorage.setItem('olt_active_tab_v1', tab);
-    } catch {
-      // ignore
+  const handleSelectTab = useCallback(
+    (tab: NavTab) => {
+      if (!canProfileAccessTab(activeProfileRef.current, tab)) {
+        notify('এই পোর্টালে আপনার প্রবেশের অনুমতি নেই (Admin নির্ধারিত)।');
+        return;
+      }
+      setActiveTab(tab);
+      setShowErpHub(false);
+      setMobileSidebarOpen(false);
+      try {
+        localStorage.setItem('olt_active_tab_v1', tab);
+      } catch {
+        // ignore
+      }
+      if (tab === 'onu') {
+        setOnuFilter('All');
+        setOnuPonFilter('All');
+      }
+      if (tab === 'deployment') {
+        setDeploymentSubTab('topology');
+      }
+    },
+    [notify]
+  );
+
+  useEffect(() => {
+    const nextScreen: { kind: 'hub' } | { kind: 'tab'; tab: NavTab } = showErpHub
+      ? { kind: 'hub' }
+      : { kind: 'tab', tab: activeTab };
+    const prevScreen = prevNavScreenRef.current;
+
+    const changed =
+      prevScreen.kind !== nextScreen.kind ||
+      (prevScreen.kind === 'tab' &&
+        nextScreen.kind === 'tab' &&
+        prevScreen.tab !== nextScreen.tab);
+
+    if (changed) {
+      if (skipNavHistoryPushRef.current) {
+        skipNavHistoryPushRef.current = false;
+      } else {
+        setNavHistory((prev) => {
+          const top = prev[prev.length - 1];
+          const sameAsTop =
+            top &&
+            top.kind === prevScreen.kind &&
+            (top.kind === 'hub' || (prevScreen.kind === 'tab' && top.tab === prevScreen.tab));
+          if (sameAsTop) return prev;
+          return [...prev.slice(-29), prevScreen];
+        });
+      }
+      prevNavScreenRef.current = nextScreen;
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    } else if (skipNavHistoryPushRef.current) {
+      skipNavHistoryPushRef.current = false;
     }
-    if (tab === 'onu') {
-      setOnuFilter('All');
-      setOnuPonFilter('All');
-    }
-    if (tab === 'deployment') {
-      setDeploymentSubTab('topology');
-    }
-  }, []);
+  }, [showErpHub, activeTab]);
 
   const handleOpenErpHub = useCallback(() => {
     setShowErpHub(true);
+    setHubResetToken((t) => t + 1);
     setMobileSidebarOpen(false);
   }, []);
+
+  const handleGoHomeBar = useCallback(() => {
+    setClearConfirmOpen(false);
+    if (rebootingProgress === null) setRebootModalOpen(false);
+    setStoreModalOpen(false);
+    setSyncModalOpen(false);
+    setWebLinksModalOpen(false);
+    setPortInsightsPortId(null);
+    setSelectedPortId(null);
+    setInspectedLineOnu(null);
+    setMobileSidebarOpen(false);
+
+    setHubResetToken((t) => t + 1);
+    if (showErpHub) {
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      return;
+    }
+    setShowErpHub(true);
+  }, [rebootingProgress, showErpHub]);
+
+  const handleGoBack = useCallback(() => {
+    if (clearConfirmOpen) {
+      setClearConfirmOpen(false);
+      return;
+    }
+    if (rebootModalOpen && rebootingProgress === null) {
+      setRebootModalOpen(false);
+      return;
+    }
+    if (storeModalOpen) {
+      setStoreModalOpen(false);
+      return;
+    }
+    if (syncModalOpen) {
+      setSyncModalOpen(false);
+      return;
+    }
+    if (webLinksModalOpen) {
+      setWebLinksModalOpen(false);
+      return;
+    }
+    if (portInsightsPortId !== null) {
+      setPortInsightsPortId(null);
+      return;
+    }
+    if (opticalDiagnosticPortId !== null) {
+      setOpticalDiagnosticPortId(null);
+      return;
+    }
+    if (selectedPortId !== null) {
+      setSelectedPortId(null);
+      return;
+    }
+    if (inspectedLineOnu !== null) {
+      setInspectedLineOnu(null);
+      return;
+    }
+    if (mobileSidebarOpen) {
+      setMobileSidebarOpen(false);
+      return;
+    }
+
+    if (navHistory.length > 0) {
+      const target = navHistory[navHistory.length - 1];
+      skipNavHistoryPushRef.current = true;
+      setNavHistory((prev) => prev.slice(0, -1));
+      setMobileSidebarOpen(false);
+      if (target.kind === 'hub') {
+        setShowErpHub(true);
+      } else {
+        setActiveTab(target.tab);
+        setShowErpHub(false);
+        try {
+          localStorage.setItem('olt_active_tab_v1', target.tab);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    if (!showErpHub) {
+      skipNavHistoryPushRef.current = true;
+      setShowErpHub(true);
+    }
+  }, [
+    clearConfirmOpen,
+    rebootModalOpen,
+    rebootingProgress,
+    storeModalOpen,
+    syncModalOpen,
+    webLinksModalOpen,
+    portInsightsPortId,
+    opticalDiagnosticPortId,
+    selectedPortId,
+    inspectedLineOnu,
+    mobileSidebarOpen,
+    navHistory,
+    showErpHub,
+  ]);
   const handleToggleSidebarCollapse = useCallback(() => setSidebarCollapsed((v) => !v), []);
   const handleOpenMobileSidebar = useCallback(() => setMobileSidebarOpen(true), []);
   const handleCloseMobileSidebar = useCallback(() => setMobileSidebarOpen(false), []);
+  const handleOpenAuthSidebar = useCallback((panel: 'login' | 'forgot' = 'login') => {
+    setRequestedAuthPanel(panel);
+    setSidebarCollapsed(false);
+    setMobileSidebarOpen(true);
+  }, []);
+  const handleOpenMyDashboard = useCallback(() => {
+    setActiveTab('my-dashboard');
+    setShowErpHub(false);
+    setMobileSidebarOpen(false);
+  }, []);
+  const handleClearRequestedAuthPanel = useCallback(() => setRequestedAuthPanel(null), []);
 
   const handleToggleLivePolling = useCallback(() => setLivePolling((v) => !v), []);
   const handleToggleLang = useCallback(() => setLang((l) => (l === 'en' ? 'bn' : 'en')), []);
@@ -3762,20 +5320,69 @@ export default function App() {
     setShowErpHub(false);
   }, []);
   const handleOpenWebLinks = useCallback(() => setWebLinksModalOpen(true), []);
-  const handleOpenSyncModal = useCallback(() => setSyncModalOpen(true), []);
-  const handleRequestClearAllData = useCallback(() => setClearConfirmOpen(true), []);
+  const handleOpenSyncModal = useCallback(() => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: Sync কনফিগারেশন পরিবর্তন করার অনুমতি নেই।');
+      return;
+    }
+    setSyncModalOpen(true);
+  }, [notify]);
+  const handleRequestClearAllData = useCallback(() => {
+    if (isReadOnlyRef.current) {
+      notify('Read-Only মোড: ডেটা মুছে ফেলার অনুমতি নেই।');
+      return;
+    }
+    setClearConfirmOpen(true);
+  }, [notify]);
   const handleOpenHomeSystems = useCallback(() => {
+    if (!canProfileAccessTab(activeProfileRef.current, 'home-systems')) {
+      notify('এই পোর্টালে আপনার প্রবেশের অনুমতি নেই।');
+      return;
+    }
     setActiveTab('home-systems');
     setShowErpHub(false);
-  }, []);
+  }, [notify]);
   const handleOpenCustomers = useCallback(() => {
+    if (!canProfileAccessTab(activeProfileRef.current, 'customers')) {
+      notify('Billing পোর্টালে আপনার প্রবেশের অনুমতি নেই।');
+      return;
+    }
     setActiveTab('customers');
     setShowErpHub(false);
-  }, []);
+  }, [notify]);
   const handleOpenDualPortals = useCallback(() => {
+    setPortalSection('split');
     setActiveTab('live-olt');
     setShowErpHub(false);
   }, []);
+  const handleOpenPortalSection = useCallback(
+    (section: PortalSectionKey) => {
+      const sectionPermissionMap: Record<PortalSectionKey, PortalPermissionKey | null> = {
+        olt: 'olt',
+        billing: 'billing',
+        auditor: 'fiberAuditor',
+        complaints: 'complaints',
+        sfp: 'sfp',
+        other: 'otherPortals',
+        split: null,
+      };
+      const requiredPerm = sectionPermissionMap[section];
+      if (requiredPerm && !canProfileAccessPortal(activeProfileRef.current, requiredPerm)) {
+        notify('এই পোর্টালে আপনার প্রবেশের অনুমতি নেই (Admin নির্ধারিত)।');
+        return;
+      }
+      setPortalSection(section);
+      setActiveTab('live-olt');
+      setShowErpHub(false);
+      setMobileSidebarOpen(false);
+      try {
+        localStorage.setItem('olt_active_tab_v1', 'live-olt');
+      } catch {
+        // ignore
+      }
+    },
+    [notify]
+  );
   const handleOpenBandwidthTab = useCallback(() => {
     setActiveTab('bandwidth');
     setShowErpHub(false);
@@ -3788,6 +5395,9 @@ export default function App() {
   const handleClosePortModal = useCallback(() => setSelectedPortId(null), []);
   const handleOpenPortInsights = useCallback((portId?: string) => {
     setPortInsightsPortId(portId || 'ALL');
+  }, []);
+  const handleOpenOpticalHealthDiagnostic = useCallback((portId: string) => {
+    setOpticalDiagnosticPortId(portId);
   }, []);
   const handleToggleLegendStatus = useCallback(
     (status: PortStatus | null) => setHighlightedStatus(status),
@@ -3817,6 +5427,10 @@ export default function App() {
   }, []);
   const handleResolveMacMismatch = useCallback(
     (onuId: string, customerId: string) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: MAC মিসম্যাচ পরিবর্তন করার অনুমতি নেই।');
+        return;
+      }
       const targetOnu = onus.find((o) => o.id === onuId);
       const targetCust = customers.find((c) => c.id === customerId);
       if (!targetOnu || !targetCust) return;
@@ -3851,6 +5465,12 @@ export default function App() {
   const handleAuditOnu = useCallback((onuId: string) => {
     setAuditOnuId(onuId);
     setDeploymentSubTab('audit');
+    setActiveTab('deployment');
+    setShowErpHub(false);
+  }, []);
+  const handleOpenCustomerFiberMap = useCallback((onuId: string) => {
+    setAuditOnuId(onuId);
+    setDeploymentSubTab('customer-fiber-map');
     setActiveTab('deployment');
     setShowErpHub(false);
   }, []);
@@ -3891,6 +5511,10 @@ export default function App() {
 
   const handleDispatchToFieldStaff = useCallback(
     async (onu: OnuDevice, customer?: CustomerProfile | null) => {
+      if (isReadOnlyRef.current) {
+        notify('Read-Only মোড: নতুন টাস্ক পাঠানোর অনুমতি নেই।');
+        return;
+      }
       const issueType: FieldIssueType =
         onu.status === 'LOS'
           ? 'LOS / Fiber Cut'
@@ -3978,6 +5602,8 @@ export default function App() {
       <Suspense fallback={null}>
         <PlayStoreAppModal
           mode="landing"
+          isAdmin={false}
+          companyName={companySettings.companyName}
           onEnterApp={() => {
             clearStoreLandingRoute();
             setStoreLandingActive(false);
@@ -3989,161 +5615,299 @@ export default function App() {
     );
   }
 
-  if (!authSession.unlocked) {
-    return (
-      <>
-        {healthCheckReport?.hasDiscrepancies && !healthPromptDismissed && (
-          <LocalDataHealthBanner
-            report={healthCheckReport}
-            recovering={recoveringLocalData}
-            onRecover={handleRecoverLocalData}
-            onDismiss={() => setHealthPromptDismissed(true)}
-          />
-        )}
-        <OltLoginScreen
-          systemInfo={systemInfo}
-          oltPortalUrl={oltPortalUrl}
-          primaryCustomerUrl={primaryCustomerUrl}
-          lang={lang}
-          onToggleLang={handleToggleLang}
-          theme={theme}
-          onToggleTheme={handleToggleTheme}
-          onLoginSuccess={handleLoginSuccess}
-        />
-        <Suspense fallback={null}>
-          {storeModalOpen && (
-            <PlayStoreAppModal
-              mode="modal"
-              onEnterApp={() => setStoreModalOpen(false)}
-              onClose={() => setStoreModalOpen(false)}
-            />
-          )}
-        </Suspense>
-        <PWAInstallHelperModal />
-        <SWUpdateToast />
-      </>
-    );
-  }
-
   return (
-    <div className="min-h-screen bg-[#0D0A2A] text-slate-100 flex overflow-x-hidden">
+    <div className="min-h-screen bg-[#060A14] text-slate-100 flex overflow-x-hidden">
       <ErpSidebar
-        activeTab={activeTab}
-        showErpHub={showErpHub}
-        onSelectTab={handleSelectTab}
-        onOpenErpHub={handleOpenErpHub}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={handleToggleSidebarCollapse}
-        mobileOpen={mobileSidebarOpen}
-        onOpenMobile={handleOpenMobileSidebar}
-        onCloseMobile={handleCloseMobileSidebar}
         lang={lang}
-        onToggleLang={handleToggleLang}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
         hostname={systemInfo.hostname}
         mgmtIp={systemInfo.mgmtIp}
         oltPortalUrl={oltPortalUrl}
-        unsavedChanges={unsavedChanges}
-        onSaveConfig={handleSaveConfig}
-        livePolling={livePolling}
-        onToggleLivePolling={handleToggleLivePolling}
-        onOpenRebootModal={handleOpenRebootModal}
-        onOpenFiberAudit={handleOpenFirstFiberAudit}
-        onOpenTopologyMap={handleOpenTopologyMap}
-        onOpenCableRoutes={handleOpenCableRoutes}
-        onOpenSplitters={handleOpenSplitters}
-        onOpenDriveBackup={handleOpenDriveBackup}
-        onOpenWebLinks={handleOpenWebLinks}
-        primaryCustomerUrl={primaryCustomerUrl}
-        operatorName={authSession.operatorName}
-        fullName={authSession.fullName}
-        sessionRole={authSession.role}
-        onLockApp={handleLockApp}
+        authSession={authSession}
+        activeTab={activeTab}
+        showErpHub={showErpHub}
+        onOpenErpHub={handleOpenErpHub}
+        onSelectTab={handleSelectTab}
         bandwidthAlertCount={bandwidthAlertSummary.count}
-        bandwidthAlertTitle={bandwidthAlertSummary.title}
         pendingFieldTaskCount={pendingFieldTaskCount}
         pendingAuthorizationCount={discoveredOnus.length}
-        autoSyncEnabled={autoSyncConfig.enabled}
-        autoSyncIntervalSec={autoSyncConfig.intervalSec}
-        autoSyncing={autoSyncing}
-        autoSyncConfig={autoSyncConfig}
-        onOpenSyncModal={handleOpenSyncModal}
-        onTriggerSyncNow={() => setManualSyncTick((t) => t + 1)}
-        firebaseUserEmail={firebaseUserEmail}
-        onSignInFirebase={handleSignInFirebase}
-        onSignOutFirebase={handleSignOutFirebase}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={handleToggleSidebarCollapse}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={handleCloseMobileSidebar}
+        requestedPanel={requestedAuthPanel}
+        onClearRequestedPanel={handleClearRequestedAuthPanel}
+        onLoginSuccess={handleLoginSuccess}
+        onLockApp={handleLockApp}
+        onOpenMyDashboard={handleOpenMyDashboard}
+        activeProfile={activeProfile}
+        onOpenProfileSettings={() => handleOpenProfileSettings('my-profile')}
       />
 
-      <div className="flex-1 min-w-0 flex flex-col">
-        {/* Responsive Top Navigation Bar (Mobile, Tablet & Desktop) */}
-        <header className="sticky top-0 z-30 h-14 bg-[#090D24] border-b border-[#232B59] px-3 sm:px-6 flex items-center justify-between gap-4 lg:gap-8">
-          <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+      <div className="flex-1 min-w-0 flex flex-col pb-16">
+        {/* Persistent Company Branding Top Bar (Visible Across All Screens; Editable Only by Admin) */}
+        <div
+          aria-label="Company information banner"
+          className="bg-[#060A14] border-b border-slate-800/80 px-3 sm:px-6 py-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-3 min-w-0">
+              <img
+                src={companySettings.logoDataUrl || '/icon-192.png'}
+                alt={`${companySettings.companyName} logo`}
+                referrerPolicy="no-referrer"
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  if (!img.dataset.fallback) {
+                    img.dataset.fallback = '1';
+                    img.src = '/icon-192.png';
+                  }
+                }}
+                className="w-9 h-9 rounded-xl object-cover border border-cyan-500/45 bg-[#080D1A] shrink-0"
+              />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span className="font-display text-xs sm:text-sm font-bold text-white tracking-tight truncate">
+                    {companySettings.companyName}
+                  </span>
+                  <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-[11.5px] font-semibold text-cyan-300 truncate">
+                    পরিচালক: {companySettings.directorName}
+                  </span>
+                  {isReadOnlyProfile && (
+                    <>
+                      <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300 whitespace-nowrap">
+                        <Lock className="w-3 h-3 shrink-0" />
+                        <span>Read-Only &amp; Search Mode</span>
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-400 mt-0.5">
+                  {companySettings.address && (
+                    <span className="inline-flex items-center gap-1 truncate max-w-[260px]">
+                      <MapPin className="w-3 h-3 text-sky-400 shrink-0" />
+                      <span className="truncate">{companySettings.address}</span>
+                    </span>
+                  )}
+                  {companySettings.address && (companySettings.mobile || companySettings.gmail) && (
+                    <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  {companySettings.mobile && (
+                    <a
+                      href={`tel:${companySettings.mobile}`}
+                      className="inline-flex items-center gap-1 hover:text-cyan-300 font-mono tabular-nums whitespace-nowrap transition-colors"
+                    >
+                      <Phone className="w-3 h-3 text-emerald-400 shrink-0" />
+                      <span>{companySettings.mobile}</span>
+                    </a>
+                  )}
+                  {companySettings.mobile && companySettings.gmail && (
+                    <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  {companySettings.gmail && (
+                    <a
+                      href={`mailto:${companySettings.gmail}`}
+                      className="inline-flex items-center gap-1 hover:text-cyan-300 truncate transition-colors"
+                    >
+                      <Mail className="w-3 h-3 text-violet-400 shrink-0" />
+                      <span className="truncate">{companySettings.gmail}</span>
+                    </a>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setStoreModalOpen(true)}
+                title="Open Dip Bhola Network C-Data App Store & Install"
+                className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0F172A] hover:bg-slate-800 border border-cyan-500/40 text-[11px] font-semibold text-cyan-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              >
+                <img
+                  src="/icon-192.png"
+                  alt="App icon"
+                  referrerPolicy="no-referrer"
+                  className="w-4 h-4 rounded object-cover"
+                />
+                <Smartphone className="w-3 h-3 text-cyan-400 hidden sm:inline" />
+                <span>Apps</span>
+              </button>
+
+              {isAdminProfile && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenProfileSettings('company-info')}
+                  className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 text-[11px] font-semibold text-slate-200 hover:text-cyan-300 whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                >
+                  <Pencil className="w-3 h-3 text-cyan-400" />
+                  <span className="hidden sm:inline">Edit Company</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Responsive 3-Zone Top Header */}
+        <header className="sticky top-0 z-30 min-h-[56px] py-1.5 bg-[#080D1A]/90 backdrop-blur-xl border-b border-slate-800/80 px-3 sm:px-6 flex items-center justify-between gap-2.5 lg:gap-4">
+          {/* Zone 1: Mobile Drawer Toggle & Brand / Active View Title */}
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={handleOpenMobileSidebar}
-              aria-label="Open menu"
-              className="lg:hidden p-2 rounded-lg bg-[#121B42] border border-[#27326A] text-cyan-300 cursor-pointer shrink-0"
+              aria-label={lang === 'bn' ? 'নেভিগেশন মেনু খুলুন' : 'Open navigation menu'}
+              className="lg:hidden min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 text-slate-200 hover:text-white cursor-pointer shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
             >
-              <Menu className="w-4 h-4" />
+              <Menu className="w-5 h-5" />
             </button>
-            <button
-              type="button"
-              onClick={() => handleSelectTab('overview')}
-              className="text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <span className="lg:hidden">
-                {showErpHub
-                  ? lang === 'bn'
-                    ? 'ERP সিস্টেম হাব'
-                    : 'ERP Hub'
-                  : getErpNavLabel(activeTab, lang)}
-              </span>
-              <span className="hidden lg:inline">OLT Manager</span>
-            </button>
+
+            {showErpHub ? (
+              <button
+                type="button"
+                onClick={handleOpenErpHub}
+                className="font-display text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                <span className="sm:hidden">ERP OLT</span>
+                <span className="hidden sm:inline">ERP OLT SYSTEM</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={handleOpenErpHub}
+                  className="hidden sm:inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 text-xs font-semibold text-sky-300 cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{lang === 'bn' ? 'ERP হাব' : 'ERP Hub'}</span>
+                </button>
+                <span className="font-display text-sm sm:text-base font-bold tracking-tight text-white truncate">
+                  {getErpNavLabel(activeTab, lang)}
+                </span>
+              </div>
+            )}
           </div>
 
+          {/* Zone 2: Tablet & Desktop Quick Navigation Links (RBAC filtered) */}
           <nav
-            aria-label="Primary navigation"
-            className="hidden md:flex items-center gap-6 text-xs sm:text-sm font-medium text-[#B5AFDA]"
+            aria-label="Primary quick navigation"
+            className="hidden xl:flex items-center gap-4 text-xs font-medium text-slate-400"
           >
             {(
               [
                 { id: 'overview', en: 'Overview', bn: 'ওভারভিউ' },
-                { id: 'onu', en: 'ONUs', bn: 'ONU তালিকা' },
+                { id: 'onu', en: 'ONUs', bn: 'ONU' },
                 { id: 'customers', en: 'Customers', bn: 'কাস্টমার' },
-                { id: 'sfp-telemetry', en: 'SFP Uplinks', bn: 'SFP আপলিংক' },
+                { id: 'sfp-telemetry', en: 'SFP Uplinks', bn: 'SFP' },
                 { id: 'deployment', en: 'Deployment', bn: 'ডিপ্লয়মেন্ট' },
               ] as const
-            ).map((item) => {
-              const isActive = !showErpHub && activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleSelectTab(item.id)}
-                  className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    isActive
-                      ? 'border-cyan-400 text-white font-semibold'
-                      : 'border-transparent hover:text-white hover:border-[#4D4488]'
-                  }`}
-                >
-                  {lang === 'bn' ? item.bn : item.en}
-                </button>
-              );
-            })}
+            )
+              .filter((item) => canProfileAccessTab(activeProfile, item.id))
+              .map((item) => {
+                const isActive = !showErpHub && activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleSelectTab(item.id)}
+                    className={`min-h-[36px] py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                      isActive
+                        ? 'border-sky-400 text-white font-semibold'
+                        : 'border-transparent hover:text-white hover:border-slate-600'
+                    }`}
+                  >
+                    {lang === 'bn' ? item.bn : item.en}
+                  </button>
+                );
+              })}
           </nav>
 
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Screenshot-Matched Active Profile + Cyan Profile Settings Pill + Theme Toggle */}
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             <button
               type="button"
-              onClick={handleOpenSyncModal}
-              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => handleOpenProfileSettings('my-profile')}
+              title={`${activeProfile.fullName} — ${activeProfile.designationBn}`}
+              className="flex items-center gap-2 min-w-0 rounded-xl px-1.5 py-1 hover:bg-white/[0.04] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
             >
-              {lang === 'bn' ? 'সিঙ্ক OLT' : 'Sync OLT'}
+              <div className="relative shrink-0">
+                {activeProfile.avatarDataUrl ? (
+                  <img
+                    src={activeProfile.avatarDataUrl}
+                    alt={activeProfile.fullName}
+                    referrerPolicy="no-referrer"
+                    className="w-8 h-8 sm:w-9 sm:h-9 rounded-full object-cover ring-2 ring-[#00D4FF]"
+                  />
+                ) : (
+                  <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-[#0F172A] ring-2 ring-[#00D4FF] flex items-center justify-center text-xs font-bold text-[#00D4FF]">
+                    {(activeProfile.fullName || 'AD').slice(0, 2).toUpperCase()}
+                  </div>
+                )}
+                <span
+                  aria-hidden="true"
+                  className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[var(--bg-sidebar)]"
+                />
+              </div>
+              <div className="hidden sm:block text-left leading-tight min-w-0 max-w-[145px]">
+                <div className="text-xs font-semibold text-white truncate">
+                  {activeProfile.fullName}
+                </div>
+                <div className="text-[10.5px] font-medium text-cyan-300 truncate">
+                  {activeProfile.designationBn}
+                </div>
+              </div>
             </button>
+
+            <button
+              type="button"
+              onClick={() => handleOpenProfileSettings('my-profile')}
+              className="min-h-[36px] px-3 sm:px-3.5 py-1.5 rounded-full text-xs font-bold bg-[#00D4FF] hover:bg-[#3CE0FF] text-[#05101F] shadow-[0_0_14px_rgba(0,212,255,0.28)] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+            >
+              প্রোফাইল সেটিংস
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleTheme}
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+              className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-full bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-300" /> : <Moon className="w-4 h-4 text-sky-400" />}
+            </button>
+
+            {!isReadOnlyProfile && (
+              <button
+                type="button"
+                onClick={handleOpenSyncModal}
+                className="hidden md:inline-flex items-center min-h-[36px] px-3 py-1.5 rounded-full text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                {lang === 'bn' ? 'সিঙ্ক OLT' : 'Sync OLT'}
+              </button>
+            )}
           </div>
         </header>
+
+        <UplinkSfpBar
+          ports={ports}
+          ponHistory={ponTrafficHistory}
+          oltPortalUrl={oltPortalUrl}
+          lang={lang}
+          isDemoMode={datasetState === 'demo'}
+          autoSyncIntervalSec={autoSyncConfig.intervalSec}
+          onSyncPorts={applyPortUpdates}
+          onUpdatePort={handleUpdatePort}
+          onOpenPortInsights={handleOpenPortInsights}
+          onOpenSfpDisplay={() => handleSelectTab('sfp-telemetry')}
+        />
 
         {healthCheckReport?.hasDiscrepancies && !healthPromptDismissed && (
           <LocalDataHealthBanner
@@ -4188,17 +5952,75 @@ export default function App() {
             <ErpOrbitalHub
               mode="launcher"
               lang={lang}
+              onToggleLang={handleToggleLang}
+              theme={theme}
+              onToggleTheme={handleToggleTheme}
               selectedTab={activeTab}
               onSelectSystem={handleSelectTab}
+              hubResetToken={hubResetToken}
+              hostname={systemInfo.hostname}
+              mgmtIp={systemInfo.mgmtIp}
+              model={systemInfo.model}
+              firmwareVersion={systemInfo.firmwareVersion}
               oltPortalUrl={oltPortalUrl}
               primaryCustomerUrl={primaryCustomerUrl}
               bandwidthAlertCount={bandwidthAlertSummary.count}
+              bandwidthAlertTitle={bandwidthAlertSummary.title}
               pendingFieldTaskCount={pendingFieldTaskCount}
+              pendingAuthorizationCount={discoveredOnus.length}
+              onlineOnuCount={onus.filter((o) => o.status === 'Online').length}
+              totalOnuCount={onus.length}
+              customerCount={customers.length}
+              rxTrafficMbps={
+                trafficSeries.length > 0
+                  ? trafficSeries[trafficSeries.length - 1].rxMbps
+                  : ports.filter((p) => p.group === 'PON').reduce((sum, p) => sum + p.rxMbps, 0)
+              }
+              txTrafficMbps={
+                trafficSeries.length > 0
+                  ? trafficSeries[trafficSeries.length - 1].txMbps
+                  : ports.filter((p) => p.group === 'PON').reduce((sum, p) => sum + p.txMbps, 0)
+              }
+              temperatureC={systemInfo.temperatureC}
+              unsavedChanges={unsavedChanges}
+              onSaveConfig={handleSaveConfig}
+              livePolling={livePolling}
+              onToggleLivePolling={handleToggleLivePolling}
+              autoSyncEnabled={autoSyncConfig.enabled}
+              autoSyncIntervalSec={autoSyncConfig.intervalSec}
+              autoSyncing={autoSyncing}
+              autoSyncConfig={autoSyncConfig}
+              onTriggerSyncNow={() => setManualSyncTick((t) => t + 1)}
+              onOpenSyncModal={handleOpenSyncModal}
+              firebaseUserEmail={firebaseUserEmail}
+              onSignInFirebase={handleSignInFirebase}
+              onSignOutFirebase={handleSignOutFirebase}
               onOpenFiberAudit={handleOpenFirstFiberAudit}
               onOpenTopologyMap={handleOpenTopologyMap}
               onOpenCableRoutes={handleOpenCableRoutes}
               onOpenSplitters={handleOpenSplitters}
-              onOpenSyncModal={handleOpenSyncModal}
+              onOpenDriveBackup={handleOpenDriveBackup}
+              onOpenWebLinks={handleOpenWebLinks}
+              onOpenRebootModal={handleOpenRebootModal}
+              authSession={authSession}
+              onOpenAuthSidebar={handleOpenAuthSidebar}
+              oltSmsAlertsEnabled={oltSmsAlertConfig.enabled}
+              oltSmsGatewayConfigured={oltSmsGatewayInfo.configured}
+              oltSmsGatewayProvider={oltSmsGatewayInfo.provider}
+              oltSmsStaffCount={oltSmsGatewayInfo.staffRecipientCount}
+              oltSmsUpdating={oltSmsUpdating}
+              onToggleOltSmsAlerts={handleToggleOltSmsAlerts}
+              ports={ports}
+              onus={onus}
+              customers={customers}
+              thresholds={ponThresholds}
+              billingSummary={billingSummary}
+              alarms={alarms}
+              fiberHealthAlerts={fiberHealthAlerts}
+              fieldTasks={fieldHubState.tasks}
+              onOpenPortalSection={handleOpenPortalSection}
+              activeProfile={activeProfile}
+              readOnly={isReadOnlyProfile}
             />
           ) : (
             <>
@@ -4257,6 +6079,8 @@ export default function App() {
             oltPortalUrl={oltPortalUrl}
             autoSyncStatus={autoSyncStatus}
             isDemoDataset={datasetState === 'demo'}
+            readOnly={isReadOnlyProfile}
+            canViewFinancials={canViewFinancials}
           />
         )}
 
@@ -4286,6 +6110,7 @@ export default function App() {
               systemInfo={systemInfo}
               ports={ports}
               onus={onus}
+              vlans={vlans}
               ponHistory={ponTrafficHistory}
               thresholds={ponThresholds}
               oltPortalUrl={oltPortalUrl}
@@ -4298,17 +6123,22 @@ export default function App() {
 
           {activeTab === 'sfp-telemetry' && (
             <SfpTelemetryDashboardView
+              systemInfo={systemInfo}
               ports={ports}
               onus={onus}
               ponHistory={ponTrafficHistory}
               thresholds={ponThresholds}
               livePolling={livePolling}
               oltPortalUrl={oltPortalUrl}
+              isDemoMode={datasetState === 'demo'}
               onToggleLivePolling={() => setLivePolling((p) => !p)}
               onUpdatePort={handleUpdatePort}
               onInspectLine={handleInspectLine}
               onOpenFiberAudit={handleAuditOnu}
               onOpenPortInsights={handleOpenPortInsights}
+              onOpenOpticalHealthDiagnostic={handleOpenOpticalHealthDiagnostic}
+              onNotify={notify}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
@@ -4327,6 +6157,7 @@ export default function App() {
               onOpenSyncModal={handleOpenSyncModal}
               primaryCustomerUrl={primaryCustomerUrl}
               onOpenWebLinks={handleOpenWebLinks}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
@@ -4349,6 +6180,7 @@ export default function App() {
               onAutoImportFromOnus={handleAutoImportCustomersFromOnus}
               onInspectLine={handleInspectLine}
               onOpenFiberAudit={handleAuditOnu}
+              onOpenCustomerFiberMap={handleOpenCustomerFiberMap}
               onOpenWebLinks={handleOpenWebLinks}
               onOpenSyncModal={handleOpenSyncModal}
               onOpenDualPortals={handleOpenDualPortals}
@@ -4361,6 +6193,8 @@ export default function App() {
               firebaseUserEmail={firebaseUserEmail}
               onSignInFirebase={handleSignInFirebase}
               onReconcileCustomerLinks={handleReconcileCustomerLinks}
+              readOnly={isReadOnlyProfile}
+              canViewFinancials={canViewFinancials}
             />
           )}
 
@@ -4383,6 +6217,8 @@ export default function App() {
               systemInfo={systemInfo}
               ports={ports}
               onus={onus}
+              alarms={alarms}
+              fiberHealthAlerts={fiberHealthAlerts}
               customers={customers}
               thresholds={ponThresholds}
               autoSyncing={autoSyncing}
@@ -4391,6 +6227,12 @@ export default function App() {
               onOpenFiberAudit={handleAuditOnu}
               onUpdateCustomer={handleUpdateCustomer}
               onNotify={notify}
+              oltSmsAlertConfig={oltSmsAlertConfig}
+              oltSmsGatewayInfo={oltSmsGatewayInfo}
+              oltSmsUpdating={oltSmsUpdating}
+              onUpdateOltSmsAlertConfig={handleUpdateOltSmsAlertConfig}
+              onSendTestOltSmsAlert={handleSendTestOltSmsAlert}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
@@ -4404,6 +6246,7 @@ export default function App() {
               onResolveMismatch={handleResolveMacMismatch}
               onInspectLine={handleInspectLine}
               onOpenSyncModal={handleOpenSyncModal}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
@@ -4440,6 +6283,7 @@ export default function App() {
               onApplyAllPonCableCores={handleApplyAllPonCableCores}
               onInspectLine={handleInspectLine}
               onOpenCableAuditor={handleOpenCableAuditor}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
@@ -4457,7 +6301,13 @@ export default function App() {
               onInspectLine={handleInspectLine}
               onDispatchToFieldStaff={handleDispatchToFieldStaff}
               onOpenRouteDirectory={handleOpenCableRoutes}
+              onRefreshTelemetry={() => {
+                if (autoSyncConfig.enabled && autoSyncConfig.oltUrl) {
+                  setManualSyncTick((t) => t + 1);
+                }
+              }}
               onNotify={notify}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
@@ -4484,6 +6334,10 @@ export default function App() {
               onOpenFiberAudit={handleAuditOnu}
               onInspectLine={handleInspectLine}
               onOpenSyncModal={handleOpenSyncModal}
+              oltPortalUrl={oltPortalUrl}
+              onReauthorizeOnuResult={handleReauthorizeOnuResult}
+              onReauthorizeBatchComplete={handleReauthorizeBatchComplete}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
@@ -4500,19 +6354,29 @@ export default function App() {
               onBatchMigrateVlan={handleBatchMigrateVlan}
               onNavigateToOnuConfig={handleNavigateToOnuConfig}
               onNotify={notify}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
           {activeTab === 'statistics' && (
             <StatisticsView
+              lang={lang}
+              canEditReportConfig={isAdminProfile}
+              systemInfo={systemInfo}
               ports={ports}
               onus={onus}
+              vlans={vlans}
+              alarms={alarms}
+              fiberHealthAlerts={fiberHealthAlerts}
+              fieldTasks={fieldHubState.tasks}
+              recentSmsAlerts={oltSmsAlertConfig.recentAlerts}
               customers={customers}
               billingSummary={billingSummary}
               ponHistory={ponTrafficHistory}
               thresholds={ponThresholds}
               onUpdateThresholds={handleUpdatePonThresholds}
               onResetCounters={handleResetCounters}
+              onNotify={notify}
             />
           )}
 
@@ -4528,11 +6392,19 @@ export default function App() {
               onExportBackup={handleExportBackup}
               onOpenRebootModal={() => setRebootModalOpen(true)}
               onUpdateHostname={(hostname) => {
+                if (isReadOnlyRef.current) {
+                  notify('Read-Only মোড: Hostname পরিবর্তন করার অনুমতি নেই।');
+                  return;
+                }
                 setSystemInfo((s) => ({ ...s, hostname }));
                 setUnsavedChanges(true);
                 notify(`System hostname updated to ${hostname}.`);
               }}
               onUpdateOltPortalUrl={(url) => {
+                if (isReadOnlyRef.current) {
+                  notify('Read-Only মোড: OLT URL পরিবর্তন করার অনুমতি নেই।');
+                  return;
+                }
                 setOltPortalUrl(url);
                 try {
                   localStorage.setItem('olt_portal_url', url);
@@ -4547,6 +6419,7 @@ export default function App() {
               onToggleWarmRebootSchedule={handleToggleWarmRebootSchedule}
               onDeleteWarmRebootSchedule={handleDeleteWarmRebootSchedule}
               onRunWarmRebootNow={handleRunWarmRebootNow}
+              readOnly={isReadOnlyProfile}
             />
           )}
 
@@ -4562,6 +6435,10 @@ export default function App() {
               onUpdateAutoSyncConfig={handleUpdateAutoSyncConfig}
               onTriggerSyncNow={() => setManualSyncTick((t) => t + 1)}
               onUpdateOltPortalUrl={(url) => {
+                if (isReadOnlyRef.current) {
+                  notify('Read-Only মোড: OLT URL পরিবর্তন করার অনুমতি নেই।');
+                  return;
+                }
                 setOltPortalUrl(url);
                 try {
                   localStorage.setItem('olt_portal_url', url);
@@ -4571,6 +6448,10 @@ export default function App() {
                 notify(`Connected OLT URL updated to ${url}`);
               }}
               onUpdatePrimaryCustomerUrl={(url) => {
+                if (isReadOnlyRef.current) {
+                  notify('Read-Only মোড: Billing URL পরিবর্তন করার অনুমতি নেই।');
+                  return;
+                }
                 setPrimaryCustomerUrl(url);
                 try {
                   localStorage.setItem('olt_primary_customer_url_v1', url);
@@ -4580,6 +6461,10 @@ export default function App() {
                 notify(`Customers Web URL updated to ${url}`);
               }}
               onAddLiveOnuReading={(entry) => {
+                if (isReadOnlyRef.current) {
+                  notify('Read-Only মোড: নতুন ONU যোগ করার অনুমতি নেই।');
+                  return;
+                }
                 const nextIndex = Math.max(0, ...onus.map((o) => o.onuIndex)) + 1;
                 const isLos = entry.rxPowerDbm < -27;
                 const newOnu: OnuDevice = {
@@ -4628,8 +6513,42 @@ export default function App() {
                 setShowErpHub(false);
               }}
               onInspectLine={(onu) => setInspectedLineOnu(onu)}
-              onOpenSyncModal={() => setSyncModalOpen(true)}
-              onRequestClearAllData={() => setClearConfirmOpen(true)}
+              onOpenSyncModal={handleOpenSyncModal}
+              onRequestClearAllData={handleRequestClearAllData}
+              systemInfo={systemInfo}
+              billingSummary={billingSummary}
+              thresholds={ponThresholds}
+              alarms={alarms}
+              fiberHealthAlerts={fiberHealthAlerts}
+              fieldTasks={fieldHubState.tasks}
+              initialPortalSection={portalSection}
+              onNavigateTab={handleSelectTab}
+              onOpenTopologyMap={handleOpenTopologyMap}
+              onOpenCableRoutes={handleOpenCableRoutes}
+              onOpenSplitters={handleOpenSplitters}
+              onOpenDriveBackup={handleOpenDriveBackup}
+              onOpenWebLinks={handleOpenWebLinks}
+              allowedPortals={activeProfile.allowedPortals}
+              canViewFinancials={canViewFinancials}
+              readOnly={isReadOnlyProfile}
+            />
+          )}
+
+          {activeTab === 'ai-intelligence' && (
+            <AiIntelligenceView
+              lang={lang}
+              onus={onus}
+              customers={customers}
+              alarms={alarms}
+              fiberHealthAlerts={fiberHealthAlerts}
+              fieldTasks={fieldHubState.tasks}
+              fiberSplitters={fiberSplitters}
+              systemInfo={systemInfo}
+              onInspectLine={handleInspectLine}
+              onOpenFiberAudit={handleAuditOnu}
+              onOpenCustomersTab={() => handleSelectTab('customers')}
+              onOpenFieldStaffTab={() => handleSelectTab('field-staff')}
+              onNotify={notify}
             />
           )}
         </Suspense>
@@ -4702,6 +6621,19 @@ export default function App() {
             onUpdatePort={handleUpdatePort}
             onNavigateToOnu={handleNavigateToOnuPon}
             onOpenPortInsights={handleOpenPortInsights}
+            onOpenOpticalHealthDiagnostic={handleOpenOpticalHealthDiagnostic}
+            readOnly={isReadOnlyProfile}
+          />
+        )}
+
+        {/* Optical Health Diagnostic (SFP DOM) Modal */}
+        {opticalDiagnosticPortId !== null && (
+          <OpticalHealthDiagnosticModal
+            ports={ports}
+            initialPortId={opticalDiagnosticPortId}
+            oltPortalUrl={oltPortalUrl}
+            onClose={() => setOpticalDiagnosticPortId(null)}
+            onSyncPort={handleUpdatePort}
           />
         )}
 
@@ -4712,8 +6644,11 @@ export default function App() {
             ponHistory={ponTrafficHistory}
             oltPortalUrl={oltPortalUrl}
             initialPortId={portInsightsPortId === 'ALL' ? null : portInsightsPortId}
+            autoSyncIntervalSec={autoSyncConfig.intervalSec}
             onClose={() => setPortInsightsPortId(null)}
             onUpdatePort={handleUpdatePort}
+            onSyncPorts={applyPortUpdates}
+            readOnly={isReadOnlyProfile}
           />
         )}
 
@@ -4726,8 +6661,10 @@ export default function App() {
             primaryCustomerUrl={primaryCustomerUrl}
             onClose={() => setInspectedLineOnu(null)}
             onOpenFullAudit={handleAuditOnu}
+            onOpenCustomerFiberMap={handleOpenCustomerFiberMap}
             onUpdateOnu={handleUpdateOnu}
             onDispatchToFieldStaff={handleDispatchToFieldStaff}
+            readOnly={isReadOnlyProfile}
           />
         )}
 
@@ -4738,6 +6675,10 @@ export default function App() {
             customerLinks={customerLinks}
             onus={onus}
             onUpdatePrimaryCustomerUrl={(url) => {
+              if (isReadOnlyRef.current) {
+                notify('Read-Only মোড: Web URL পরিবর্তন করার অনুমতি নেই।');
+                return;
+              }
               setPrimaryCustomerUrl(url);
               try {
                 localStorage.setItem('olt_primary_customer_url_v1', url);
@@ -4747,10 +6688,18 @@ export default function App() {
               notify('Customers Web Link আপডেট করা হয়েছে।');
             }}
             onAddCustomerLink={(link) => {
+              if (isReadOnlyRef.current) {
+                notify('Read-Only মোড: লিংক যোগ করার অনুমতি নেই।');
+                return;
+              }
               persistCustomerLinks([link, ...customerLinks]);
               notify(`${link.label} যুক্ত করা হয়েছে।`);
             }}
             onDeleteCustomerLink={(id) => {
+              if (isReadOnlyRef.current) {
+                notify('Read-Only মোড: লিংক মুছে ফেলার অনুমতি নেই।');
+                return;
+              }
               persistCustomerLinks(customerLinks.filter((l) => l.id !== id));
               notify('Customer link সরানো হয়েছে।');
             }}
@@ -4781,8 +6730,28 @@ export default function App() {
         {storeModalOpen && (
           <PlayStoreAppModal
             mode="modal"
+            isAdmin={isAdminProfile}
+            companyName={companySettings.companyName}
             onEnterApp={() => setStoreModalOpen(false)}
             onClose={() => setStoreModalOpen(false)}
+          />
+        )}
+
+        {/* Role-Based Profile Settings & Company Info Modal */}
+        {profileSettingsOpen && (
+          <ProfileSettingsModal
+            open={profileSettingsOpen}
+            onClose={() => setProfileSettingsOpen(false)}
+            lang={lang}
+            companySettings={companySettings}
+            onSaveCompanySettings={handleSaveCompanySettings}
+            teamProfiles={teamProfiles}
+            onSaveTeamProfiles={handleSaveTeamProfiles}
+            activeProfile={activeProfile}
+            authSession={authSession}
+            onSwitchActiveProfile={handleSwitchActiveProfile}
+            onNotify={notify}
+            initialTab={profileSettingsInitialTab}
           />
         )}
       </Suspense>
@@ -4890,9 +6859,79 @@ export default function App() {
         </div>
       )}
 
+      {/* Persistent Bottom Home & Back Bar */}
+      <nav
+        aria-label="Home and Back navigation"
+        className={`fixed bottom-0 right-0 left-0 ${
+          sidebarCollapsed ? 'lg:left-[58px]' : 'lg:left-72'
+        } z-40 bg-[#080D1A]/92 backdrop-blur-xl border-t border-slate-800/80 shadow-[0_-8px_30px_rgba(2,6,23,0.55)] pb-[env(safe-area-inset-bottom)]`}
+      >
+        <div className="max-w-[1440px] mx-auto h-14 px-3 sm:px-6 flex items-center justify-between gap-3">
+          {(() => {
+            const canGoBack =
+              navHistory.length > 0 ||
+              !showErpHub ||
+              mobileSidebarOpen ||
+              syncModalOpen ||
+              webLinksModalOpen ||
+              portInsightsPortId !== null ||
+              opticalDiagnosticPortId !== null ||
+              selectedPortId !== null ||
+              inspectedLineOnu !== null ||
+              storeModalOpen ||
+              clearConfirmOpen ||
+              (rebootModalOpen && rebootingProgress === null);
+            const currentLocationLabel = showErpHub
+              ? lang === 'bn'
+                ? 'ERP হোম'
+                : 'ERP Home'
+              : getErpNavLabel(activeTab, lang);
+
+            return (
+              <>
+                <button
+                  type="button"
+                  onClick={handleGoBack}
+                  disabled={!canGoBack}
+                  aria-label={lang === 'bn' ? 'পিছনে যান' : 'Go Back'}
+                  className={`min-h-[44px] px-4 py-2 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                    canGoBack
+                      ? 'bg-[#0F172A] hover:bg-slate-800 border-slate-700/80 text-white cursor-pointer active:scale-[0.98]'
+                      : 'bg-[#0B1120] border-slate-800 text-slate-500 opacity-50 cursor-not-allowed'
+                  }`}
+                >
+                  <ArrowLeft className="w-4 h-4 text-sky-400 shrink-0" />
+                  <span>{lang === 'bn' ? 'ব্যাক' : 'Back'}</span>
+                </button>
+
+                <div className="min-w-0 text-center px-2">
+                  <span className="font-display block text-xs font-medium text-slate-400 truncate">
+                    {currentLocationLabel}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleGoHomeBar}
+                  aria-label={lang === 'bn' ? 'হোম স্ক্রিনে যান' : 'Go to Home'}
+                  className={`min-h-[44px] px-4 py-2 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                    showErpHub
+                      ? 'bg-sky-500 hover:bg-sky-400 border-sky-400 text-slate-950 font-bold shadow-sm'
+                      : 'bg-[#0F172A] hover:bg-slate-800 border-sky-500/40 text-sky-300'
+                  }`}
+                >
+                  <Home className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'bn' ? 'হোম' : 'Home'}</span>
+                </button>
+              </>
+            );
+          })()}
+        </div>
+      </nav>
+
       {/* Subtle Toast Notification */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2.5 rounded-xl bg-[#1E1752] border border-violet-400/40 px-4 py-2.5 shadow-2xl text-xs text-white">
+        <div className="fixed bottom-20 right-4 sm:right-5 z-50 flex items-center gap-2.5 rounded-xl bg-[#0D1426]/95 backdrop-blur-md border border-slate-700/80 px-4 py-2.5 shadow-2xl text-xs text-white">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toast}</span>
         </div>

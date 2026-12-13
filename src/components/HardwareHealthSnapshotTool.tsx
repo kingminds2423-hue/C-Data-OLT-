@@ -27,6 +27,7 @@ interface HardwareHealthSnapshotToolProps {
   onDeleteSnapshot: (id: string) => void;
   preselectedTargetId?: string | null;
   onClearPreselect?: () => void;
+  readOnly?: boolean;
 }
 
 export const HardwareHealthSnapshotTool: React.FC<HardwareHealthSnapshotToolProps> = ({
@@ -38,6 +39,7 @@ export const HardwareHealthSnapshotTool: React.FC<HardwareHealthSnapshotToolProp
   onDeleteSnapshot,
   preselectedTargetId,
   onClearPreselect,
+  readOnly = false,
 }) => {
   const [targetId, setTargetId] = useState<string>('olt-chassis');
   const [targetType, setTargetType] = useState<'OLT Chassis' | 'TJ Box' | 'ONU / Drop'>(
@@ -316,6 +318,11 @@ export const HardwareHealthSnapshotTool: React.FC<HardwareHealthSnapshotToolProp
           </p>
         </div>
 
+        {readOnly ? (
+          <span className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/35 text-xs font-semibold text-amber-200">
+            Read-Only Inspection
+          </span>
+        ) : (
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <select
             value={targetId}
@@ -374,9 +381,11 @@ export const HardwareHealthSnapshotTool: React.FC<HardwareHealthSnapshotToolProp
             className="hidden"
           />
         </div>
+        )}
       </div>
 
       {/* Technician Note + Auto-Shutter Toggle */}
+      {!readOnly && (
       <div className="flex flex-col sm:flex-row sm:items-center gap-3 text-xs">
         <input
           type="text"
@@ -398,9 +407,10 @@ export const HardwareHealthSnapshotTool: React.FC<HardwareHealthSnapshotToolProp
           <span>Auto-Capture (3s): {autoTimerEnabled ? 'ON' : 'OFF'}</span>
         </button>
       </div>
+      )}
 
       {/* Live Camera Viewfinder Panel */}
-      {cameraOpen && (
+      {!readOnly && cameraOpen && (
         <div className="rounded-xl bg-[#0D0926] border border-cyan-500/45 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 font-semibold text-white">
@@ -624,14 +634,16 @@ export const HardwareHealthSnapshotTool: React.FC<HardwareHealthSnapshotToolProp
                       >
                         <Download className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteSnapshot(snap.id)}
-                        title="Delete Snapshot"
-                        className="text-rose-400 hover:text-rose-300 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteSnapshot(snap.id)}
+                          title="Delete Snapshot"
+                          className="text-rose-400 hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

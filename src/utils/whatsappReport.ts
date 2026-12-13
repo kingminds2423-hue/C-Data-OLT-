@@ -1,18 +1,36 @@
 import { CustomerProfile, FiberHealthAlert, OnuDevice } from '../types/olt';
 import { LineOpticalAnalysis } from './opticalPath';
 import { buildCustomerOpticalCableTrace } from './fiberCoreMap';
+import type {
+  AuditedCableLink,
+  AuditVerdict,
+  CableAuditSignoffRecord,
+  CableInfrastructureAuditReport,
+} from './opticalCableAuditEngine';
 
 export const DEFAULT_WHATSAPP_GROUP_URL =
   'https://chat.whatsapp.com/JcHGALRR7mY39ILnKjL1kn?s=cl&p=a&iam=2';
 
 const STORAGE_KEY = 'olt_whatsapp_group_url_v1';
 
+function sanitizeSafeHttpUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // invalid URL
+  }
+  return null;
+}
+
 export function getWhatsAppGroupUrl(): string {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved && saved.trim().startsWith('http')) {
-      return saved.trim();
-    }
+    const safe = sanitizeSafeHttpUrl(saved);
+    if (safe) return safe;
   } catch {
     // ignore storage errors
   }
@@ -20,7 +38,7 @@ export function getWhatsAppGroupUrl(): string {
 }
 
 export function saveWhatsAppGroupUrl(url: string): string {
-  const clean = url.trim() || DEFAULT_WHATSAPP_GROUP_URL;
+  const clean = sanitizeSafeHttpUrl(url) || DEFAULT_WHATSAPP_GROUP_URL;
   try {
     localStorage.setItem(STORAGE_KEY, clean);
   } catch {
@@ -491,4 +509,210 @@ export function buildDetailedFaultReport(input: FaultReportInput): string {
   lines.push(`🕒 *সময়:* ${nowStr}`);
 
   return lines.join('\n');
+}
+
+function getAuditVerdictBadge(verdict: AuditVerdict): string {
+  if (verdict === 'PASS') return '✅ PASS (স্বাভাবিক)';
+  if (verdict === 'WARN') return '⚠️ WARN (সতর্কতা / অতিরিক্ত লস)';
+  return '🚨 FAIL (ক্রিটিক্যাল / ফাইবার সমস্যা)';
+}
+
+export interface OpticalAuditLinkWhatsAppInput {
+  link: AuditedCableLink;
+  operatorName?: string;
+  signoffNote?: string;
+  isManualBench?: boolean;
+}
+
+export function buildOpticalAuditLinkWhatsAppReport({
+  link,
+  operatorName,
+  signoffNote,
+  isManualBench = false,
+}: OpticalAuditLinkWhatsAppInput): string {
+  const nowStr = new Date().toLocaleString();
+  const targetName = link.customer?.fullName || link.onu.name;
+  const actualRxStr =
+    link.actualRxDbm !== null ? `${link.actualRxDbm.toFixed(2)} dBm` : 'LOS (No Signal)';
+  const marginStr =
+    link.linkMarginDb >= 0
+      ? `+${link.linkMarginDb.toFixed(2)} dB`
+      : `${link.linkMarginDb.toFixed(2)} dB`;
+
+  const lines: string[] = [
+    `🌐 *DIP BHOLA NETWORK · OTDR-5500 PRO AUDITOR*`,
+    `🔬 *অপটিক্যাল ফাইবার অডিট ও OTDR টেস্ট রেজাল্ট*`,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `📌 *ভেরডিক্ট:* *${getAuditVerdictBadge(link.verdict)}*`,
+    `🏷️ *সমস্যার ধরন:* ${link.faultCategory}`,
+    `👤 *টার্গেট / গ্রাহক:* ${targetName}${
+      link.customer?.customerCode ? ` (\`${link.customer.customerCode}\`)` : ''
+    }${isManualBench ? ' [Manual Bench]' : ''}`,
+    `📡 *OLT পোর্ট / ONU:* ${link.onu.ponPortId}${
+      link.onu.onuIndex > 0 ? ` · ONU #${link.onu.onuIndex}` : ''
+    } · \`${link.onu.mac}\``,
+  ];
+
+  if (link.customer?.phone) {
+    lines.push(`📞 *মোবাইল:* ${link.customer.phone}`);
+  }
+  if (link.customer?.address || link.onu.location) {
+    lines.push(`📍 *এলাকা / লোকেশন:* ${link.customer?.address || link.onu.location}`);
+  }
+
+  lines.push(
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `💡 *অপটিক্যাল মেজারমেন্ট (λ ${link.wavelengthNm}nm · ${link.attenuationDbPerKm} dB/km):*`,
+    `• *OLT Tx:* +${link.oltTxDbm.toFixed(2)} dBm`,
+    `• *Actual Rx:* *${actualRxStr}* (Expected: ${link.expectedRxDbm.toFixed(2)} dBm)`,
+    `• *Total Loss:* ${link.actualTotalLossDb.toFixed(2)} dB (Expected: ${link.totalExpectedLossDb.toFixed(2)} dB)`,
+    `• *Excess Loss Δ:* *+${link.excessLossDb.toFixed(2)} dB* · *Link Margin:* ${marginStr}`,
+    `📏 *দূরত্ব ও স্প্লিটার:* ${link.distanceMeters}m (${link.distanceKm.toFixed(2)} km) · ${link.splitterRatio} · ${link.tjCount} TJ · ${link.connectorCount} Conn`,
+    `🎨 *কোর রুট:* OLT Core #${link.cableTrace.oltCoreNumber} (${link.cableTrace.oltCoreColor.nameBn}) → Drop Core #${link.cableTrace.dropCoreNumber} (${link.cableTrace.dropCoreColor.nameBn})`,
+    `📦 *ফিডার TJ বক্স:* ${link.cableTrace.feederTjName}`
+  );
+
+  if (link.distanceMismatchMeters > 120 && link.documentedDistanceMeters > 0) {
+    lines.push(
+      `📐 *দূরত্ব অমিল:* OTDR ${link.distanceMeters}m vs রুট রেকর্ড ${link.documentedDistanceMeters}m (Δ ${link.distanceMismatchMeters}m)`
+    );
+  }
+
+  if (link.hasCoreConflict && link.coreConflicts.length > 0) {
+    lines.push(`🚨 *ডুপ্লিকেট কোর কনফ্লিক্ট শনাক্ত:*`);
+    for (const c of link.coreConflicts.slice(0, 3)) {
+      lines.push(
+        `  • ${c.scope} · ${c.tjBoxName} Core #${c.coreNumber} (${c.color.nameBn}) — ${c.affectedLabels.join(', ')}`
+      );
+    }
+  }
+
+  const keyEvents = link.events.filter(
+    (ev) => ev.index > 0 && (ev.status !== 'PASS' || ev.type === 'Break' || ev.type === 'Splitter')
+  );
+  const eventsToShow = (keyEvents.length > 0 ? keyEvents : link.events.slice(1)).slice(0, 4);
+  if (eventsToShow.length > 0) {
+    lines.push(`📍 *প্রধান OTDR ইভেন্টস:*`);
+    for (const ev of eventsToShow) {
+      const icon = ev.status === 'FAIL' ? '🔴' : ev.status === 'WARN' ? '🟡' : '🔹';
+      lines.push(
+        `  ${icon} #${ev.index} ${ev.type} @ ${ev.distanceMeters}m (${ev.distanceKm.toFixed(2)} km) · Loss ${ev.eventLossDb.toFixed(2)} dB`
+      );
+    }
+  }
+
+  lines.push(
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `🔍 *ডায়াগনসিস:* ${link.diagnosisBn}`,
+    `🧰 *করণীয়:* ${link.recommendedActionBn}`
+  );
+
+  if (signoffNote?.trim()) {
+    lines.push(`📝 *টেকনিশিয়ান নোট:* ${signoffNote.trim()}`);
+  }
+
+  lines.push(
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `👷 *অডিটর:* ${operatorName || 'Network Engineer'}`,
+    `🕒 *সময়:* ${nowStr}`
+  );
+
+  return lines.join('\n');
+}
+
+export interface OpticalAuditSummaryWhatsAppInput {
+  report: CableInfrastructureAuditReport;
+  filteredLinks: AuditedCableLink[];
+  ponFilter?: string;
+  verdictFilter?: string;
+  operatorName?: string;
+}
+
+export function buildOpticalAuditSummaryWhatsAppReport({
+  report,
+  filteredLinks,
+  ponFilter = 'All',
+  verdictFilter = 'All',
+  operatorName,
+}: OpticalAuditSummaryWhatsAppInput): string {
+  const nowStr = new Date().toLocaleString();
+  const { kpis } = report;
+  const passPct = kpis.totalLinks > 0 ? ((kpis.passCount / kpis.totalLinks) * 100).toFixed(1) : '0.0';
+
+  const lines: string[] = [
+    `🌐 *DIP BHOLA NETWORK · OTDR-5500 PRO*`,
+    `📊 *অপটিক্যাল ফাইবার অডিটর সামারি রিপোর্ট*`,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `🛰️ *স্কোপ:* ${ponFilter === 'All' ? 'সব PON পোর্ট' : ponFilter} · ফিল্টার: ${verdictFilter} · λ ${report.wavelengthNm}nm`,
+    `📋 *মোট অডিট লিংক:* *${kpis.totalLinks}* টি`,
+    `✅ *PASS:* ${kpis.passCount} (${passPct}%) | ⚠️ *WARN:* ${kpis.warnCount} | 🚨 *FAIL:* ${kpis.failCount}`,
+    `📉 *গড় Rx:* ${kpis.avgRxDbm !== null ? `${kpis.avgRxDbm.toFixed(2)} dBm` : '--'} · *গড় Excess Δ:* +${kpis.avgExcessLossDb} dB`,
+    `⚠️ *কোর কনফ্লিক্ট:* ${kpis.coreConflictCount} | 📐 *দূরত্ব অমিল:* ${kpis.distanceMismatchCount} | 🗺️ *আনম্যাপড রুট:* ${kpis.unmappedRouteCount}`,
+  ];
+
+  if (report.conflicts.length > 0) {
+    lines.push(`━━━━━━━━━━━━━━━━━━━━━━`);
+    lines.push(`🚨 *ডুপ্লিকেট ফাইবার কোর কনফ্লিক্ট (${report.conflicts.length}টি):*`);
+    for (const c of report.conflicts.slice(0, 5)) {
+      lines.push(
+        `• ${c.ponPortId} · ${c.tjBoxName} Core #${c.coreNumber} (${c.color.nameBn}): ${c.affectedLabels.join(' ↔ ')}`
+      );
+    }
+    if (report.conflicts.length > 5) {
+      lines.push(`  _+ আরও ${report.conflicts.length - 5}টি কনফ্লিক্ট সিস্টেমে রয়েছে_`);
+    }
+  }
+
+  const priorityIssues = filteredLinks
+    .filter((l) => l.verdict !== 'PASS' || l.hasCoreConflict)
+    .slice(0, 10);
+
+  lines.push(`━━━━━━━━━━━━━━━━━━━━━━`);
+  if (priorityIssues.length === 0) {
+    lines.push(`✅ *ফিল্টারকৃত সব অপটিক্যাল লিংক স্বাস্থ্যকর (PASS) অবস্থায় আছে!*`);
+  } else {
+    lines.push(`🔎 *অগ্রাধিকার ভিত্তিক ফল্ট/সতর্কতা তালিকা (${priorityIssues.length}টি):*`);
+    priorityIssues.forEach((l, idx) => {
+      const cname = l.customer?.fullName || l.onu.name;
+      const rx = l.actualRxDbm !== null ? `${l.actualRxDbm.toFixed(2)} dBm` : 'LOS';
+      const icon = l.verdict === 'FAIL' ? '🔴' : '🟡';
+      lines.push(
+        `${icon} *${idx + 1}. ${l.onu.ponPortId} · ${cname}* (${l.verdict} · ${l.faultCategory})\n   Rx: *${rx}* | Δ +${l.excessLossDb.toFixed(2)}dB | ${l.distanceMeters}m | Drop #${l.cableTrace.dropCoreNumber} (${l.cableTrace.feederTjName})`
+      );
+    });
+    const totalFaulty = filteredLinks.filter((l) => l.verdict !== 'PASS' || l.hasCoreConflict).length;
+    if (totalFaulty > priorityIssues.length) {
+      lines.push(`_+ আরও ${totalFaulty - priorityIssues.length}টি লিংক অডিট টেবিলে রয়েছে_`);
+    }
+  }
+
+  lines.push(
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `👷 *অডিটর:* ${operatorName || 'Network Engineer'}`,
+    `🕒 *সময়:* ${nowStr}`
+  );
+
+  return lines.join('\n');
+}
+
+export function buildOpticalSignoffRecordWhatsAppReport(record: CableAuditSignoffRecord): string {
+  const rxStr =
+    record.measuredRxDbm !== null ? `${record.measuredRxDbm.toFixed(2)} dBm` : 'LOS (No Signal)';
+  return [
+    `🌐 *DIP BHOLA NETWORK · SAVED CABLE AUDIT*`,
+    `🧾 *সংরক্ষিত OTDR অডিট সাইন-অফ রিপোর্ট*`,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `📌 *ভেরডিক্ট:* *${getAuditVerdictBadge(record.verdict)}*${
+      record.dispatchedTicket ? ' · 🎫 Ticketed' : ''
+    }`,
+    `👤 *গ্রাহক / ONU:* ${record.onuName}`,
+    `📡 *PON / MAC:* ${record.ponPortId} · \`${record.mac}\``,
+    `💡 *অপটিক্যাল:* Rx *${rxStr}* (Exp: ${record.expectedRxDbm.toFixed(2)} dBm) · Excess +${record.excessLossDb.toFixed(2)} dB`,
+    `📏 *দূরত্ব ও ওয়েভলেংথ:* ${record.distanceKm.toFixed(2)} km · λ ${record.wavelengthNm}nm`,
+    `🏷️ *ক্যাটাগরি:* ${record.faultCategory}`,
+    `📝 *নোট:* ${record.notes || 'N/A'}`,
+    `━━━━━━━━━━━━━━━━━━━━━━`,
+    `👷 *অডিটর:* ${record.auditorName}`,
+    `🕒 *অডিট সময়:* ${new Date(record.auditedAtIso).toLocaleString()}`,
+  ].join('\n');
 }

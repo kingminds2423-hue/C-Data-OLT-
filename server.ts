@@ -26,6 +26,12 @@ import {
   saveWorkspaceSnapshotToFirestore,
   verifyFirebaseBearer,
 } from './serverFirebaseAdmin.ts';
+import {
+  buildOnuProvisioningQueue,
+  type ProvisioningCommandStep,
+  stripCliControlChars,
+} from './src/utils/onuProvisioning.ts';
+import { mountGeminiAiRoutes } from './src/lib/geminiAiServer.ts';
 
 function resolveServerPort(): number {
   const idx = process.argv.indexOf('--port');
@@ -33,8 +39,11 @@ function resolveServerPort(): number {
     const cliPort = Number(process.argv[idx + 1]);
     if (Number.isFinite(cliPort) && cliPort > 0) return cliPort;
   }
-  // In AI Studio / Cloud Run preview, PORT=8080 is held by the outer proxy while the app must bind 3000
-  if (process.env.NODE_ENV !== 'production') {
+  // In AI Studio dev preview (`NODE_ENV=development`) or `npm run dev`, PORT=8080 is held by the outer proxy while the app binds 3000.
+  // In deployed Cloud Run (`npm start`), NODE_ENV may be 'production' or unset; always honor process.env.PORT.
+  const isDevMode =
+    process.env.NODE_ENV === 'development' || process.env.npm_lifecycle_event === 'dev';
+  if (isDevMode) {
     return 3000;
   }
   const envPort = Number(process.env.PORT);
@@ -52,6 +61,9 @@ const TWA_CONFIG_FILE = path.resolve(process.cwd(), '.olt-twa-config.json');
 const USER_ACCOUNTS_FILE = path.resolve(process.cwd(), '.olt-user-accounts.json');
 const PERSONAL_WORK_FILE = path.resolve(process.cwd(), '.olt-personal-work.json');
 const SNMP_SCANNER_FILE = path.resolve(process.cwd(), '.olt-snmp-scanner.json');
+const OLT_SMS_ALERTS_FILE = path.resolve(process.cwd(), '.olt-sms-alerts.json');
+const DAILY_REPORTS_FILE = path.resolve(process.cwd(), '.olt-daily-reports.json');
+const ORG_PROFILE_FILE = path.resolve(process.cwd(), '.olt-org-profile.json');
 const SESSION_SIGNING_SECRET =
   (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 
@@ -161,6 +173,82 @@ function loadPersonalWorkFile(): PersonalWorkStore {
 function savePersonalWorkFile(store: PersonalWorkStore): void {
   try {
     fs.writeFileSync(PERSONAL_WORK_FILE, JSON.stringify(store, null, 2), 'utf8');
+  } catch {
+    // ignore write failures
+  }
+}
+
+interface StoredCompanySettings {
+  companyName: string;
+  directorName: string;
+  logoDataUrl: string;
+  address: string;
+  mobile: string;
+  gmail: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+interface StoredTeamMemberProfile {
+  id: string;
+  fullName: string;
+  username: string;
+  role: 'admin' | 'staff' | 'share_partner';
+  designationBn: string;
+  phone: string;
+  gmail: string;
+  areaZone: string;
+  sharePercent?: number;
+  avatarDataUrl: string;
+  bio: string;
+  active: boolean;
+  allowedPortals: {
+    billing: boolean;
+    olt: boolean;
+    fiberAuditor: boolean;
+    complaints: boolean;
+    sfp: boolean;
+    otherPortals: boolean;
+  };
+  canViewFinancials: boolean;
+  canSearchDetails: boolean;
+  canEditPortals: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface OrgProfileStorePayload {
+  company?: StoredCompanySettings;
+  profiles?: StoredTeamMemberProfile[];
+}
+
+function sanitizeImageDataOrUrl(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '';
+  if (s.startsWith('data:image/png;base64,') || s.startsWith('data:image/jpeg;base64,') || s.startsWith('data:image/webp;base64,')) {
+    return s.slice(0, 180000);
+  }
+  if (/^https?:\/\//i.test(s)) {
+    return s.slice(0, 500);
+  }
+  return '';
+}
+
+function loadOrgProfileFile(): OrgProfileStorePayload {
+  try {
+    if (fs.existsSync(ORG_PROFILE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ORG_PROFILE_FILE, 'utf8')) as OrgProfileStorePayload;
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore corrupt org profile cache
+  }
+  return {};
+}
+
+function saveOrgProfileFile(payload: OrgProfileStorePayload): void {
+  try {
+    fs.writeFileSync(ORG_PROFILE_FILE, JSON.stringify(payload, null, 2), 'utf8');
   } catch {
     // ignore write failures
   }
@@ -357,9 +445,12 @@ function saveBillingCacheFile(payload: BillingSyncCachePayload): void {
 }
 
 interface WorkspaceStateCache {
+  systemInfo?: unknown;
   onus?: unknown[];
   customers?: unknown[];
   ports?: unknown[];
+  alarms?: unknown[];
+  fiberHealthAlerts?: unknown[];
   ponTrafficHistory?: unknown[];
   fiberSplitters?: unknown[];
   vlans?: unknown[];
@@ -448,6 +539,9 @@ interface FieldTaskRecord {
   verification?: Record<string, unknown> | null;
   checkIn?: FieldTaskCheckInRecord | null;
   checkInLogs?: FieldTaskCheckInRecord[];
+  lastSmsSentAt?: string;
+  lastSmsTarget?: string;
+  lastWhatsappSentAt?: string;
 }
 
 function sanitizeFieldCheckIn(raw: unknown): FieldTaskCheckInRecord | null {
@@ -728,6 +822,10 @@ async function startServer() {
       datasetState: primaryWs?.datasetState || (hasBillingData ? 'custom' : 'demo'),
       onus: Array.isArray(primaryWs?.onus) ? primaryWs.onus : undefined,
       customers: Array.isArray(primaryWs?.customers) ? primaryWs.customers : undefined,
+      ports: Array.isArray(primaryWs?.ports) ? primaryWs.ports : undefined,
+      ponTrafficHistory: Array.isArray(primaryWs?.ponTrafficHistory)
+        ? primaryWs.ponTrafficHistory
+        : undefined,
       fiberSplitters: Array.isArray(primaryWs?.fiberSplitters)
         ? primaryWs.fiberSplitters
         : undefined,
@@ -1163,6 +1261,1485 @@ async function startServer() {
   });
 
   // ===============================================================
+  // Field Staff Auto SMS & WhatsApp Group Webhook Dispatch
+  // ===============================================================
+  const DEFAULT_WA_GROUP_URL =
+    'https://chat.whatsapp.com/JcHGALRR7mY39ILnKjL1kn?s=cl&p=a&iam=2';
+  const notifyRateLog: number[] = [];
+
+  const isSafeExternalHttpsUrl = (rawUrl: string): URL | null => {
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== 'https:') return null;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        !host ||
+        host === 'localhost' ||
+        host === '::1' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        /^127\./.test(host) ||
+        /^10\./.test(host) ||
+        /^169\.254\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+      ) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
+
+  const getSmsGatewayConfig = () => {
+    const provider = String(process.env.SMS_PROVIDER || 'generic').trim().toLowerCase();
+    const apiKey = String(process.env.SMS_API_KEY || '').trim();
+    const senderId = String(process.env.SMS_SENDER_ID || '').trim();
+    const twilioSid = String(process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const twilioToken = String(process.env.TWILIO_AUTH_TOKEN || '').trim();
+    let gatewayUrl = String(process.env.SMS_GATEWAY_URL || '').trim();
+    if (!gatewayUrl && provider === 'bulksmsbd') {
+      gatewayUrl = 'https://bulksmsbd.net/api/smsapi';
+    } else if (!gatewayUrl && provider === 'greenweb') {
+      gatewayUrl = 'https://api.greenweb.com.bd/api.php';
+    } else if (!gatewayUrl && provider === 'twilio' && twilioSid) {
+      gatewayUrl = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(
+        twilioSid
+      )}/Messages.json`;
+    }
+    const safeUrl = gatewayUrl ? isSafeExternalHttpsUrl(gatewayUrl) : null;
+    const configured = Boolean(
+      safeUrl &&
+        (provider === 'twilio'
+          ? twilioSid && (twilioToken || apiKey)
+          : apiKey || (twilioSid && twilioToken))
+    );
+    return { provider, apiKey, senderId, safeUrl, configured };
+  };
+
+  const normalizePhoneNumber = (raw: string): string => {
+    const cleaned = String(raw || '').replace(/[^\d+]/g, '').slice(0, 20);
+    if (/^01\d{9}$/.test(cleaned)) return `+88${cleaned}`;
+    return cleaned;
+  };
+
+  const sendSmsViaConfiguredGateway = async (phones: string[], smsMessage: string) => {
+    const smsCfg = getSmsGatewayConfig();
+    const smsResult = {
+      configured: smsCfg.configured,
+      attempted: phones.length,
+      sentCount: 0,
+      sentNumbers: [] as string[],
+      failedNumbers: [] as string[],
+      error: undefined as string | undefined,
+    };
+
+    if (!smsCfg.configured || !smsCfg.safeUrl || phones.length === 0 || !smsMessage) {
+      return smsResult;
+    }
+
+    for (const phone of phones) {
+      try {
+        let resp: Response;
+        if (smsCfg.provider === 'bulksmsbd') {
+          const form = new URLSearchParams({
+            api_key: smsCfg.apiKey,
+            type: 'text',
+            number: phone,
+            senderid: smsCfg.senderId || 'DIPBHOLA',
+            message: smsMessage,
+          });
+          resp = await fetch(smsCfg.safeUrl.toString(), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: form.toString(),
+            signal: AbortSignal.timeout(8000),
+          });
+        } else if (smsCfg.provider === 'greenweb') {
+          const form = new URLSearchParams({
+            token: smsCfg.apiKey,
+            to: phone,
+            message: smsMessage,
+          });
+          resp = await fetch(smsCfg.safeUrl.toString(), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: form.toString(),
+            signal: AbortSignal.timeout(8000),
+          });
+        } else if (smsCfg.provider === 'twilio') {
+          const sid = String(process.env.TWILIO_ACCOUNT_SID || '').trim();
+          const token = String(process.env.TWILIO_AUTH_TOKEN || smsCfg.apiKey).trim();
+          const fromNum = smsCfg.senderId || String(process.env.TWILIO_FROM_NUMBER || '').trim();
+          const authHeader = Buffer.from(`${sid}:${token}`).toString('base64');
+          const form = new URLSearchParams({
+            To: phone.startsWith('+') ? phone : `+88${phone.replace(/^88/, '')}`,
+            From: fromNum,
+            Body: smsMessage,
+          });
+          resp = await fetch(smsCfg.safeUrl.toString(), {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${authHeader}`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: form.toString(),
+            signal: AbortSignal.timeout(8000),
+          });
+        } else {
+          resp = await fetch(smsCfg.safeUrl.toString(), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(smsCfg.apiKey ? { Authorization: `Bearer ${smsCfg.apiKey}` } : {}),
+            },
+            body: JSON.stringify({
+              to: phone,
+              phone,
+              senderId: smsCfg.senderId || 'DIPBHOLA',
+              message: smsMessage,
+              source: 'ERP_OLT_SYSTEM',
+            }),
+            signal: AbortSignal.timeout(8000),
+          });
+        }
+
+        if (resp.ok) {
+          smsResult.sentCount++;
+          smsResult.sentNumbers.push(phone);
+        } else {
+          smsResult.failedNumbers.push(phone);
+          smsResult.error = `Gateway HTTP ${resp.status}`;
+        }
+      } catch (err) {
+        smsResult.failedNumbers.push(phone);
+        smsResult.error = err instanceof Error ? err.message : 'SMS request error';
+      }
+    }
+
+    return smsResult;
+  };
+
+  type SmsAlertRouteScope = 'all' | 'fiber-cut' | 'hardware-fault';
+  type SmsAlarmType = 'fiber-cut' | 'power-fault' | 'temperature' | 'hardware-fault';
+  const ALL_SMS_ALARM_TYPES: SmsAlarmType[] = [
+    'fiber-cut',
+    'power-fault',
+    'temperature',
+    'hardware-fault',
+  ];
+
+  interface SmsAlertRouteEntry {
+    id: string;
+    label: string;
+    phone: string;
+    routeFor: SmsAlertRouteScope;
+    alarmTypes: SmsAlarmType[];
+    ponPortFilter: string;
+    enabled: boolean;
+    addedAt: string;
+  }
+
+  interface OltSmsAlertLogEntry {
+    id: string;
+    faultKey: string;
+    category: 'hardware-fault' | 'fiber-cut' | 'test';
+    alarmType?: SmsAlarmType;
+    severity: 'critical' | 'warning' | 'info';
+    title: string;
+    message: string;
+    sentCount: number;
+    attemptedCount: number;
+    status: 'sent' | 'gateway-unconfigured' | 'no-recipients' | 'failed' | 'cooldown-skipped';
+    error?: string;
+    triggeredAt: string;
+  }
+
+  interface OltSmsAlertConfigStore {
+    enabled: boolean;
+    notifyOnFiberCut: boolean;
+    notifyOnHardwareFault: boolean;
+    cooldownMinutes: number;
+    includeJoinedStaff: boolean;
+    staffRoutes: SmsAlertRouteEntry[];
+    updatedAt: string;
+    lastSentAt?: string | null;
+    lastFaultTitle?: string | null;
+    recentAlerts: OltSmsAlertLogEntry[];
+  }
+
+  const deriveScopeFromAlarmTypes = (types: SmsAlarmType[]): SmsAlertRouteScope => {
+    const hasFiber = types.includes('fiber-cut');
+    const hasHw =
+      types.includes('power-fault') ||
+      types.includes('temperature') ||
+      types.includes('hardware-fault');
+    if (hasFiber && hasHw) return 'all';
+    if (hasFiber) return 'fiber-cut';
+    if (hasHw) return 'hardware-fault';
+    return 'all';
+  };
+
+  const sanitizeSmsAlertRoutes = (raw: unknown): SmsAlertRouteEntry[] => {
+    if (!Array.isArray(raw)) return [];
+    const seenPhones = new Set<string>();
+    const out: SmsAlertRouteEntry[] = [];
+    for (let i = 0; i < raw.length && out.length < 30; i++) {
+      const item = raw[i];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const phone = normalizePhoneNumber(String(rec.phone || ''));
+      if (!/^\+?\d{7,16}$/.test(phone) || seenPhones.has(phone)) continue;
+      seenPhones.add(phone);
+
+      const rawId = String(rec.id || '').trim();
+      const safeId = /^[a-zA-Z0-9_-]{1,64}$/.test(rawId)
+        ? rawId
+        : `route-${Date.now().toString(36)}-${i}`;
+      const label = String(rec.label || 'Field Staff')
+        .trim()
+        .slice(0, 60) || 'Field Staff';
+      const scopeRaw = String(rec.routeFor || 'all').trim();
+      const legacyScope: SmsAlertRouteScope =
+        scopeRaw === 'fiber-cut' || scopeRaw === 'hardware-fault' ? scopeRaw : 'all';
+
+      const alarmTypes: SmsAlarmType[] = Array.isArray(rec.alarmTypes)
+        ? Array.from(
+            new Set(
+              rec.alarmTypes
+                .map((t) => String(t || '').trim())
+                .filter((t): t is SmsAlarmType =>
+                  (ALL_SMS_ALARM_TYPES as string[]).includes(t)
+                )
+            )
+          )
+        : legacyScope === 'fiber-cut'
+        ? ['fiber-cut']
+        : legacyScope === 'hardware-fault'
+        ? ['power-fault', 'temperature', 'hardware-fault']
+        : [...ALL_SMS_ALARM_TYPES];
+
+      const routeFor: SmsAlertRouteScope = Array.isArray(rec.alarmTypes)
+        ? deriveScopeFromAlarmTypes(alarmTypes)
+        : legacyScope;
+
+      const rawPon = String(rec.ponPortFilter || 'ALL')
+        .trim()
+        .toUpperCase();
+      const ponPortFilter = /^[A-Z0-9_-]{1,16}$/.test(rawPon) ? rawPon : 'ALL';
+      const addedAt =
+        typeof rec.addedAt === 'string' && rec.addedAt.trim()
+          ? rec.addedAt.trim().slice(0, 40)
+          : new Date().toISOString();
+
+      out.push({
+        id: safeId,
+        label,
+        phone,
+        routeFor,
+        alarmTypes,
+        ponPortFilter,
+        enabled: rec.enabled !== false,
+        addedAt,
+      });
+    }
+    return out;
+  };
+
+  const DEFAULT_OLT_SMS_ALERT_STORE: OltSmsAlertConfigStore = {
+    enabled: false,
+    notifyOnFiberCut: true,
+    notifyOnHardwareFault: true,
+    cooldownMinutes: 15,
+    includeJoinedStaff: true,
+    staffRoutes: [],
+    updatedAt: new Date().toISOString(),
+    lastSentAt: null,
+    lastFaultTitle: null,
+    recentAlerts: [],
+  };
+
+  const loadOltSmsAlertsFile = (): OltSmsAlertConfigStore => {
+    try {
+      if (fs.existsSync(OLT_SMS_ALERTS_FILE)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(OLT_SMS_ALERTS_FILE, 'utf8')
+        ) as Partial<OltSmsAlertConfigStore>;
+        return {
+          enabled: Boolean(parsed.enabled),
+          notifyOnFiberCut: parsed.notifyOnFiberCut !== false,
+          notifyOnHardwareFault: parsed.notifyOnHardwareFault !== false,
+          cooldownMinutes:
+            typeof parsed.cooldownMinutes === 'number' &&
+            Number.isFinite(parsed.cooldownMinutes)
+              ? Math.max(1, Math.min(1440, Math.round(parsed.cooldownMinutes)))
+              : 15,
+          includeJoinedStaff: parsed.includeJoinedStaff !== false,
+          staffRoutes: sanitizeSmsAlertRoutes(parsed.staffRoutes),
+          updatedAt:
+            typeof parsed.updatedAt === 'string' && parsed.updatedAt
+              ? parsed.updatedAt
+              : new Date().toISOString(),
+          lastSentAt: typeof parsed.lastSentAt === 'string' ? parsed.lastSentAt : null,
+          lastFaultTitle:
+            typeof parsed.lastFaultTitle === 'string' ? parsed.lastFaultTitle : null,
+          recentAlerts: Array.isArray(parsed.recentAlerts)
+            ? parsed.recentAlerts.slice(0, 40)
+            : [],
+        };
+      }
+    } catch {
+      // ignore corrupt store
+    }
+    return { ...DEFAULT_OLT_SMS_ALERT_STORE };
+  };
+
+  const saveOltSmsAlertsFile = (store: OltSmsAlertConfigStore) => {
+    try {
+      fs.writeFileSync(OLT_SMS_ALERTS_FILE, JSON.stringify(store, null, 2), 'utf8');
+    } catch {
+      // ignore write failures
+    }
+  };
+
+  let oltSmsAlertStore: OltSmsAlertConfigStore = loadOltSmsAlertsFile();
+  const oltFaultCooldownMap = new Map<string, number>();
+
+  const resolveStaffSmsRecipients = (opts?: {
+    category?: 'hardware-fault' | 'fiber-cut' | 'test';
+    alarmType?: SmsAlarmType;
+    ponPortId?: string;
+    extraPhones?: unknown[];
+  }): string[] => {
+    const category = opts?.category;
+    const targetAlarmType: SmsAlarmType | null = opts?.alarmType
+      ? opts.alarmType
+      : category === 'fiber-cut'
+      ? 'fiber-cut'
+      : category === 'hardware-fault'
+      ? 'hardware-fault'
+      : null;
+    const ponFilterTarget = opts?.ponPortId ? opts.ponPortId.trim().toUpperCase() : '';
+    const extraPhones = Array.isArray(opts?.extraPhones) ? opts.extraPhones : [];
+
+    const mappedPhones = oltSmsAlertStore.staffRoutes
+      .filter((route) => {
+        if (!route.enabled) return false;
+        const routeTypes = Array.isArray(route.alarmTypes)
+          ? route.alarmTypes
+          : route.routeFor === 'fiber-cut'
+          ? (['fiber-cut'] as SmsAlarmType[])
+          : route.routeFor === 'hardware-fault'
+          ? (['power-fault', 'temperature', 'hardware-fault'] as SmsAlarmType[])
+          : ALL_SMS_ALARM_TYPES;
+        const alarmMatch =
+          !category ||
+          category === 'test' ||
+          !targetAlarmType ||
+          routeTypes.includes(targetAlarmType);
+        const portMatch =
+          !ponFilterTarget ||
+          route.ponPortFilter === 'ALL' ||
+          route.ponPortFilter.toUpperCase() === ponFilterTarget;
+        return alarmMatch && portMatch;
+      })
+      .map((route) => route.phone);
+
+    const hubPhones =
+      oltSmsAlertStore.includeJoinedStaff !== false
+        ? fieldHubStore.staff
+            .filter((m) => Boolean(m.phone))
+            .sort((a, b) => (a.status === 'online' ? -1 : 1) - (b.status === 'online' ? -1 : 1))
+            .map((m) => m.phone)
+        : [];
+
+    const envPhones = String(process.env.SMS_DEFAULT_STAFF_PHONES || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const combined = [
+      ...extraPhones.map((p) => String(p || '')),
+      ...mappedPhones,
+      ...hubPhones,
+      ...envPhones,
+    ]
+      .map((p) => normalizePhoneNumber(p))
+      .filter((p) => /^\+?\d{7,16}$/.test(p));
+    return Array.from(new Set(combined)).slice(0, 30);
+  };
+
+  const buildPublicOltSmsGatewayInfo = () => {
+    const smsCfg = getSmsGatewayConfig();
+    return {
+      configured: smsCfg.configured,
+      provider: smsCfg.provider,
+      staffRecipientCount: resolveStaffSmsRecipients().length,
+    };
+  };
+
+  const dispatchAutomatedOltSmsAlert = async (input: {
+    category: 'hardware-fault' | 'fiber-cut' | 'test';
+    alarmType?: SmsAlarmType;
+    faultKey: string;
+    severity?: 'critical' | 'warning' | 'info';
+    title: string;
+    summary: string;
+    oltHost?: string;
+    ponPortId?: string;
+    onuName?: string;
+    onuMac?: string;
+    component?: string;
+    rxPowerDbm?: number | null;
+    distanceMeters?: number;
+    extraStaffPhones?: unknown[];
+  }) => {
+    const category =
+      input.category === 'fiber-cut' || input.category === 'test'
+        ? input.category
+        : 'hardware-fault';
+    const isTest = category === 'test';
+    const resolvedAlarmType: SmsAlarmType | undefined = isTest
+      ? undefined
+      : input.alarmType && (ALL_SMS_ALARM_TYPES as string[]).includes(input.alarmType)
+      ? input.alarmType
+      : category === 'fiber-cut'
+      ? 'fiber-cut'
+      : /psu|power/i.test(`${input.component || ''} ${input.title}`)
+      ? 'power-fault'
+      : /temp|thermal/i.test(`${input.component || ''} ${input.title}`)
+      ? 'temperature'
+      : 'hardware-fault';
+
+    if (!isTest && !oltSmsAlertStore.enabled) {
+      return {
+        ok: true,
+        triggered: false,
+        skippedReason: 'disabled',
+        config: oltSmsAlertStore,
+        gateway: buildPublicOltSmsGatewayInfo(),
+      };
+    }
+    if (category === 'fiber-cut' && !oltSmsAlertStore.notifyOnFiberCut) {
+      return {
+        ok: true,
+        triggered: false,
+        skippedReason: 'fiber-cut-disabled',
+        config: oltSmsAlertStore,
+        gateway: buildPublicOltSmsGatewayInfo(),
+      };
+    }
+    if (category === 'hardware-fault' && !oltSmsAlertStore.notifyOnHardwareFault) {
+      return {
+        ok: true,
+        triggered: false,
+        skippedReason: 'hardware-fault-disabled',
+        config: oltSmsAlertStore,
+        gateway: buildPublicOltSmsGatewayInfo(),
+      };
+    }
+
+    const cleanFaultKey = String(input.faultKey || `${category}-${input.title}`)
+      .trim()
+      .slice(0, 120);
+    const nowMs = Date.now();
+    const cooldownMs = Math.max(1, oltSmsAlertStore.cooldownMinutes) * 60_000;
+    const prevSentMs = oltFaultCooldownMap.get(cleanFaultKey) || 0;
+    if (!isTest && prevSentMs > 0 && nowMs - prevSentMs < cooldownMs) {
+      return {
+        ok: true,
+        triggered: false,
+        skippedReason: 'cooldown',
+        config: oltSmsAlertStore,
+        gateway: buildPublicOltSmsGatewayInfo(),
+      };
+    }
+
+    const recipients = resolveStaffSmsRecipients({
+      category,
+      alarmType: resolvedAlarmType,
+      ponPortId: input.ponPortId,
+      extraPhones: input.extraStaffPhones,
+    });
+    const title = String(input.title || 'OLT Fault Alert').trim().slice(0, 140);
+    const summary = String(input.summary || '').trim().slice(0, 500);
+    const ponPortId = input.ponPortId ? String(input.ponPortId).trim().slice(0, 24) : '';
+    const oltHost = input.oltHost ? String(input.oltHost).trim().slice(0, 80) : '';
+    const onuName = input.onuName ? String(input.onuName).trim().slice(0, 80) : '';
+    const onuMac = input.onuMac ? String(input.onuMac).trim().slice(0, 32) : '';
+    const component = input.component ? String(input.component).trim().slice(0, 48) : '';
+    const rxNum =
+      typeof input.rxPowerDbm === 'number' && Number.isFinite(input.rxPowerDbm)
+        ? Number(input.rxPowerDbm.toFixed(2))
+        : null;
+    const distM =
+      typeof input.distanceMeters === 'number' && Number.isFinite(input.distanceMeters)
+        ? Math.max(0, Math.round(input.distanceMeters))
+        : null;
+
+    const categoryTag =
+      resolvedAlarmType === 'fiber-cut'
+        ? 'OLT FIBER CUT / LOS'
+        : resolvedAlarmType === 'power-fault'
+        ? 'OLT POWER FAULT'
+        : resolvedAlarmType === 'temperature'
+        ? 'OLT THERMAL ALERT'
+        : category === 'test'
+        ? 'OLT SMS TEST ALERT'
+        : 'OLT HARDWARE FAULT';
+    const msgLines = [
+      `[${categoryTag}] ${title}`,
+      ...(oltHost ? [`OLT: ${oltHost}`] : []),
+      ...(ponPortId || onuName
+        ? [`Port/ONU: ${[ponPortId, onuName, onuMac].filter(Boolean).join(' · ')}`]
+        : []),
+      ...(component ? [`Component: ${component}`] : []),
+      ...(rxNum !== null || distM !== null
+        ? [
+            `Optical: ${rxNum !== null ? `${rxNum} dBm` : 'LOS'}${
+              distM !== null ? ` · ${distM}m` : ''
+            }`,
+          ]
+        : []),
+      ...(summary ? [summary] : []),
+      `Time: ${new Date(nowMs).toLocaleTimeString()}`,
+    ];
+    const smsText = msgLines.join('\n').slice(0, 1100);
+
+    const smsResult = await sendSmsViaConfiguredGateway(recipients, smsText);
+    let status: OltSmsAlertLogEntry['status'] = 'failed';
+    if (!smsResult.configured) {
+      status = 'gateway-unconfigured';
+    } else if (recipients.length === 0) {
+      status = 'no-recipients';
+    } else if (smsResult.sentCount > 0) {
+      status = 'sent';
+      if (!isTest) {
+        oltFaultCooldownMap.set(cleanFaultKey, nowMs);
+      }
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const entry: OltSmsAlertLogEntry = {
+      id: `oltsms-${nowMs.toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+      faultKey: cleanFaultKey,
+      category,
+      ...(resolvedAlarmType ? { alarmType: resolvedAlarmType } : {}),
+      severity:
+        input.severity === 'critical' || input.severity === 'warning'
+          ? input.severity
+          : category === 'test'
+          ? 'info'
+          : 'critical',
+      title,
+      message: smsText,
+      sentCount: smsResult.sentCount,
+      attemptedCount: smsResult.attempted,
+      status,
+      ...(smsResult.error ? { error: smsResult.error } : {}),
+      triggeredAt: nowIso,
+    };
+
+    oltSmsAlertStore = {
+      ...oltSmsAlertStore,
+      updatedAt: nowIso,
+      ...(smsResult.sentCount > 0
+        ? { lastSentAt: nowIso, lastFaultTitle: title }
+        : {}),
+      recentAlerts: [entry, ...oltSmsAlertStore.recentAlerts].slice(0, 40),
+    };
+    saveOltSmsAlertsFile(oltSmsAlertStore);
+
+    return {
+      ok: true,
+      triggered: smsResult.sentCount > 0,
+      sms: smsResult,
+      entry,
+      config: oltSmsAlertStore,
+      gateway: buildPublicOltSmsGatewayInfo(),
+    };
+  };
+
+  const getWhatsAppWebhookConfig = () => {
+    const rawWebhook = String(process.env.WHATSAPP_WEBHOOK_URL || '').trim();
+    const token = String(process.env.WHATSAPP_WEBHOOK_TOKEN || '').trim();
+    const defaultGroupUrl =
+      String(process.env.WHATSAPP_GROUP_INVITE_URL || '').trim() || DEFAULT_WA_GROUP_URL;
+    const safeUrl = rawWebhook ? isSafeExternalHttpsUrl(rawWebhook) : null;
+    return { safeUrl, token, configured: Boolean(safeUrl), defaultGroupUrl };
+  };
+
+  app.get('/api/olt/sms-alerts/config', (_req, res) => {
+    return res.json({
+      ok: true,
+      config: oltSmsAlertStore,
+      gateway: buildPublicOltSmsGatewayInfo(),
+    });
+  });
+
+  app.post('/api/olt/sms-alerts/config', express.json({ limit: '50kb' }), (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const nextEnabled =
+      typeof body.enabled === 'boolean' ? body.enabled : oltSmsAlertStore.enabled;
+    const nextFiber =
+      typeof body.notifyOnFiberCut === 'boolean'
+        ? body.notifyOnFiberCut
+        : oltSmsAlertStore.notifyOnFiberCut;
+    const nextHardware =
+      typeof body.notifyOnHardwareFault === 'boolean'
+        ? body.notifyOnHardwareFault
+        : oltSmsAlertStore.notifyOnHardwareFault;
+    const nextIncludeJoined =
+      typeof body.includeJoinedStaff === 'boolean'
+        ? body.includeJoinedStaff
+        : oltSmsAlertStore.includeJoinedStaff;
+    const rawCooldown = Number(body.cooldownMinutes);
+    const nextCooldown =
+      Number.isFinite(rawCooldown) && rawCooldown >= 1
+        ? Math.max(1, Math.min(1440, Math.round(rawCooldown)))
+        : oltSmsAlertStore.cooldownMinutes;
+    const nextStaffRoutes = Array.isArray(body.staffRoutes)
+      ? sanitizeSmsAlertRoutes(body.staffRoutes)
+      : oltSmsAlertStore.staffRoutes;
+
+    oltSmsAlertStore = {
+      ...oltSmsAlertStore,
+      enabled: nextEnabled,
+      notifyOnFiberCut: nextFiber,
+      notifyOnHardwareFault: nextHardware,
+      cooldownMinutes: nextCooldown,
+      includeJoinedStaff: nextIncludeJoined,
+      staffRoutes: nextStaffRoutes,
+      updatedAt: new Date().toISOString(),
+    };
+    saveOltSmsAlertsFile(oltSmsAlertStore);
+
+    return res.json({
+      ok: true,
+      config: oltSmsAlertStore,
+      gateway: buildPublicOltSmsGatewayInfo(),
+    });
+  });
+
+  const oltAlertTriggerRateLog: number[] = [];
+  app.post('/api/olt/sms-alerts/trigger', express.json({ limit: '100kb' }), async (req, res) => {
+    const nowMs = Date.now();
+    while (oltAlertTriggerRateLog.length > 0 && nowMs - oltAlertTriggerRateLog[0] > 60_000) {
+      oltAlertTriggerRateLog.shift();
+    }
+    if (oltAlertTriggerRateLog.length >= 30) {
+      return res.status(429).json({
+        ok: false,
+        triggered: false,
+        error: 'Too many automated OLT SMS alert triggers. Please retry after 1 minute.',
+      });
+    }
+    oltAlertTriggerRateLog.push(nowMs);
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const categoryRaw = String(body.category || 'hardware-fault').trim();
+    const category: 'hardware-fault' | 'fiber-cut' | 'test' =
+      categoryRaw === 'fiber-cut' || categoryRaw === 'test' ? categoryRaw : 'hardware-fault';
+    const alarmTypeRaw = String(body.alarmType || '').trim();
+    const alarmType: SmsAlarmType | undefined = (ALL_SMS_ALARM_TYPES as string[]).includes(
+      alarmTypeRaw
+    )
+      ? (alarmTypeRaw as SmsAlarmType)
+      : undefined;
+
+    const title = String(body.title || '').trim();
+    if (!title) {
+      return res.status(400).json({
+        ok: false,
+        triggered: false,
+        error: 'Alert title is required.',
+      });
+    }
+
+    const result = await dispatchAutomatedOltSmsAlert({
+      category,
+      alarmType,
+      faultKey: String(body.faultKey || `${category}:${title}`),
+      severity:
+        body.severity === 'warning' || body.severity === 'info' ? body.severity : 'critical',
+      title,
+      summary: String(body.summary || ''),
+      oltHost: typeof body.oltHost === 'string' ? body.oltHost : undefined,
+      ponPortId: typeof body.ponPortId === 'string' ? body.ponPortId : undefined,
+      onuName: typeof body.onuName === 'string' ? body.onuName : undefined,
+      onuMac: typeof body.onuMac === 'string' ? body.onuMac : undefined,
+      component: typeof body.component === 'string' ? body.component : undefined,
+      rxPowerDbm:
+        body.rxPowerDbm === null || body.rxPowerDbm === undefined
+          ? null
+          : Number(body.rxPowerDbm),
+      distanceMeters:
+        body.distanceMeters !== undefined ? Number(body.distanceMeters) : undefined,
+      extraStaffPhones: Array.isArray(body.staffPhones) ? body.staffPhones : [],
+    });
+
+    return res.json(result);
+  });
+
+  app.get('/api/field/notification-status', (_req, res) => {
+    const sms = getSmsGatewayConfig();
+    const wa = getWhatsAppWebhookConfig();
+    return res.json({
+      ok: true,
+      smsConfigured: sms.configured,
+      smsProvider: sms.provider,
+      whatsappWebhookConfigured: wa.configured,
+      defaultGroupUrl: wa.defaultGroupUrl,
+    });
+  });
+
+  app.post('/api/field/notify-dispatch', express.json({ limit: '100kb' }), async (req, res) => {
+    const nowMs = Date.now();
+    while (notifyRateLog.length > 0 && nowMs - notifyRateLog[0] > 60000) {
+      notifyRateLog.shift();
+    }
+    if (notifyRateLog.length >= 25) {
+      return res.status(429).json({
+        ok: false,
+        error: 'অনেক বেশি SMS/WhatsApp রিকোয়েস্ট পাঠানো হয়েছে। ১ মিনিট পর চেষ্টা করুন।',
+      });
+    }
+    notifyRateLog.push(nowMs);
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawPhones = Array.isArray(body.staffPhones) ? body.staffPhones : [];
+    const staffPhones = rawPhones
+      .map((p) => String(p || '').replace(/[^\d+]/g, '').slice(0, 20))
+      .filter((p) => /^\+?\d{7,16}$/.test(p))
+      .slice(0, 15);
+    const staffNames = Array.isArray(body.staffNames)
+      ? body.staffNames.map((n) => String(n || '').trim().slice(0, 60)).slice(0, 15)
+      : [];
+    const smsMessage = String(body.smsMessage || '').trim().slice(0, 1200);
+    const whatsappMessage = String(body.whatsappMessage || smsMessage).trim().slice(0, 3500);
+    const sendSms = body.sendSms !== false;
+    const sendWhatsApp = body.sendWhatsApp !== false;
+    const taskId = typeof body.taskId === 'string' ? body.taskId.trim().slice(0, 120) : '';
+    let requestedGroupUrl: string | undefined;
+    if (typeof body.groupUrl === 'string' && body.groupUrl.trim()) {
+      try {
+        const parsedGroup = new URL(body.groupUrl.trim().slice(0, 240));
+        if (
+          parsedGroup.protocol === 'https:' &&
+          parsedGroup.hostname.toLowerCase() === 'chat.whatsapp.com'
+        ) {
+          requestedGroupUrl = parsedGroup.toString();
+        }
+      } catch {
+        // ignore invalid groupUrl and fall back to defaultGroupUrl
+      }
+    }
+
+    const smsCfg = getSmsGatewayConfig();
+    const waCfg = getWhatsAppWebhookConfig();
+    const groupUrl = requestedGroupUrl || waCfg.defaultGroupUrl;
+
+    const smsResult =
+      sendSms && smsMessage
+        ? await sendSmsViaConfiguredGateway(staffPhones, smsMessage)
+        : {
+            configured: smsCfg.configured,
+            attempted: sendSms ? staffPhones.length : 0,
+            sentCount: 0,
+            sentNumbers: [] as string[],
+            failedNumbers: [] as string[],
+            error: undefined as string | undefined,
+          };
+
+    const whatsappResult = {
+      configured: waCfg.configured,
+      sent: false,
+      error: undefined as string | undefined,
+    };
+
+    if (sendWhatsApp && waCfg.configured && waCfg.safeUrl && whatsappMessage) {
+      try {
+        const metaObj =
+          body.meta && typeof body.meta === 'object' ? (body.meta as Record<string, unknown>) : {};
+        const groupCodeMatch = groupUrl.match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/);
+        const resp = await fetch(waCfg.safeUrl.toString(), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(waCfg.token ? { Authorization: `Bearer ${waCfg.token}` } : {}),
+          },
+          body: JSON.stringify({
+            event: 'field_fault_dispatch',
+            groupUrl,
+            groupInviteCode: groupCodeMatch ? groupCodeMatch[1] : 'JcHGALRR7mY39ILnKjL1kn',
+            message: whatsappMessage,
+            text: whatsappMessage,
+            staffPhones,
+            staffNames,
+            ponPortId: typeof metaObj.ponPortId === 'string' ? metaObj.ponPortId.slice(0, 24) : undefined,
+            customerName: typeof metaObj.customerName === 'string' ? metaObj.customerName.slice(0, 120) : undefined,
+            customerPhone: typeof metaObj.customerPhone === 'string' ? metaObj.customerPhone.slice(0, 32) : undefined,
+            address: typeof metaObj.address === 'string' ? metaObj.address.slice(0, 200) : undefined,
+            priority: typeof metaObj.priority === 'string' ? metaObj.priority.slice(0, 24) : undefined,
+            sentAt: new Date().toISOString(),
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (resp.ok) {
+          whatsappResult.sent = true;
+        } else {
+          whatsappResult.error = `Webhook HTTP ${resp.status}`;
+        }
+      } catch (err) {
+        whatsappResult.error = err instanceof Error ? err.message : 'WhatsApp webhook error';
+      }
+    }
+
+    if (taskId && (smsResult.sentCount > 0 || whatsappResult.sent)) {
+      const nowIso = new Date().toISOString();
+      let updated = false;
+      fieldHubStore.tasks = fieldHubStore.tasks.map((t) => {
+        if (t.id !== taskId) return t;
+        updated = true;
+        return {
+          ...t,
+          ...(smsResult.sentCount > 0
+            ? {
+                lastSmsSentAt: nowIso,
+                lastSmsTarget: smsResult.sentNumbers.join(', '),
+              }
+            : {}),
+          ...(whatsappResult.sent ? { lastWhatsappSentAt: nowIso } : {}),
+          updatedAt: nowIso,
+        };
+      });
+      if (updated) {
+        broadcastFieldHub('task:notified');
+      }
+    }
+
+    return res.json({
+      ok: true,
+      sms: smsResult,
+      whatsapp: whatsappResult,
+      state: fieldHubStore,
+    });
+  });
+
+  // ===============================================================
+  // Automated Daily OLT Health, Alarms & Tasks Report Generator
+  // ===============================================================
+  type DailyReportStatus = 'sent' | 'webhook-unconfigured' | 'failed' | 'preview';
+
+  interface DailyReportSummaryMetricsServer {
+    oltHostname: string;
+    oltModel: string;
+    oltIp: string;
+    temperatureC: number | null;
+    powerState: string;
+    fanState: string;
+    cpuPercent: number | null;
+    memoryPercent: number | null;
+    ponPortsUp: number;
+    ponPortsTotal: number;
+    onusTotal: number;
+    onusOnline: number;
+    onusOffline: number;
+    onusLos: number;
+    onusDyingGasp: number;
+    weakSignalOnus: number;
+    totalThroughputMbps: number;
+    alarmsTotal: number;
+    criticalAlarms: number;
+    majorAlarms: number;
+    fiberHealthAlertsCount: number;
+    smsAlertsTodayCount: number;
+    pendingTasksCount: number;
+    inProgressTasksCount: number;
+    failedVerificationCount: number;
+    resolvedTodayCount: number;
+  }
+
+  interface DailyReportLogRecord {
+    id: string;
+    generatedAt: string;
+    dateKey: string;
+    trigger: 'scheduled' | 'manual';
+    status: DailyReportStatus;
+    groupUrl: string;
+    summaryText: string;
+    metrics: DailyReportSummaryMetricsServer;
+    error?: string;
+  }
+
+  interface DailyReportConfigStore {
+    enabled: boolean;
+    scheduleTime: string;
+    timezoneOffsetMinutes: number;
+    groupUrl: string;
+    includeOltHealth: boolean;
+    includeAlarmLogs: boolean;
+    includePendingTasks: boolean;
+    lastSentDateKey: string | null;
+    lastSentAt: string | null;
+    lastStatus: DailyReportStatus | null;
+    lastReportText: string | null;
+    history: DailyReportLogRecord[];
+  }
+
+  const sanitizeWhatsAppGroupUrl = (rawUrl: unknown): string | null => {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+    try {
+      const parsed = new URL(rawUrl.trim().slice(0, 300));
+      if (
+        parsed.protocol === 'https:' &&
+        parsed.hostname.toLowerCase() === 'chat.whatsapp.com' &&
+        parsed.pathname.length > 1
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      // ignore invalid group url
+    }
+    return null;
+  };
+
+  const DEFAULT_DAILY_REPORT_STORE: DailyReportConfigStore = {
+    enabled: true,
+    scheduleTime: '20:00',
+    timezoneOffsetMinutes: 360,
+    groupUrl: getWhatsAppWebhookConfig().defaultGroupUrl,
+    includeOltHealth: true,
+    includeAlarmLogs: true,
+    includePendingTasks: true,
+    lastSentDateKey: null,
+    lastSentAt: null,
+    lastStatus: null,
+    lastReportText: null,
+    history: [],
+  };
+
+  const loadDailyReportStore = (): DailyReportConfigStore => {
+    try {
+      if (fs.existsSync(DAILY_REPORTS_FILE)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(DAILY_REPORTS_FILE, 'utf8')
+        ) as Partial<DailyReportConfigStore>;
+        if (parsed && typeof parsed === 'object') {
+          const validTime =
+            typeof parsed.scheduleTime === 'string' &&
+            /^([01]\d|2[0-3]):[0-5]\d$/.test(parsed.scheduleTime.trim())
+              ? parsed.scheduleTime.trim()
+              : '20:00';
+          const offset = Number(parsed.timezoneOffsetMinutes);
+          return {
+            enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+            scheduleTime: validTime,
+            timezoneOffsetMinutes:
+              Number.isFinite(offset) && offset >= -720 && offset <= 840
+                ? Math.round(offset)
+                : 360,
+            groupUrl:
+              sanitizeWhatsAppGroupUrl(parsed.groupUrl) ||
+              getWhatsAppWebhookConfig().defaultGroupUrl,
+            includeOltHealth: parsed.includeOltHealth !== false,
+            includeAlarmLogs: parsed.includeAlarmLogs !== false,
+            includePendingTasks: parsed.includePendingTasks !== false,
+            lastSentDateKey:
+              typeof parsed.lastSentDateKey === 'string' ? parsed.lastSentDateKey : null,
+            lastSentAt: typeof parsed.lastSentAt === 'string' ? parsed.lastSentAt : null,
+            lastStatus:
+              parsed.lastStatus === 'sent' ||
+              parsed.lastStatus === 'webhook-unconfigured' ||
+              parsed.lastStatus === 'failed' ||
+              parsed.lastStatus === 'preview'
+                ? parsed.lastStatus
+                : null,
+            lastReportText:
+              typeof parsed.lastReportText === 'string' ? parsed.lastReportText : null,
+            history: Array.isArray(parsed.history) ? parsed.history.slice(0, 30) : [],
+          };
+        }
+      }
+    } catch {
+      // ignore corrupt file
+    }
+    return { ...DEFAULT_DAILY_REPORT_STORE };
+  };
+
+  const saveDailyReportStore = (store: DailyReportConfigStore) => {
+    try {
+      fs.writeFileSync(DAILY_REPORTS_FILE, JSON.stringify(store, null, 2), 'utf8');
+    } catch {
+      // ignore write errors
+    }
+  };
+
+  let dailyReportStore: DailyReportConfigStore = loadDailyReportStore();
+
+  const computeOffsetDateKeyAndTime = (nowMs: number, offsetMinutes: number) => {
+    const shifted = new Date(nowMs + offsetMinutes * 60_000);
+    const year = shifted.getUTCFullYear();
+    const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(shifted.getUTCDate()).padStart(2, '0');
+    const hours = String(shifted.getUTCHours()).padStart(2, '0');
+    const mins = String(shifted.getUTCMinutes()).padStart(2, '0');
+    return {
+      dateKey: `${year}-${month}-${day}`,
+      hm: `${hours}:${mins}`,
+      label: `${day}/${month}/${year} ${hours}:${mins}`,
+    };
+  };
+
+  const compileServerDailyOltReport = (
+    overrideSnapshot?: Record<string, unknown> | null,
+    groupUrlOverride?: string | null
+  ) => {
+    const ws = latestWorkspaceCache || loadWorkspaceCacheFile();
+    const snap = overrideSnapshot && typeof overrideSnapshot === 'object' ? overrideSnapshot : null;
+
+    const rawSys =
+      (snap?.systemInfo && typeof snap.systemInfo === 'object'
+        ? (snap.systemInfo as Record<string, unknown>)
+        : ws?.systemInfo && typeof ws.systemInfo === 'object'
+        ? (ws.systemInfo as Record<string, unknown>)
+        : {}) || {};
+
+    const rawPorts = Array.isArray(snap?.ports)
+      ? (snap.ports as Record<string, unknown>[])
+      : Array.isArray(ws?.ports)
+      ? (ws.ports as Record<string, unknown>[])
+      : [];
+
+    const rawOnus = Array.isArray(snap?.onus)
+      ? (snap.onus as Record<string, unknown>[])
+      : Array.isArray(ws?.onus)
+      ? (ws.onus as Record<string, unknown>[])
+      : [];
+
+    const rawAlarms = Array.isArray(snap?.alarms)
+      ? (snap.alarms as Record<string, unknown>[])
+      : Array.isArray(ws?.alarms)
+      ? (ws.alarms as Record<string, unknown>[])
+      : [];
+
+    const rawFiberAlerts = Array.isArray(snap?.fiberHealthAlerts)
+      ? (snap.fiberHealthAlerts as Record<string, unknown>[])
+      : Array.isArray(ws?.fiberHealthAlerts)
+      ? (ws.fiberHealthAlerts as Record<string, unknown>[])
+      : [];
+
+    const rawTasks = Array.isArray(snap?.tasks)
+      ? (snap.tasks as Record<string, unknown>[])
+      : (fieldHubStore.tasks as unknown as Record<string, unknown>[]);
+
+    const rawSmsAlerts = Array.isArray(snap?.recentSmsAlerts)
+      ? (snap.recentSmsAlerts as Record<string, unknown>[])
+      : (oltSmsAlertStore.recentAlerts as unknown as Record<string, unknown>[]);
+
+    const ponPorts = rawPorts.filter((p) => String(p.group || '') === 'PON');
+    const ponPortsUp = ponPorts.filter((p) => String(p.status || '') === 'Up').length;
+    const totalThroughputMbps = Number(
+      ponPorts
+        .reduce((acc, p) => acc + (Number(p.rxMbps) || 0) + (Number(p.txMbps) || 0), 0)
+        .toFixed(1)
+    );
+
+    const onusOnline = rawOnus.filter((o) => String(o.status || '') === 'Online').length;
+    const onusLos = rawOnus.filter((o) => String(o.status || '') === 'LOS').length;
+    const onusDyingGasp = rawOnus.filter((o) => String(o.status || '') === 'Dying Gasp').length;
+    const onusOffline = Math.max(0, rawOnus.length - onusOnline);
+    const weakSignalOnus = rawOnus.filter((o) => {
+      if (String(o.status || '') !== 'Online') return false;
+      const rx = o.rxPowerDbm === null || o.rxPowerDbm === undefined ? NaN : Number(o.rxPowerDbm);
+      return Number.isFinite(rx) && rx < -25;
+    }).length;
+
+    const unackedAlarms = rawAlarms.filter((a) => !a.acknowledged);
+    const alarmsSource = unackedAlarms.length > 0 ? unackedAlarms : rawAlarms;
+    const criticalAlarms = alarmsSource.filter((a) => String(a.level || '') === 'Critical').length;
+    const majorAlarms = alarmsSource.filter((a) => String(a.level || '') === 'Major').length;
+    const activeFiberAlerts = rawFiberAlerts.filter((f) => !f.acknowledged);
+
+    const { dateKey, label } = computeOffsetDateKeyAndTime(
+      Date.now(),
+      dailyReportStore.timezoneOffsetMinutes
+    );
+
+    const smsAlertsTodayCount = rawSmsAlerts.filter((s) =>
+      String(s.triggeredAt || s.sentAt || '').startsWith(dateKey)
+    ).length;
+
+    const pendingTasks = rawTasks.filter((t) => String(t.status || '') === 'pending');
+    const inProgressTasks = rawTasks.filter((t) => String(t.status || '') === 'in-progress');
+    const failedTasks = rawTasks.filter((t) => String(t.status || '') === 'verification-failed');
+    const resolvedToday = rawTasks.filter(
+      (t) =>
+        String(t.status || '') === 'verified-resolved' &&
+        String(t.resolvedAt || '').startsWith(dateKey)
+    );
+
+    const tempNum = Number(rawSys.temperatureC);
+    const cpuNum = Number(rawSys.cpuPercent);
+    const memNum = Number(rawSys.memoryPercent);
+
+    const metrics: DailyReportSummaryMetricsServer = {
+      oltHostname: String(rawSys.hostname || oltSyncConfig.oltIp || 'OLT-Chassis').slice(0, 60),
+      oltModel: String(rawSys.model || 'FD1204S-B0').slice(0, 60),
+      oltIp: String(rawSys.mgmtIp || oltSyncConfig.oltIp || '103.158.206.4:6560').slice(0, 80),
+      temperatureC: Number.isFinite(tempNum) && tempNum > 0 ? Number(tempNum.toFixed(1)) : null,
+      powerState: String(rawSys.powerState || 'Work').slice(0, 24),
+      fanState: String(rawSys.fanState || 'Work').slice(0, 24),
+      cpuPercent: Number.isFinite(cpuNum) && rawSys.cpuPercent !== undefined ? Math.round(cpuNum) : null,
+      memoryPercent:
+        Number.isFinite(memNum) && rawSys.memoryPercent !== undefined ? Math.round(memNum) : null,
+      ponPortsUp,
+      ponPortsTotal: ponPorts.length,
+      onusTotal: rawOnus.length,
+      onusOnline,
+      onusOffline,
+      onusLos,
+      onusDyingGasp,
+      weakSignalOnus,
+      totalThroughputMbps,
+      alarmsTotal: alarmsSource.length,
+      criticalAlarms,
+      majorAlarms,
+      fiberHealthAlertsCount: activeFiberAlerts.length,
+      smsAlertsTodayCount,
+      pendingTasksCount: pendingTasks.length,
+      inProgressTasksCount: inProgressTasks.length,
+      failedVerificationCount: failedTasks.length,
+      resolvedTodayCount: resolvedToday.length,
+    };
+
+    const resolvedGroupUrl =
+      sanitizeWhatsAppGroupUrl(groupUrlOverride) ||
+      dailyReportStore.groupUrl ||
+      getWhatsAppWebhookConfig().defaultGroupUrl;
+
+    const lines: string[] = [
+      `*DAILY OLT HEALTH, ALARMS & TASK REPORT*`,
+      `Generated: ${label}`,
+      `OLT: ${metrics.oltHostname} (${metrics.oltModel}) | IP: ${metrics.oltIp}`,
+    ];
+
+    if (dailyReportStore.includeOltHealth) {
+      lines.push(
+        ``,
+        `*1. OLT HARDWARE & OPTICAL HEALTH*`,
+        `- Chassis Temp: ${metrics.temperatureC !== null ? `${metrics.temperatureC}°C` : 'N/A'} | PSU: ${metrics.powerState} | Fan: ${metrics.fanState}`,
+        `- CPU / RAM: ${metrics.cpuPercent !== null ? `${metrics.cpuPercent}%` : 'N/A'} / ${metrics.memoryPercent !== null ? `${metrics.memoryPercent}%` : 'N/A'} | PON Up: ${metrics.ponPortsUp}/${metrics.ponPortsTotal}`,
+        `- ONUs: ${metrics.onusOnline}/${metrics.onusTotal} Online | Offline: ${metrics.onusOffline} (LOS: ${metrics.onusLos}, Dying Gasp: ${metrics.onusDyingGasp})`,
+        `- Weak Signal (<-25 dBm): ${metrics.weakSignalOnus} ONUs | Aggregate PON Traffic: ${metrics.totalThroughputMbps} Mbps`
+      );
+    }
+
+    if (dailyReportStore.includeAlarmLogs) {
+      lines.push(
+        ``,
+        `*2. ALARM & FIBER LOG SUMMARY*`,
+        `- Alarms: ${metrics.alarmsTotal} (Critical: ${metrics.criticalAlarms}, Major: ${metrics.majorAlarms}) | Fiber Drop Alerts: ${metrics.fiberHealthAlertsCount} | Auto-SMS Today: ${metrics.smsAlertsTodayCount}`
+      );
+      for (const al of alarmsSource.slice(0, 4)) {
+        lines.push(`  • [${String(al.level || 'Warning')}] ${String(al.source || 'OLT')}: ${String(al.name || 'Alarm')}`);
+      }
+      for (const fa of activeFiberAlerts.slice(0, 3)) {
+        const dropVal = Number(fa.dropDbm || 0);
+        lines.push(
+          `  • [Fiber ${String(fa.severity || 'warning').toUpperCase()}] ${String(fa.ponPortId || '')} ${String(fa.onuName || '')}: ${String(fa.currentRxDbm ?? '')} dBm (-${Number.isFinite(dropVal) ? dropVal.toFixed(1) : '0.0'} dB)`
+        );
+      }
+      if (alarmsSource.length === 0 && activeFiberAlerts.length === 0) {
+        if (rawSmsAlerts.length > 0) {
+          for (const sa of rawSmsAlerts.slice(0, 3)) {
+            lines.push(`  • [SMS ${String(sa.category || 'fault')}] ${String(sa.title || 'OLT Alert')}`);
+          }
+        } else {
+          lines.push(`  • No active critical OLT or fiber alarms.`);
+        }
+      }
+    }
+
+    if (dailyReportStore.includePendingTasks) {
+      const rankMap: Record<string, number> = { critical: 0, high: 1, normal: 2 };
+      const openOrders = [...failedTasks, ...pendingTasks, ...inProgressTasks].sort(
+        (a, b) =>
+          (rankMap[String(a.priority || 'normal')] ?? 2) -
+          (rankMap[String(b.priority || 'normal')] ?? 2)
+      );
+      lines.push(
+        ``,
+        `*3. FIELD STAFF TASKS SUMMARY*`,
+        `- Pending: ${metrics.pendingTasksCount} | In-Progress: ${metrics.inProgressTasksCount} | Re-check Failed: ${metrics.failedVerificationCount} | Resolved Today: ${metrics.resolvedTodayCount}`
+      );
+      if (openOrders.length === 0) {
+        lines.push(`  • All field fault tickets are resolved.`);
+      } else {
+        for (const task of openOrders.slice(0, 5)) {
+          const assignee = task.assignedStaffName
+            ? ` -> ${String(task.assignedStaffName)}`
+            : ' (Unassigned)';
+          const loc = String(task.areaZone || task.address || 'Field');
+          lines.push(
+            `  • [${String(task.priority || 'normal').toUpperCase()}] ${String(task.title || 'Field Task')}${assignee} | ${loc}`
+          );
+        }
+        if (openOrders.length > 5) {
+          lines.push(`  • ...and ${openOrders.length - 5} more open tasks.`);
+        }
+      }
+    }
+
+    lines.push(``, `WhatsApp Group: ${resolvedGroupUrl}`);
+
+    const reportText = lines.join('\n').slice(0, 3900);
+    const waDirectUrl = `https://wa.me/?text=${encodeURIComponent(reportText)}`;
+
+    return {
+      dateKey,
+      groupUrl: resolvedGroupUrl,
+      reportText,
+      metrics,
+      waDirectUrl,
+    };
+  };
+
+  const dispatchDailyReportToWhatsApp = async (opts: {
+    trigger: 'scheduled' | 'manual';
+    previewOnly?: boolean;
+    snapshot?: Record<string, unknown> | null;
+    groupUrlOverride?: string | null;
+  }) => {
+    const compiled = compileServerDailyOltReport(opts.snapshot, opts.groupUrlOverride);
+    const waCfg = getWhatsAppWebhookConfig();
+
+    if (opts.previewOnly) {
+      return {
+        ok: true,
+        previewOnly: true,
+        status: 'preview' as DailyReportStatus,
+        whatsappConfigured: waCfg.configured,
+        groupUrl: compiled.groupUrl,
+        waDirectUrl: compiled.waDirectUrl,
+        reportText: compiled.reportText,
+        metrics: compiled.metrics,
+      };
+    }
+
+    let status: DailyReportStatus = waCfg.configured ? 'failed' : 'webhook-unconfigured';
+    let errorMsg: string | undefined;
+
+    if (waCfg.configured && waCfg.safeUrl) {
+      try {
+        const groupCodeMatch = compiled.groupUrl.match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/);
+        const resp = await fetch(waCfg.safeUrl.toString(), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(waCfg.token ? { Authorization: `Bearer ${waCfg.token}` } : {}),
+          },
+          body: JSON.stringify({
+            event: 'daily_olt_health_report',
+            trigger: opts.trigger,
+            dateKey: compiled.dateKey,
+            groupUrl: compiled.groupUrl,
+            groupInviteCode: groupCodeMatch ? groupCodeMatch[1] : 'JcHGALRR7mY39ILnKjL1kn',
+            message: compiled.reportText,
+            text: compiled.reportText,
+            metrics: compiled.metrics,
+            generatedAt: new Date().toISOString(),
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (resp.ok) {
+          status = 'sent';
+        } else {
+          status = 'failed';
+          errorMsg = `WhatsApp webhook HTTP ${resp.status}`;
+        }
+      } catch (err) {
+        status = 'failed';
+        errorMsg = err instanceof Error ? err.message : 'WhatsApp webhook request failed';
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const entry: DailyReportLogRecord = {
+      id: `dr-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      generatedAt: nowIso,
+      dateKey: compiled.dateKey,
+      trigger: opts.trigger,
+      status,
+      groupUrl: compiled.groupUrl,
+      summaryText: compiled.reportText,
+      metrics: compiled.metrics,
+      ...(errorMsg ? { error: errorMsg } : {}),
+    };
+
+    dailyReportStore = {
+      ...dailyReportStore,
+      lastSentDateKey:
+        status === 'sent' || opts.trigger === 'scheduled'
+          ? compiled.dateKey
+          : dailyReportStore.lastSentDateKey,
+      lastSentAt: nowIso,
+      lastStatus: status,
+      lastReportText: compiled.reportText,
+      history: [entry, ...dailyReportStore.history].slice(0, 30),
+    };
+    saveDailyReportStore(dailyReportStore);
+
+    return {
+      ok: true,
+      previewOnly: false,
+      status,
+      whatsappConfigured: waCfg.configured,
+      groupUrl: compiled.groupUrl,
+      waDirectUrl: compiled.waDirectUrl,
+      reportText: compiled.reportText,
+      metrics: compiled.metrics,
+      entry,
+      config: dailyReportStore,
+      ...(errorMsg ? { error: errorMsg } : {}),
+    };
+  };
+
+  app.get('/api/reports/daily/config', (_req, res) => {
+    const waCfg = getWhatsAppWebhookConfig();
+    return res.json({
+      ok: true,
+      config: dailyReportStore,
+      whatsappConfigured: waCfg.configured,
+      defaultGroupUrl: waCfg.defaultGroupUrl,
+    });
+  });
+
+  app.post('/api/reports/daily/config', express.json({ limit: '50kb' }), (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const waCfg = getWhatsAppWebhookConfig();
+
+    let nextGroupUrl = dailyReportStore.groupUrl;
+    if (body.groupUrl !== undefined) {
+      const sanitized = sanitizeWhatsAppGroupUrl(body.groupUrl);
+      if (!sanitized) {
+        return res.status(400).json({
+          ok: false,
+          config: dailyReportStore,
+          whatsappConfigured: waCfg.configured,
+          defaultGroupUrl: waCfg.defaultGroupUrl,
+          error: 'Valid https://chat.whatsapp.com/... group invite URL is required.',
+        });
+      }
+      nextGroupUrl = sanitized;
+    }
+
+    let nextScheduleTime = dailyReportStore.scheduleTime;
+    if (typeof body.scheduleTime === 'string') {
+      const trimmed = body.scheduleTime.trim();
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed)) {
+        return res.status(400).json({
+          ok: false,
+          config: dailyReportStore,
+          whatsappConfigured: waCfg.configured,
+          defaultGroupUrl: waCfg.defaultGroupUrl,
+          error: 'Invalid scheduleTime format. Expected HH:MM (24-hour).',
+        });
+      }
+      nextScheduleTime = trimmed;
+    }
+
+    const rawOffset = Number(body.timezoneOffsetMinutes);
+    const nextOffset =
+      Number.isFinite(rawOffset) && rawOffset >= -720 && rawOffset <= 840
+        ? Math.round(rawOffset)
+        : dailyReportStore.timezoneOffsetMinutes;
+
+    dailyReportStore = {
+      ...dailyReportStore,
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : dailyReportStore.enabled,
+      scheduleTime: nextScheduleTime,
+      timezoneOffsetMinutes: nextOffset,
+      groupUrl: nextGroupUrl,
+      includeOltHealth:
+        typeof body.includeOltHealth === 'boolean'
+          ? body.includeOltHealth
+          : dailyReportStore.includeOltHealth,
+      includeAlarmLogs:
+        typeof body.includeAlarmLogs === 'boolean'
+          ? body.includeAlarmLogs
+          : dailyReportStore.includeAlarmLogs,
+      includePendingTasks:
+        typeof body.includePendingTasks === 'boolean'
+          ? body.includePendingTasks
+          : dailyReportStore.includePendingTasks,
+    };
+    saveDailyReportStore(dailyReportStore);
+
+    return res.json({
+      ok: true,
+      config: dailyReportStore,
+      whatsappConfigured: waCfg.configured,
+      defaultGroupUrl: waCfg.defaultGroupUrl,
+    });
+  });
+
+  const dailyReportRateLog: number[] = [];
+  app.post('/api/reports/daily/generate-and-send', express.json({ limit: '5mb' }), async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const previewOnly = Boolean(body.previewOnly);
+
+    if (!previewOnly) {
+      const nowMs = Date.now();
+      while (dailyReportRateLog.length > 0 && nowMs - dailyReportRateLog[0] > 60_000) {
+        dailyReportRateLog.shift();
+      }
+      if (dailyReportRateLog.length >= 15) {
+        return res.status(429).json({
+          ok: false,
+          status: 'failed',
+          error: 'Too many daily report dispatch requests. Retry after 1 minute.',
+        });
+      }
+      dailyReportRateLog.push(nowMs);
+    }
+
+    const result = await dispatchDailyReportToWhatsApp({
+      trigger: 'manual',
+      previewOnly,
+      snapshot:
+        body.snapshot && typeof body.snapshot === 'object'
+          ? (body.snapshot as Record<string, unknown>)
+          : null,
+      groupUrlOverride: typeof body.groupUrl === 'string' ? body.groupUrl : null,
+    });
+    return res.json(result);
+  });
+
+  // Automated daily report scheduler (checks every 60s)
+  let dailyReportScheduledInFlight = false;
+  setInterval(() => {
+    if (!dailyReportStore.enabled || dailyReportScheduledInFlight) return;
+    const { dateKey, hm } = computeOffsetDateKeyAndTime(
+      Date.now(),
+      dailyReportStore.timezoneOffsetMinutes
+    );
+    if (dailyReportStore.lastSentDateKey === dateKey) return;
+    if (hm < dailyReportStore.scheduleTime) return;
+
+    dailyReportScheduledInFlight = true;
+    dailyReportStore.lastSentDateKey = dateKey;
+    saveDailyReportStore(dailyReportStore);
+
+    void dispatchDailyReportToWhatsApp({ trigger: 'scheduled' })
+      .catch(() => undefined)
+      .finally(() => {
+        dailyReportScheduledInFlight = false;
+      });
+  }, 60_000);
+
+  // ===============================================================
   // Multi-User Account Registration, Login & Personal Work Dashboard
   // ===============================================================
   let userAccountsStore: StoredUserAccountRecord[] = loadUserAccountsFile();
@@ -1174,6 +2751,8 @@ async function startServer() {
     'Network Engineer',
     'Supervisor',
     'Billing Admin',
+    'Staff',
+    'Share Partner',
   ]);
 
   const ALLOWED_WORK_CATEGORIES = new Set<PersonalWorkTaskRecord['category']>([
@@ -1353,6 +2932,239 @@ async function startServer() {
     caller.updatedAt = new Date().toISOString();
     saveUserAccountsFile(userAccountsStore);
     return res.json({ ok: true, user: toPublicUser(caller) });
+  });
+
+  app.post('/api/auth/reset-password', express.json({ limit: '50kb' }), (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const identifier = String(body.identifier || body.username || '').trim().toLowerCase();
+    const verifyContact = String(body.verifyContact || '').trim();
+    const newPassword = String(body.newPassword || '');
+
+    if (!identifier || !verifyContact || !newPassword) {
+      return res.status(400).json({
+        ok: false,
+        error: 'ইউজারনেম/ইমেইল, ভেরিফিকেশন তথ্য (ফোন/ইমেইল/নাম) এবং নতুন পাসওয়ার্ড দিন।',
+      });
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({
+        ok: false,
+        error: 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।',
+      });
+    }
+
+    const account = userAccountsStore.find(
+      (u) => u.username === identifier || (u.email && u.email === identifier)
+    );
+    if (!account) {
+      return res.status(404).json({
+        ok: false,
+        error: 'এই ইউজারনেম বা ইমেইলের কোনো নিবন্ধিত অ্যাকাউন্ট পাওয়া যায়নি।',
+      });
+    }
+
+    const cleanVerify = verifyContact.toLowerCase();
+    const normalizeDigits = (val: string) => val.replace(/\D/g, '');
+    const storedPhoneDigits = normalizeDigits(account.phone || '');
+    const inputPhoneDigits = normalizeDigits(verifyContact);
+    const phoneMatch =
+      Boolean(storedPhoneDigits) &&
+      Boolean(inputPhoneDigits) &&
+      (storedPhoneDigits === inputPhoneDigits ||
+        (inputPhoneDigits.length >= 6 && storedPhoneDigits.endsWith(inputPhoneDigits)));
+    const emailMatch = Boolean(account.email) && account.email.toLowerCase() === cleanVerify;
+    const nameMatch =
+      !account.phone &&
+      !account.email &&
+      account.fullName.trim().toLowerCase() === cleanVerify;
+
+    if (!phoneMatch && !emailMatch && !nameMatch) {
+      return res.status(403).json({
+        ok: false,
+        error: 'অ্যাকাউন্ট যাচাই তথ্য (ফোন নম্বর বা ইমেইল) মেলেনি।',
+      });
+    }
+
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    account.passwordSalt = saltHex;
+    account.passwordHash = hashUserPassword(newPassword, saltHex);
+    account.updatedAt = new Date().toISOString();
+    saveUserAccountsFile(userAccountsStore);
+
+    return res.json({
+      ok: true,
+      username: account.username,
+      message: 'পাসওয়ার্ড সফলভাবে রিসেট করা হয়েছে।',
+    });
+  });
+
+  let orgProfileStore: OrgProfileStorePayload = loadOrgProfileFile();
+
+  app.get('/api/org/state', (_req, res) => {
+    return res.json({
+      ok: true,
+      company: orgProfileStore.company || null,
+      profiles: Array.isArray(orgProfileStore.profiles) ? orgProfileStore.profiles : null,
+    });
+  });
+
+  app.post('/api/org/state', express.json({ limit: '2mb' }), (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const caller = authenticateUserBearer(req);
+    const actorRole = String(body.actorRole || '').trim();
+    if (caller && caller.role !== 'Operator' && caller.role !== 'Billing Admin') {
+      return res.status(403).json({
+        ok: false,
+        error: 'শুধুমাত্র Admin কোম্পানির তথ্য ও প্রোফাইল পারমিশন পরিবর্তন করতে পারবেন।',
+      });
+    }
+    if (actorRole && actorRole !== 'admin') {
+      return res.status(403).json({
+        ok: false,
+        error: 'Staff এবং Share Partner প্রোফাইলে কোনো Edit বা Delete অনুমতি নেই।',
+      });
+    }
+
+    const nextPayload: OrgProfileStorePayload = { ...orgProfileStore };
+    if (body.company && typeof body.company === 'object') {
+      const c = body.company as Record<string, unknown>;
+      nextPayload.company = {
+        companyName: String(c.companyName || 'Bhola Net ISP & FTTH').trim().slice(0, 120) || 'Bhola Net ISP & FTTH',
+        directorName: String(c.directorName || 'Zahidul Islam').trim().slice(0, 80) || 'Zahidul Islam',
+        logoDataUrl: sanitizeImageDataOrUrl(c.logoDataUrl),
+        address: String(c.address || 'Bhola Sadar').trim().slice(0, 200) || 'Bhola Sadar',
+        mobile: String(c.mobile || '').trim().slice(0, 40),
+        gmail: String(c.gmail || '').trim().slice(0, 120),
+        updatedAt: new Date().toISOString(),
+        updatedBy: String(c.updatedBy || 'Admin').trim().slice(0, 80),
+      };
+    }
+
+    if (Array.isArray(body.profiles)) {
+      const nowIso = new Date().toISOString();
+      nextPayload.profiles = body.profiles
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .slice(0, 50)
+        .map((raw, idx) => {
+          const rRaw = String(raw.role || 'staff');
+          const role: StoredTeamMemberProfile['role'] =
+            rRaw === 'admin' || rRaw === 'share_partner' ? rRaw : 'staff';
+          const isAdmin = role === 'admin';
+          const ap = (raw.allowedPortals && typeof raw.allowedPortals === 'object'
+            ? raw.allowedPortals
+            : {}) as Record<string, unknown>;
+          return {
+            id: String(raw.id || `profile-${role}-${idx}`).trim().slice(0, 128),
+            fullName: String(raw.fullName || 'Team Member').trim().slice(0, 80),
+            username: String(raw.username || `${role}${idx + 1}`).trim().toLowerCase().slice(0, 64),
+            role,
+            designationBn: String(
+              raw.designationBn ||
+                (role === 'admin' ? 'পরিচালক / এডমিন' : role === 'share_partner' ? 'শেয়ার পার্টনার' : 'স্টাফ')
+            )
+              .trim()
+              .slice(0, 80),
+            phone: String(raw.phone || '').trim().slice(0, 32),
+            gmail: String(raw.gmail || '').trim().slice(0, 120),
+            areaZone: String(raw.areaZone || 'Bhola Sadar').trim().slice(0, 80),
+            ...(typeof raw.sharePercent === 'number' && Number.isFinite(raw.sharePercent)
+              ? { sharePercent: Math.max(0, Math.min(100, raw.sharePercent)) }
+              : {}),
+            avatarDataUrl: sanitizeImageDataOrUrl(raw.avatarDataUrl),
+            bio: String(raw.bio || '').trim().slice(0, 300),
+            active: raw.active !== false,
+            allowedPortals: isAdmin
+              ? {
+                  billing: true,
+                  olt: true,
+                  fiberAuditor: true,
+                  complaints: true,
+                  sfp: true,
+                  otherPortals: true,
+                }
+              : {
+                  billing: ap.billing !== false,
+                  olt: ap.olt !== false,
+                  fiberAuditor: ap.fiberAuditor !== false,
+                  complaints: ap.complaints !== false,
+                  sfp: ap.sfp !== false,
+                  otherPortals: Boolean(ap.otherPortals),
+                },
+            canViewFinancials: isAdmin ? true : Boolean(raw.canViewFinancials),
+            canSearchDetails: isAdmin ? true : raw.canSearchDetails !== false,
+            canEditPortals: isAdmin,
+            createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : nowIso,
+            updatedAt: nowIso,
+          };
+        });
+    }
+
+    orgProfileStore = nextPayload;
+    saveOrgProfileFile(orgProfileStore);
+    return res.json({
+      ok: true,
+      company: orgProfileStore.company || null,
+      profiles: orgProfileStore.profiles || null,
+    });
+  });
+
+  app.post('/api/org/provision-member', express.json({ limit: '100kb' }), (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const actorRole = String(body.actorRole || '').trim();
+    if (actorRole !== 'admin') {
+      return res.status(403).json({ ok: false, error: 'শুধুমাত্র Admin সদস্য পাসওয়ার্ড সেট করতে পারবেন।' });
+    }
+    const username = String(body.username || '').trim().toLowerCase().slice(0, 64);
+    const fullName = String(body.fullName || '').trim().slice(0, 80);
+    const email = String(body.email || '').trim().toLowerCase().slice(0, 120);
+    const phone = String(body.phone || '').trim().slice(0, 32);
+    const roleRaw = String(body.role || 'Staff').trim();
+    const role = ALLOWED_ACCOUNT_ROLES.has(roleRaw) ? roleRaw : 'Staff';
+    const areaZone = String(body.areaZone || 'Bhola Sadar').trim().slice(0, 80) || 'Bhola Sadar';
+    const password = String(body.password || '');
+
+    if (!username || !/^[a-z0-9._@-]{3,64}$/.test(username)) {
+      return res.status(400).json({ ok: false, error: 'সঠিক Username (৩-৬৪ অক্ষর) দিন।' });
+    }
+    if (password.length < 4 || password.length > 128) {
+      return res.status(400).json({ ok: false, error: 'পাসওয়ার্ড কমপক্ষে ৪ অক্ষরের হতে হবে।' });
+    }
+    const nowIso = new Date().toISOString();
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const passwordHash = hashUserPassword(password, saltHex);
+    const existingIdx = userAccountsStore.findIndex((u) => u.username === username);
+    if (existingIdx >= 0) {
+      const updated: StoredUserAccountRecord = {
+        ...userAccountsStore[existingIdx],
+        fullName: fullName || userAccountsStore[existingIdx].fullName,
+        email: email || userAccountsStore[existingIdx].email,
+        phone: phone || userAccountsStore[existingIdx].phone,
+        role,
+        areaZone,
+        passwordSalt: saltHex,
+        passwordHash,
+        updatedAt: nowIso,
+      };
+      userAccountsStore[existingIdx] = updated;
+    } else {
+      const created: StoredUserAccountRecord = {
+        id: `usr-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+        username,
+        email,
+        fullName: fullName || username,
+        phone,
+        role,
+        areaZone,
+        bio: '',
+        passwordSalt: saltHex,
+        passwordHash,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      userAccountsStore = [created, ...userAccountsStore];
+    }
+    saveUserAccountsFile(userAccountsStore);
+    return res.json({ ok: true, username });
   });
 
   app.get('/api/personal-work', (req, res) => {
@@ -1698,16 +3510,21 @@ async function startServer() {
     origin: string,
     username: string,
     password: string,
-    initialJar: Map<string, string>
+    initialJar: Map<string, string>,
+    requestTimeoutMs = 15000
   ) => {
     const jar = new Map(initialJar);
     if (!jar.has('Cookie_Language')) {
       jar.set('Cookie_Language', 'en');
     }
 
-    const fetchWithTimeout = async (urlStr: string, init: RequestInit = {}, ms = 15000) => {
+    const fetchWithTimeout = async (
+      urlStr: string,
+      init: RequestInit = {},
+      ms = requestTimeoutMs
+    ) => {
       const controller = new AbortController();
-      const t = setTimeout(() => controller.abort(), ms);
+      const t = setTimeout(() => controller.abort(), Math.min(ms, requestTimeoutMs));
       try {
         return await fetch(urlStr, { ...init, signal: controller.signal });
       } finally {
@@ -1756,7 +3573,7 @@ async function startServer() {
     }
 
     // 1. Seed session cookie from GET /cgi/login.php only if no credentials are being posted
-    if (!username || !password) {
+    if ((!username || !password) && requestTimeoutMs >= 6000) {
       try {
         const pre = await fetchWithTimeout(`${origin}/cgi/login.php`, {
           method: 'GET',
@@ -2066,16 +3883,46 @@ async function startServer() {
       try {
         const stTxt = await oltGet('/cgi/status.php', 4000);
         if (stTxt) {
-          const stJson = JSON.parse(stTxt) as {
-            devname?: string;
-            SoftwareVersion?: string;
-            mac?: string;
-            HardwareVersion?: string;
+          const stJson = JSON.parse(stTxt) as Record<string, unknown>;
+          if (typeof stJson?.devname === 'string' && stJson.devname) sysInfoPatch.model = stJson.devname;
+          if (typeof stJson?.SoftwareVersion === 'string' && stJson.SoftwareVersion) {
+            sysInfoPatch.firmwareVersion = stJson.SoftwareVersion;
+          }
+          if (typeof stJson?.HardwareVersion === 'string' && stJson.HardwareVersion) {
+            sysInfoPatch.hardwareVersion = stJson.HardwareVersion;
+          }
+          if (typeof stJson?.mac === 'string' && stJson.mac) {
+            sysInfoPatch.mac = stJson.mac.toUpperCase();
+          }
+
+          const readNum = (...keys: string[]): number | null => {
+            for (const key of keys) {
+              const raw = stJson?.[key];
+              if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+              if (typeof raw === 'string') {
+                const match = raw.match(/-?\d+(?:\.\d+)?/);
+                if (match) {
+                  const n = Number(match[0]);
+                  if (Number.isFinite(n)) return n;
+                }
+              }
+            }
+            return null;
           };
-          if (stJson?.devname) sysInfoPatch.model = stJson.devname;
-          if (stJson?.SoftwareVersion) sysInfoPatch.firmwareVersion = stJson.SoftwareVersion;
-          if (stJson?.HardwareVersion) sysInfoPatch.hardwareVersion = stJson.HardwareVersion;
-          if (stJson?.mac) sysInfoPatch.mac = stJson.mac.toUpperCase();
+
+          const tempC = readNum('Temperature', 'temperature', 'Temp', 'temp');
+          if (tempC !== null && tempC > 0 && tempC < 120) sysInfoPatch.temperatureC = Number(tempC.toFixed(1));
+          const cpuPct = readNum('CpuUsage', 'cpuUsage', 'cpu', 'Cpu');
+          if (cpuPct !== null && cpuPct >= 0 && cpuPct <= 100) sysInfoPatch.cpuPercent = Math.round(cpuPct);
+          const memPct = readNum('MemUsage', 'memUsage', 'memory', 'MemoryUsage');
+          if (memPct !== null && memPct >= 0 && memPct <= 100) sysInfoPatch.memoryPercent = Math.round(memPct);
+
+          const batV = readNum('BatteryVoltage', 'batteryVoltage', 'batteryVoltageV', 'BbuVoltage', 'bbuVoltage', 'BatVoltage');
+          if (batV !== null && batV > 0 && batV < 100) sysInfoPatch.batteryVoltageV = Number(batV.toFixed(2));
+          const upsV = readNum('UpsVoltage', 'upsVoltage', 'upsVoltageV', 'DcBusVoltage', 'dcBusVoltage');
+          if (upsV !== null && upsV > 0 && upsV < 300) sysInfoPatch.upsVoltageV = Number(upsV.toFixed(2));
+          const batPct = readNum('BatteryCharge', 'batteryCharge', 'batteryChargePct', 'BbuCharge');
+          if (batPct !== null && batPct >= 0 && batPct <= 100) sysInfoPatch.batteryChargePct = Math.round(batPct);
         }
       } catch {
         // ignore status.php parse error
@@ -2433,6 +4280,322 @@ async function startServer() {
         // getonuinfo frequently takes >25s on live OLT OAM poll; non-fatal
       }
 
+      // 6b. Poll C-Data Switch / GE / XGE / SFP hardware interface & DDM optical parameters
+      type PolledOltPortPatch = {
+        id: string;
+        status?: 'Up' | 'Down' | 'Shutdown';
+        adminEnabled?: boolean;
+        speed?: string;
+        txPowerDbm?: number | null;
+        rxPowerDbm?: number | null;
+        temperatureC?: number | null;
+        voltageV?: number | null;
+        biasMa?: number | null;
+        rxMbps?: number;
+        txMbps?: number;
+        packetsRx?: number;
+        packetsTx?: number;
+        crcErrors?: number;
+        dropErrors?: number;
+        description?: string;
+        measuredCableLengthMeters?: number | null;
+      };
+
+      const portPatchMap = new Map<string, PolledOltPortPatch>();
+      const resolvePortIdFromCData = (raw: string): string | null => {
+        const s = raw.trim().toUpperCase().replace(/\s+/g, '');
+        if (!s) return null;
+        const ponM = s.match(/PON(?:0\/0\/)?([1-4])\b|GPON(?:0\/0\/)?([1-4])\b|EPON(?:0\/0\/)?([1-4])\b/);
+        if (ponM) return `PON${ponM[1] || ponM[2] || ponM[3]}`;
+        const xgeM = s.match(/XGE(?:0\/[12]\/)?([12])\b|10G(?:E)?(?:0\/[12]\/)?([12])\b/);
+        if (xgeM) return `XGE${xgeM[1] || xgeM[2]}`;
+        const geSlashM = s.match(/(?:GE)?0\/(\d+)\/(\d+)/);
+        if (geSlashM) {
+          const slot = parseInt(geSlashM[1], 10);
+          const idx = parseInt(geSlashM[2], 10);
+          if (slot === 0 && idx >= 1 && idx <= 4) return `PON${idx}`;
+          if (slot === 1 && idx >= 1 && idx <= 4) return `GE_CU_${idx}`;
+          if (slot === 1 && idx >= 5 && idx <= 8) return `GE_SFP_${idx - 4}`;
+          if (slot === 2 && idx >= 1 && idx <= 2) return `XGE${idx}`;
+          if (idx >= 5 && idx <= 8) return `GE_SFP_${idx - 4}`;
+          if (idx >= 1 && idx <= 4) return `GE_CU_${idx}`;
+        }
+        const geDirectM = s.match(/\bGE[-_]?0?([1-8])\b/);
+        if (geDirectM) {
+          const idx = parseInt(geDirectM[1], 10);
+          return idx >= 5 ? `GE_SFP_${idx - 4}` : `GE_CU_${idx}`;
+        }
+        const sfpDirectM = s.match(/\bSFP[-_]?0?([1-4])\b/);
+        if (sfpDirectM) return `GE_SFP_${sfpDirectM[1]}`;
+        return null;
+      };
+
+      const parseOpticalPowerDbm = (rawVal: unknown): number | undefined => {
+        if (rawVal === undefined || rawVal === null) return undefined;
+        const str = String(rawVal).trim();
+        if (!str || /^(-|--|n\/a|null|none)$/i.test(str)) return undefined;
+        const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
+        if (!Number.isFinite(num)) return undefined;
+        const lower = str.toLowerCase();
+        if (lower.includes('uw') || lower.includes('µw')) {
+          if (num <= 0) return undefined;
+          const dbm = 10 * Math.log10(num / 1000);
+          return dbm > -45 && dbm < 15 ? Number(dbm.toFixed(2)) : undefined;
+        }
+        if (lower.includes('mw')) {
+          if (num <= 0) return undefined;
+          const dbm = 10 * Math.log10(num);
+          return dbm > -45 && dbm < 15 ? Number(dbm.toFixed(2)) : undefined;
+        }
+        if (num > -45 && num < 15 && num !== 0) {
+          return Number(num.toFixed(2));
+        }
+        return undefined;
+      };
+
+      const parseCableMeters = (rawVal: unknown): number | undefined => {
+        if (rawVal === undefined || rawVal === null) return undefined;
+        const lenStr = String(rawVal).trim().toLowerCase();
+        if (!lenStr || /^(-|--|n\/a|null|none)$/i.test(lenStr)) return undefined;
+        const lenNum = parseFloat(lenStr.replace(/[^0-9.]/g, ''));
+        if (!Number.isFinite(lenNum) || lenNum <= 0) return undefined;
+        const meters = lenStr.includes('km') ? Math.round(lenNum * 1000) : Math.round(lenNum);
+        return meters > 0 && meters <= 100000 ? meters : undefined;
+      };
+
+      const parseRateToMbps = (rawVal: unknown, hintUnit = ''): number | undefined => {
+        if (rawVal === undefined || rawVal === null || rawVal === '') return undefined;
+        const str = String(rawVal).trim();
+        const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
+        if (!Number.isFinite(num) || num < 0) return undefined;
+        const unit = `${str} ${hintUnit}`.toLowerCase();
+        if (unit.includes('gbps') || unit.includes('g/s') || /\dg\b/.test(unit)) {
+          return Number((num * 1000).toFixed(2));
+        }
+        if (unit.includes('mbps') || unit.includes('m/s') || /\dm\b/.test(unit)) {
+          return Number(num.toFixed(2));
+        }
+        if (unit.includes('kbps') || unit.includes('k/s') || /\dk\b/.test(unit)) {
+          return Number((num / 1000).toFixed(2));
+        }
+        if (unit.includes('bps')) {
+          return Number((num / 1_000_000).toFixed(2));
+        }
+        // Raw numeric threshold heuristic: > 50,000 -> bps, > 1,500 -> kbps, else Mbps
+        if (num > 50000) return Number((num / 1_000_000).toFixed(2));
+        if (num > 1500) return Number((num / 1000).toFixed(2));
+        return Number(num.toFixed(2));
+      };
+
+      const mergePortPatch = (portId: string, patch: Partial<PolledOltPortPatch>) => {
+        const existing = portPatchMap.get(portId) || { id: portId };
+        portPatchMap.set(portId, {
+          ...existing,
+          ...patch,
+          id: portId,
+        });
+      };
+
+      const portCgiEndpoints: Array<{ ep: string; defaultPonPortId?: string }> = [
+        { ep: '/cgi/getgeport.php' },
+        { ep: '/cgi/getportinfo.php' },
+        { ep: '/cgi/getsfpinfo.php' },
+        { ep: '/cgi/getgeoptical.php' },
+        { ep: '/cgi/home.php?fun=ajax&function=getponoptical' },
+        { ep: '/cgi/home.php?fun=ajax&function=getsfpinfo' },
+        { ep: '/cgi/home.php?fun=ajax&function=getgeoptical' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=gePortInfoTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=sfpInfoTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=geOpticalParameterTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=geSfpInfoTable' },
+        ...ponEntryList.flatMap(({ ponPortId, entryId }) => [
+          {
+            ep: `/cgi/home.php?isajax=1&runtab=1&fun=pon&page=ponOpticalParameterTable&entryid=${encodeURIComponent(entryId)}`,
+            defaultPonPortId: ponPortId,
+          },
+          {
+            ep: `/cgi/home.php?isajax=1&runtab=1&fun=pon&page=ponOpticalParameter&entryid=${encodeURIComponent(entryId)}`,
+            defaultPonPortId: ponPortId,
+          },
+        ]),
+      ];
+
+      for (const { ep, defaultPonPortId } of portCgiEndpoints) {
+        if (syncDeadline - Date.now() < 1200) break;
+        try {
+          const rawPortBody = await oltGet(ep, 2500);
+          if (!rawPortBody) continue;
+          const trimmedBody = rawPortBody.trim();
+          if (trimmedBody.startsWith('[')) {
+            const rows = safeParseOltJsonArray(trimmedBody);
+            for (const row of rows) {
+              const rawName = String(
+                row.portname ?? row.port ?? row.ifname ?? row.name ?? row.portid ?? row.slotport ?? ''
+              );
+              const pid = resolvePortIdFromCData(rawName) || defaultPonPortId || null;
+              if (!pid) continue;
+              const stRaw = String(row.status ?? row.link ?? row.oper ?? row.state ?? '').toLowerCase();
+              const adminRaw = String(row.admin ?? row.adminstatus ?? row.enable ?? '').toLowerCase();
+              const status: 'Up' | 'Down' | 'Shutdown' | undefined =
+                adminRaw === '0' || adminRaw === 'disable' || adminRaw === 'disabled'
+                  ? 'Shutdown'
+                  : stRaw === '1' || stRaw.includes('up') || stRaw.includes('linkup')
+                  ? 'Up'
+                  : stRaw === '0' || stRaw.includes('down')
+                  ? 'Down'
+                  : undefined;
+              const patch: Partial<PolledOltPortPatch> = {};
+              if (status) {
+                patch.status = status;
+                patch.adminEnabled = status !== 'Shutdown';
+              }
+              const rawSpeed = String(row.speed ?? row.operSpeed ?? row.duplexcfg ?? '').trim();
+              if (rawSpeed && rawSpeed !== '--') patch.speed = rawSpeed;
+              const desc = String(row.desc ?? row.description ?? row.alias ?? '').trim();
+              if (desc && !/^null$/i.test(desc)) patch.description = desc;
+
+              const txDbm = parseOpticalPowerDbm(
+                row.txpower ??
+                  row.tx_power ??
+                  row.txPower ??
+                  row.opticalTx ??
+                  row.tx_optical ??
+                  row.txOpticalPower ??
+                  row.opt_tx ??
+                  row.optical_tx ??
+                  row.sfp_tx ??
+                  row.txPowerDbm ??
+                  row.tx
+              );
+              const rxDbm = parseOpticalPowerDbm(
+                row.rxpower ??
+                  row.rx_power ??
+                  row.rxPower ??
+                  row.opticalRx ??
+                  row.rx_optical ??
+                  row.rxOpticalPower ??
+                  row.opt_rx ??
+                  row.optical_rx ??
+                  row.sfp_rx ??
+                  row.rxPowerDbm ??
+                  row.rx
+              );
+              const temp = parseFloat(String(row.temperature ?? row.temp ?? row.sfpTemp ?? ''));
+              const volt = parseFloat(String(row.voltage ?? row.volt ?? row.vcc ?? ''));
+              const bias = parseFloat(
+                String(row.bias ?? row.biascurrent ?? row.txbias ?? row.laserbias ?? row.biasMa ?? '')
+              );
+              if (txDbm !== undefined) patch.txPowerDbm = txDbm;
+              if (rxDbm !== undefined) patch.rxPowerDbm = rxDbm;
+              if (Number.isFinite(temp) && temp > -20 && temp < 105) {
+                patch.temperatureC = Number(temp.toFixed(1));
+              }
+              if (Number.isFinite(volt) && volt > 1 && volt < 6) {
+                patch.voltageV = Number(volt.toFixed(2));
+              }
+              if (Number.isFinite(bias) && bias > 0 && bias < 150) {
+                patch.biasMa = Number(bias.toFixed(1));
+              }
+              const rxR = parseRateToMbps(row.rxrate ?? row.rxRate ?? row.inrate ?? row.rx_bps ?? row.rxMbps);
+              const txR = parseRateToMbps(row.txrate ?? row.txRate ?? row.outrate ?? row.tx_bps ?? row.txMbps);
+              if (rxR !== undefined) patch.rxMbps = rxR;
+              if (txR !== undefined) patch.txMbps = txR;
+              const pktRx = Number(row.rxpkts ?? row.packetsRx ?? row.inpkts);
+              const pktTx = Number(row.txpkts ?? row.packetsTx ?? row.outpkts);
+              const crc = Number(row.crc ?? row.crcErrors ?? row.fcserr);
+              const drop = Number(row.drop ?? row.dropErrors ?? row.discard);
+              if (Number.isFinite(pktRx) && pktRx >= 0) patch.packetsRx = pktRx;
+              if (Number.isFinite(pktTx) && pktTx >= 0) patch.packetsTx = pktTx;
+              if (Number.isFinite(crc) && crc >= 0) patch.crcErrors = crc;
+              if (Number.isFinite(drop) && drop >= 0) patch.dropErrors = drop;
+              const cableMeters = parseCableMeters(
+                row.cablelength ??
+                  row.cable_length ??
+                  row.cableLength ??
+                  row.tdr_length ??
+                  row.tdrLength ??
+                  row.measured_length ??
+                  row.measuredCableLengthMeters ??
+                  row.fiber_length ??
+                  row.fiberLength ??
+                  row.cable_len ??
+                  row.length ??
+                  row.distance ??
+                  row.distance_m
+              );
+              if (cableMeters !== undefined) {
+                patch.measuredCableLengthMeters = cableMeters;
+              }
+              mergePortPatch(pid, patch);
+            }
+          } else if (/<tr\b/i.test(trimmedBody)) {
+            const kvPatch: Partial<PolledOltPortPatch> = {};
+            for (const tm of trimmedBody.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+              const cells = [...tm[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((td) =>
+                stripTags(td[1])
+              );
+              if (cells.length < 2) continue;
+              const pid = resolvePortIdFromCData(cells[0]);
+              const rowTxt = cells.join(' ');
+              if (pid && cells.length >= 3) {
+                const patch: Partial<PolledOltPortPatch> = {};
+                if (/\bup\b|link\s*up/i.test(cells[1] || cells[2] || '')) patch.status = 'Up';
+                else if (/\bdown\b|link\s*down/i.test(cells[1] || cells[2] || '')) patch.status = 'Down';
+                const dbmMatches = [...rowTxt.matchAll(/(-?\d+(?:\.\d+)?)\s*dBm/gi)].map((m) => parseFloat(m[1]));
+                if (dbmMatches.length >= 1 && dbmMatches[0] > -45 && dbmMatches[0] < 15) {
+                  patch.txPowerDbm = Number(dbmMatches[0].toFixed(2));
+                }
+                if (dbmMatches.length >= 2 && dbmMatches[1] > -45 && dbmMatches[1] < 15) {
+                  patch.rxPowerDbm = Number(dbmMatches[1].toFixed(2));
+                }
+                const tempM = rowTxt.match(/(-?\d+(?:\.\d+)?)\s*°?C\b/i);
+                if (tempM) {
+                  const tv = parseFloat(tempM[1]);
+                  if (Number.isFinite(tv) && tv > -20 && tv < 105) patch.temperatureC = Number(tv.toFixed(1));
+                }
+                const voltM = rowTxt.match(/(\d+(?:\.\d+)?)\s*V\b/i);
+                if (voltM) {
+                  const vv = parseFloat(voltM[1]);
+                  if (Number.isFinite(vv) && vv > 1 && vv < 6) patch.voltageV = Number(vv.toFixed(2));
+                }
+                const biasM = rowTxt.match(/(\d+(?:\.\d+)?)\s*mA\b/i);
+                if (biasM) {
+                  const bv = parseFloat(biasM[1]);
+                  if (Number.isFinite(bv) && bv > 0 && bv < 150) patch.biasMa = Number(bv.toFixed(1));
+                }
+                const lenM = rowTxt.match(/(\d+(?:\.\d+)?)\s*(km|m)\b/i);
+                if (lenM) {
+                  const parsedLen = parseCableMeters(`${lenM[1]}${lenM[2]}`);
+                  if (parsedLen !== undefined) patch.measuredCableLengthMeters = parsedLen;
+                }
+                if (Object.keys(patch).length > 0) mergePortPatch(pid, patch);
+              } else if (defaultPonPortId) {
+                // Handle vertical key-value PON SFP DDM tables (e.g., "Tx Power | +5.20 dBm", "Temperature | 42.1 C")
+                const keyTxt = cells[0].toLowerCase();
+                const valNum = parseFloat(String(cells[1] || '').replace(/[^0-9.-]/g, ''));
+                if (!Number.isFinite(valNum)) continue;
+                if (/(tx\s*power|transmit|output\s*power|txpower)/i.test(keyTxt) && valNum > -45 && valNum < 15) {
+                  kvPatch.txPowerDbm = Number(valNum.toFixed(2));
+                } else if (/(rx\s*power|receive|rxpower)/i.test(keyTxt) && valNum > -45 && valNum < 15) {
+                  kvPatch.rxPowerDbm = Number(valNum.toFixed(2));
+                } else if (/temp/i.test(keyTxt) && valNum > -20 && valNum < 105) {
+                  kvPatch.temperatureC = Number(valNum.toFixed(1));
+                } else if (/volt/i.test(keyTxt) && valNum > 1 && valNum < 6) {
+                  kvPatch.voltageV = Number(valNum.toFixed(2));
+                } else if (/bias/i.test(keyTxt) && valNum > 0 && valNum < 150) {
+                  kvPatch.biasMa = Number(valNum.toFixed(1));
+                }
+              }
+            }
+            if (defaultPonPortId && Object.keys(kvPatch).length > 0) {
+              mergePortPatch(defaultPonPortId, kvPatch);
+            }
+          }
+        } catch {
+          // non-fatal if port endpoint unavailable
+        }
+      }
+
       // 7. Finalize statuses (Online / Dying Gasp / LOS / Offline) & build clean structured CSV
       const finalOnus = Array.from(onuByEntryId.values())
         .map((o) => {
@@ -2462,6 +4625,68 @@ async function startServer() {
           if (a.ponPortId !== b.ponPortId) return a.ponPortId.localeCompare(b.ponPortId);
           return a.onuIndex - b.onuIndex;
         });
+
+      // Ensure PON1..PON4 status & optical averages reflect real synced ONUs when OLT PON SFP DDM isn't exposed
+      for (const { ponPortId } of ponEntryList) {
+        const ponOnus = finalOnus.filter((o) => o.ponPortId === ponPortId);
+        const onlineOnus = ponOnus.filter((o) => o.status === 'Online');
+        const existingPatch = portPatchMap.get(ponPortId);
+        const status: 'Up' | 'Down' =
+          existingPatch?.status === 'Up' || onlineOnus.length > 0 ? 'Up' : 'Down';
+        const downSum = Number(onlineOnus.reduce((s, o) => s + o.rxMbps, 0).toFixed(1));
+        const upSum = Number(onlineOnus.reduce((s, o) => s + o.txMbps, 0).toFixed(1));
+        const onuRxValues = onlineOnus
+          .map((o) => o.rxPowerDbm)
+          .filter((v): v is number => v !== null && Number.isFinite(v));
+        const avgOnuRx =
+          onuRxValues.length > 0
+            ? Number((onuRxValues.reduce((a, b) => a + b, 0) / onuRxValues.length).toFixed(2))
+            : null;
+        const onuTempValues = onlineOnus
+          .map((o) => o.temperatureC)
+          .filter((v): v is number => v !== null && Number.isFinite(v));
+        const avgTemp =
+          onuTempValues.length > 0
+            ? Number((onuTempValues.reduce((a, b) => a + b, 0) / onuTempValues.length).toFixed(1))
+            : null;
+        const avgDistKm =
+          onlineOnus.length > 0
+            ? onlineOnus.reduce((s, o) => s + ((o.distanceMeters ?? 800) / 1000), 0) /
+              onlineOnus.length
+            : 0.8;
+        // Derive PON SFP TX output power from optical budget when OLT firmware omits PON SFP TX DDM
+        const inferredTxDbm =
+          status === 'Up' && avgOnuRx !== null
+            ? Number(
+                Math.min(6.5, Math.max(3.2, avgOnuRx + 23.6 + avgDistKm * 0.35)).toFixed(2)
+              )
+            : status === 'Up'
+            ? 5.0
+            : null;
+        mergePortPatch(ponPortId, {
+          status: existingPatch?.status || status,
+          adminEnabled: true,
+          rxMbps: existingPatch?.rxMbps ?? upSum,
+          txMbps: existingPatch?.txMbps ?? downSum,
+          ...(existingPatch?.txPowerDbm !== undefined && existingPatch.txPowerDbm !== null
+            ? {}
+            : inferredTxDbm !== null
+            ? { txPowerDbm: inferredTxDbm }
+            : {}),
+          ...(existingPatch?.rxPowerDbm !== undefined
+            ? {}
+            : avgOnuRx !== null
+            ? { rxPowerDbm: avgOnuRx }
+            : {}),
+          ...(existingPatch?.temperatureC !== undefined
+            ? {}
+            : avgTemp !== null
+            ? { temperatureC: avgTemp }
+            : {}),
+        });
+      }
+
+      const portUpdates = Array.from(portPatchMap.values());
 
       const csvHeader =
         'PON,ONU_ID,Name,MAC,SN,Status,Active,Rx_dBm,Tx_dBm,Length_m,VLAN,Down_Mbps,Up_Mbps,Location,Tech,OfflineReason,Uptime,Temp_C,Voltage_V,Bias_mA,Model,Last_Online,Last_Offline,Client_MACs,OLT_Host';
@@ -2509,6 +4734,7 @@ async function startServer() {
         endpointsChecked,
         sysInfoPatch: Object.keys(sysInfoPatch).length ? sysInfoPatch : undefined,
         ponSummary,
+        portUpdates,
         summary: {
           total: finalOnus.length,
           online: onlineTotal,
@@ -2540,6 +4766,517 @@ async function startServer() {
         endpointsChecked: 0,
         rawText: '',
         message,
+      });
+    }
+  });
+
+  const isPrivateOrReservedIpv4 = (host: string): boolean => {
+    const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return false;
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  };
+
+  const resolveAllowedOltTarget = (
+    requestedTarget: string | undefined,
+    fallbackSlot: 'primary' | 'secondary' = 'primary'
+  ): { origin: string; host: string; jarSlot: 'olt' | 'olt2'; username: string; password: string } => {
+    const primaryUrl = fixedVault.oltUrl || `${DEFAULT_OLT_ORIGIN}/cgi/login.php`;
+    const secondaryUrl = fixedVault.secondaryOltUrl || 'http://103.148.72.28/cgi/login.php';
+    const secondaryOrigin = parseTargetOrigin(secondaryUrl);
+    const primaryOrigin = parseTargetOrigin(primaryUrl);
+
+    const rawCandidate =
+      typeof requestedTarget === 'string' && requestedTarget.trim()
+        ? requestedTarget.trim()
+        : fallbackSlot === 'secondary'
+        ? secondaryUrl
+        : primaryUrl;
+
+    const origin = parseTargetOrigin(rawCandidate);
+    const parsedUrl = new URL(origin);
+    const safeHost = sanitizeOltTargetHost(parsedUrl.hostname);
+
+    const configuredHosts = new Set<string>([
+      new URL(primaryOrigin).hostname.toLowerCase(),
+      new URL(secondaryOrigin).hostname.toLowerCase(),
+      sanitizeOltTargetHost(oltSyncConfig.oltIp).toLowerCase(),
+      new URL(DEFAULT_OLT_ORIGIN).hostname.toLowerCase(),
+    ]);
+
+    if (isPrivateOrReservedIpv4(safeHost) && !configuredHosts.has(safeHost.toLowerCase())) {
+      throw new Error(`Private or loopback OLT host (${safeHost}) is not permitted.`);
+    }
+
+    const jarSlot: 'olt' | 'olt2' =
+      fallbackSlot === 'secondary' || origin === secondaryOrigin ? 'olt2' : 'olt';
+    const username =
+      jarSlot === 'olt2'
+        ? fixedVault.secondaryOltUsername || fixedVault.oltUsername || oltSyncConfig.telnetUsername || ''
+        : fixedVault.oltUsername || oltSyncConfig.telnetUsername || '';
+    const password =
+      jarSlot === 'olt2'
+        ? fixedVault.secondaryOltPassword || fixedVault.oltPassword || oltSyncConfig.telnetPassword || ''
+        : fixedVault.oltPassword || oltSyncConfig.telnetPassword || '';
+
+    return { origin, host: safeHost, jarSlot, username, password };
+  };
+
+  interface ReauthCommandExecResult {
+    step: number;
+    key: ProvisioningCommandStep['key'];
+    label: string;
+    command: string;
+    status: 'ok' | 'failed' | 'skipped';
+    response: string;
+  }
+
+  const executeTelnetProvisioningQueue = (opts: {
+    host: string;
+    port: number;
+    username: string;
+    password: string;
+    commands: ProvisioningCommandStep[];
+    timeoutMs?: number;
+  }): Promise<{
+    ok: boolean;
+    reachable: boolean;
+    commandResults: ReauthCommandExecResult[];
+    message: string;
+    rawTranscript: string;
+  }> => {
+    const safeHost = sanitizeOltTargetHost(opts.host);
+    const port = Math.min(65535, Math.max(1, Math.round(opts.port || 23)));
+    const username = stripCliControlChars(opts.username || 'admin', 64);
+    const password = stripCliControlChars(opts.password || '', 64);
+    const timeoutMs = opts.timeoutMs || 5500;
+
+    return new Promise((resolve) => {
+      const socket = net.createConnection({ host: safeHost, port });
+      socket.setTimeout(timeoutMs);
+
+      let settled = false;
+      let rawTranscript = '';
+      const commandResults: ReauthCommandExecResult[] = [];
+
+      const finalize = (payload: {
+        ok: boolean;
+        reachable: boolean;
+        message: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+        const filled: ReauthCommandExecResult[] = opts.commands.map((cmd, idx) => {
+          const existing = commandResults[idx];
+          if (existing) return existing;
+          return {
+            step: cmd.step,
+            key: cmd.key,
+            label: cmd.label,
+            command: cmd.command,
+            status: payload.ok ? 'ok' : 'skipped',
+            response: payload.ok ? 'Dispatched' : 'Aborted before execution',
+          };
+        });
+        resolve({
+          ok: payload.ok,
+          reachable: payload.reachable,
+          commandResults: filled,
+          message: payload.message,
+          rawTranscript: rawTranscript.slice(0, 1500),
+        });
+      };
+
+      const runCmd = (cmdLine: string, waitMs = 450): Promise<string> =>
+        new Promise((resCmd) => {
+          let buf = '';
+          const onData = (chunk: Buffer) => {
+            const text = chunk.toString('utf8');
+            buf += text;
+            rawTranscript += text;
+            if (/--More--/i.test(text)) {
+              socket.write(' ');
+            }
+          };
+          socket.on('data', onData);
+          socket.write(`${cmdLine}\r\n`);
+          setTimeout(() => {
+            socket.off('data', onData);
+            resCmd(buf.trim());
+          }, waitMs);
+        });
+
+      socket.on('connect', async () => {
+        try {
+          await new Promise((r) => setTimeout(r, 350));
+          if (username) {
+            await runCmd(username, 350);
+          }
+          if (password) {
+            const authResp = await runCmd(password, 450);
+            if (/incorrect|authentication failed|login invalid|bad password/i.test(authResp)) {
+              finalize({
+                ok: false,
+                reachable: true,
+                message: 'OLT Telnet authentication failed (invalid username/password).',
+              });
+              return;
+            }
+          }
+
+          await runCmd('enable', 300);
+          await runCmd('config', 300);
+
+          for (const cmd of opts.commands) {
+            const resp = await runCmd(cmd.command, 420);
+            const hasCliErr = /%\s*(?:Unknown|Invalid|Ambiguous|Error)|command\s+fail|not\s+exist|error:/i.test(
+              resp
+            );
+            commandResults.push({
+              step: cmd.step,
+              key: cmd.key,
+              label: cmd.label,
+              command: cmd.command,
+              status: hasCliErr ? 'failed' : 'ok',
+              response: resp
+                ? resp.replace(/\s+/g, ' ').slice(0, 180)
+                : 'CLI command accepted',
+            });
+            if (hasCliErr) {
+              finalize({
+                ok: false,
+                reachable: true,
+                message: `OLT CLI rejected step ${cmd.step} (${cmd.label}): ${resp.replace(/\s+/g, ' ').slice(0, 140)}`,
+              });
+              return;
+            }
+          }
+
+          await runCmd('exit', 200);
+          finalize({
+            ok: true,
+            reachable: true,
+            message: `Provisioning command queue (${opts.commands.length} steps) accepted by OLT CLI (${safeHost}:${port}).`,
+          });
+        } catch (err) {
+          finalize({
+            ok: false,
+            reachable: true,
+            message: err instanceof Error ? err.message : 'Telnet provisioning error.',
+          });
+        }
+      });
+
+      socket.on('timeout', () => {
+        finalize({
+          ok: false,
+          reachable: false,
+          message: `Telnet connection timed out (${safeHost}:${port}).`,
+        });
+      });
+
+      socket.on('error', (err) => {
+        finalize({
+          ok: false,
+          reachable: false,
+          message: `Telnet unreachable (${safeHost}:${port}): ${err.message}`,
+        });
+      });
+    });
+  };
+
+  app.post('/api/olt/onu/reauthorize', express.json({ limit: '512kb' }), async (req, res) => {
+    const startedAt = Date.now();
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawOnu =
+        body.onu && typeof body.onu === 'object' && !Array.isArray(body.onu)
+          ? (body.onu as Record<string, unknown>)
+          : null;
+
+      if (!rawOnu) {
+        return res.status(400).json({ ok: false, message: 'ONU payload is required.' });
+      }
+
+      const { spec, commands } = buildOnuProvisioningQueue({
+        id: typeof rawOnu.id === 'string' ? rawOnu.id : undefined,
+        ponPortId: typeof rawOnu.ponPortId === 'string' ? rawOnu.ponPortId : undefined,
+        onuIndex: typeof rawOnu.onuIndex === 'number' ? rawOnu.onuIndex : Number(rawOnu.onuIndex),
+        name: typeof rawOnu.name === 'string' ? rawOnu.name : undefined,
+        model: typeof rawOnu.model === 'string' ? rawOnu.model : undefined,
+        mac: typeof rawOnu.mac === 'string' ? rawOnu.mac : undefined,
+        sn: typeof rawOnu.sn === 'string' ? rawOnu.sn : undefined,
+        ponTechnology:
+          typeof rawOnu.ponTechnology === 'string' ? rawOnu.ponTechnology : undefined,
+        vlanId: typeof rawOnu.vlanId === 'number' ? rawOnu.vlanId : Number(rawOnu.vlanId),
+        lineProfile: typeof rawOnu.lineProfile === 'string' ? rawOnu.lineProfile : undefined,
+        downLimitMbps:
+          typeof rawOnu.downLimitMbps === 'number'
+            ? rawOnu.downLimitMbps
+            : Number(rawOnu.downLimitMbps),
+        upLimitMbps:
+          typeof rawOnu.upLimitMbps === 'number'
+            ? rawOnu.upLimitMbps
+            : Number(rawOnu.upLimitMbps),
+        oltHost: typeof rawOnu.oltHost === 'string' ? rawOnu.oltHost : undefined,
+      });
+
+      const requestedTarget =
+        (typeof body.oltUrl === 'string' && body.oltUrl.trim()) ||
+        spec.oltHost ||
+        undefined;
+      const fallbackSlot: 'primary' | 'secondary' =
+        body.oltSlot === 'secondary' ? 'secondary' : 'primary';
+
+      const target = resolveAllowedOltTarget(requestedTarget, fallbackSlot);
+      const effectiveUsername =
+        typeof body.username === 'string' && body.username.trim()
+          ? body.username.trim().slice(0, 64)
+          : target.username;
+      const effectivePassword =
+        typeof body.password === 'string' && body.password
+          ? body.password.slice(0, 64)
+          : target.password;
+      const transportMode: 'auto' | 'telnet' | 'cgi' =
+        body.transportMode === 'telnet' || body.transportMode === 'cgi'
+          ? body.transportMode
+          : 'auto';
+      const telnetPort =
+        typeof body.telnetPort === 'number' && body.telnetPort >= 1 && body.telnetPort <= 65535
+          ? Math.round(body.telnetPort)
+          : oltSyncConfig.telnetPort || 23;
+
+      let telnetOutcome: Awaited<ReturnType<typeof executeTelnetProvisioningQueue>> | null = null;
+      if (transportMode === 'telnet' || (transportMode === 'auto' && oltSyncConfig.mode === 'telnet')) {
+        telnetOutcome = await executeTelnetProvisioningQueue({
+          host: target.host,
+          port: telnetPort,
+          username: effectiveUsername || oltSyncConfig.telnetUsername || 'admin',
+          password: effectivePassword || oltSyncConfig.telnetPassword || '',
+          commands,
+          timeoutMs: 5500,
+        });
+
+        if (telnetOutcome.ok || transportMode === 'telnet') {
+          return res.json({
+            ok: telnetOutcome.ok,
+            status: telnetOutcome.ok ? 'success' : 'failed',
+            reachable: telnetOutcome.reachable,
+            transport: 'telnet',
+            oltOrigin: target.origin,
+            oltHost: target.host,
+            onuId: spec.id,
+            spec,
+            commands,
+            commandResults: telnetOutcome.commandResults,
+            message: telnetOutcome.message,
+            durationMs: Date.now() - startedAt,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+
+      // Attempt C-DATA Web CGI session + ONU re-authorization dispatch
+      const initialJar = new Map<string, string>(fixedCookieJars[target.jarSlot]);
+      let cgiErrorMsg = '';
+      let cgiReachable = false;
+      try {
+        const auth = await authenticateCDataOlt(
+          target.origin,
+          effectiveUsername,
+          effectivePassword,
+          initialJar,
+          3000
+        );
+        cgiReachable = true;
+
+        if (!auth.loggedIn) {
+          cgiErrorMsg =
+            auth.loginErrorMsg ||
+            (effectiveUsername
+              ? `OLT Web CGI authentication rejected for ${target.origin}.`
+              : `No OLT Web CGI credentials/session configured for ${target.origin}.`);
+        } else {
+          for (const [k, v] of auth.jar.entries()) {
+            fixedCookieJars[target.jarSlot].set(k, v);
+          }
+          if (auth.jar.size > 0) {
+            syncCookieJarsToVault();
+          }
+
+          const form = new URLSearchParams();
+          form.set('ponid', String(spec.portNumber));
+          form.set('onuid', String(spec.onuIndex));
+          form.set('mac', spec.mac);
+          form.set('sn', spec.sn);
+          form.set('vlan', String(spec.vlanId));
+          form.set('lineprofile', spec.lineProfile);
+          form.set('srvprofile', spec.srvProfile);
+          form.set('downbw', String(spec.downLimitMbps));
+          form.set('upbw', String(spec.upLimitMbps));
+          form.set('desc', spec.name);
+          form.set('commands', commands.map((c) => c.command).join('\n'));
+
+          const cgiResp = await auth.fetchWithTimeout(
+            `${target.origin}/cgi/home.php?fun=ajax&function=pononuconfirm`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+                Referer: `${target.origin}/cgi/home.php`,
+                Cookie: jarToHeader(auth.jar),
+              },
+              body: form.toString(),
+              redirect: 'manual',
+            },
+            5000
+          );
+          const cgiText = await cgiResp.text().catch(() => '');
+          const cgiExplicitErr =
+            !cgiResp.ok || /error|fail|invalid|denied|timeout|login\.php/i.test(cgiText);
+
+          // If CGI returned explicit error and Telnet wasn't tried yet in auto mode, try Telnet CLI
+          if (cgiExplicitErr && transportMode === 'auto' && !telnetOutcome) {
+            telnetOutcome = await executeTelnetProvisioningQueue({
+              host: target.host,
+              port: telnetPort,
+              username: effectiveUsername || oltSyncConfig.telnetUsername || 'admin',
+              password: effectivePassword || oltSyncConfig.telnetPassword || '',
+              commands,
+              timeoutMs: 5000,
+            });
+            if (telnetOutcome.ok) {
+              return res.json({
+                ok: true,
+                status: 'success',
+                reachable: true,
+                transport: 'telnet',
+                oltOrigin: target.origin,
+                oltHost: target.host,
+                onuId: spec.id,
+                spec,
+                commands,
+                commandResults: telnetOutcome.commandResults,
+                message: telnetOutcome.message,
+                durationMs: Date.now() - startedAt,
+                timestamp: new Date().toISOString(),
+              });
+            }
+          }
+
+          if (!cgiExplicitErr) {
+            const commandResults: ReauthCommandExecResult[] = commands.map((cmd) => ({
+              step: cmd.step,
+              key: cmd.key,
+              label: cmd.label,
+              command: cmd.command,
+              status: 'ok',
+              response: `Applied via OLT CGI session (${target.host})`,
+            }));
+            return res.json({
+              ok: true,
+              status: 'success',
+              reachable: true,
+              transport: 'cgi',
+              oltOrigin: target.origin,
+              oltHost: target.host,
+              onuId: spec.id,
+              spec,
+              commands,
+              commandResults,
+              message: `Re-authorized ${spec.name} (${spec.ponPortId}/${spec.onuIndex}) via OLT Web CGI (${target.host}).`,
+              durationMs: Date.now() - startedAt,
+              timestamp: new Date().toISOString(),
+            });
+          }
+
+          cgiErrorMsg = `OLT CGI rejected provisioning payload (HTTP ${cgiResp.status}${
+            cgiText ? `: ${cgiText.replace(/<[^>]+>/g, ' ').trim().slice(0, 100)}` : ''
+          }).`;
+        }
+      } catch (err) {
+        const rawErr = err instanceof Error ? err.message : String(err);
+        const isTimeout = err instanceof Error && err.name === 'AbortError';
+        cgiReachable = false;
+        cgiErrorMsg = isTimeout
+          ? `OLT Web CGI timed out connecting to ${target.origin} (firewall/network unreachable).`
+          : `OLT Web CGI unreachable (${target.origin}): ${rawErr}`;
+
+        // Fallback to Telnet CLI in auto mode if CGI timed out
+        if (transportMode === 'auto' && !telnetOutcome) {
+          telnetOutcome = await executeTelnetProvisioningQueue({
+            host: target.host,
+            port: telnetPort,
+            username: effectiveUsername || oltSyncConfig.telnetUsername || 'admin',
+            password: effectivePassword || oltSyncConfig.telnetPassword || '',
+            commands,
+            timeoutMs: 2500,
+          });
+          if (telnetOutcome.ok) {
+            return res.json({
+              ok: true,
+              status: 'success',
+              reachable: true,
+              transport: 'telnet',
+              oltOrigin: target.origin,
+              oltHost: target.host,
+              onuId: spec.id,
+              spec,
+              commands,
+              commandResults: telnetOutcome.commandResults,
+              message: telnetOutcome.message,
+              durationMs: Date.now() - startedAt,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        }
+      }
+
+      const finalReason = telnetOutcome
+        ? `${cgiErrorMsg} · ${telnetOutcome.message}`.trim()
+        : cgiErrorMsg || `Failed to dispatch provisioning queue to ${target.origin}.`;
+
+      const failedResults: ReauthCommandExecResult[] = commands.map((cmd, idx) => ({
+        step: cmd.step,
+        key: cmd.key,
+        label: cmd.label,
+        command: cmd.command,
+        status: idx === 0 ? 'failed' : 'skipped',
+        response: idx === 0 ? finalReason : 'Skipped due to OLT connection/command failure',
+      }));
+
+      return res.json({
+        ok: false,
+        status: 'failed',
+        reachable: cgiReachable || Boolean(telnetOutcome?.reachable),
+        transport: telnetOutcome ? 'cgi+telnet' : 'cgi',
+        oltOrigin: target.origin,
+        oltHost: target.host,
+        onuId: spec.id,
+        spec,
+        commands,
+        commandResults: failedResults,
+        message: finalReason,
+        durationMs: Date.now() - startedAt,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      return res.status(400).json({
+        ok: false,
+        status: 'failed',
+        reachable: false,
+        message: err instanceof Error ? err.message : 'Invalid ONU re-authorization request.',
+        durationMs: Date.now() - startedAt,
       });
     }
   });
@@ -4044,6 +6781,11 @@ async function startServer() {
   });
 
   // ===============================================================
+  // Gemini AI Operations Routes (/api/ai/*)
+  // ===============================================================
+  mountGeminiAiRoutes(app, express.json({ limit: '15mb' }));
+
+  // ===============================================================
   // SNMP / Telnet OLT + Billing Merged Auto-Sync API (/api/olt-billing/*)
   // ===============================================================
   const OLT_BILLING_ALLOWED_ORIGINS = new Set<string>(
@@ -4222,6 +6964,8 @@ async function startServer() {
     return { customers, billings, fallbackOltItems };
   };
 
+  const serverLastOnuStatusMap = new Map<string, string>();
+
   const runOltBillingAutoSync = async (override?: Partial<OltSyncConfig>) => {
     if (oltSyncMeta.isSyncing) {
       return mergedOltBillingRows;
@@ -4274,6 +7018,32 @@ async function startServer() {
         polledOltItems = fallbackOltItems;
         pollSource = 'workspace-fallback';
         pollReachable = false;
+      }
+
+      if (pollReachable && polledOltItems.length > 0 && oltSmsAlertStore.enabled && oltSmsAlertStore.notifyOnFiberCut) {
+        for (const item of polledOltItems) {
+          const macNorm = item.onuMac ? normalizeMacAddress(item.onuMac) : '';
+          const itemKey = macNorm || `${item.ponPort || 'PON'}-${item.onuIndex || ''}`;
+          if (!itemKey || itemKey === 'PON-') continue;
+          const prevSt = serverLastOnuStatusMap.get(itemKey);
+          serverLastOnuStatusMap.set(itemKey, item.status);
+          if (prevSt && prevSt !== 'LOS' && item.status === 'LOS') {
+            const label = item.onuIndex ? `ONU #${item.onuIndex}` : itemKey;
+            void dispatchAutomatedOltSmsAlert({
+              category: 'fiber-cut',
+              faultKey: `srv-los-${itemKey}`,
+              severity: 'critical',
+              title: `${item.ponPort || 'PON'} Optical LOS (${label})`,
+              summary: 'Direct OLT poll detected sudden optical LOS / fiber cut.',
+              oltHost: oltSyncConfig.oltIp,
+              ponPortId: item.ponPort || undefined,
+              onuName: label,
+              onuMac: item.onuMac || undefined,
+              rxPowerDbm: item.rxPowerDbm,
+              distanceMeters: item.distanceMeters ?? undefined,
+            }).catch(() => undefined);
+          }
+        }
       }
 
       const effectiveOltItems =
@@ -4668,6 +7438,128 @@ async function startServer() {
       : 'OLT direct cloud reachability blocked/timed out; serving workspace OLT telemetry + probe diagnostics.';
 
     if (probeReachable && fixedVault.oltUsername && fixedVault.oltPassword) {
+      const resolveUplinkPortId = (rawName: string): string | null => {
+        const s = rawName.trim().toUpperCase().replace(/\s+/g, '');
+        if (!s) return null;
+        const xgeM = s.match(/XGE(?:0\/[12]\/)?([12])\b|10G(?:E)?(?:0\/[12]\/)?([12])\b/);
+        if (xgeM) return `XGE${xgeM[1] || xgeM[2]}`;
+        const geSlashM = s.match(/(?:GE)?0\/(\d+)\/(\d+)/);
+        if (geSlashM) {
+          const slot = parseInt(geSlashM[1], 10);
+          const idx = parseInt(geSlashM[2], 10);
+          if (slot === 0 && idx >= 1 && idx <= 4) return `GE_CU_${idx}`;
+          if (slot === 1 && idx >= 1 && idx <= 4) return `GE_CU_${idx}`;
+          if (slot === 1 && idx >= 5 && idx <= 8) return `GE_SFP_${idx - 4}`;
+          if (slot === 2 && idx >= 1 && idx <= 2) return `XGE${idx}`;
+          if (idx >= 5 && idx <= 8) return `GE_SFP_${idx - 4}`;
+          if (idx >= 1 && idx <= 4) return `GE_CU_${idx}`;
+        }
+        const geM = s.match(/\bGE[-_]?0?([1-8])\b/);
+        if (geM) {
+          const idx = parseInt(geM[1], 10);
+          return idx >= 5 ? `GE_SFP_${idx - 4}` : `GE_CU_${idx}`;
+        }
+        const sfpM = s.match(/\bSFP[-_]?0?([1-4])\b/);
+        if (sfpM) return `GE_SFP_${sfpM[1]}`;
+        return null;
+      };
+
+      const parseOpticalDbmUplink = (rawVal: unknown): number | undefined => {
+        if (rawVal === undefined || rawVal === null) return undefined;
+        const str = String(rawVal).trim();
+        if (!str || /^(-|--|n\/a|null|none)$/i.test(str)) return undefined;
+        const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
+        if (!Number.isFinite(num)) return undefined;
+        const lower = str.toLowerCase();
+        if (lower.includes('uw') || lower.includes('µw')) {
+          if (num <= 0) return undefined;
+          const dbm = 10 * Math.log10(num / 1000);
+          return dbm > -45 && dbm < 15 ? Number(dbm.toFixed(2)) : undefined;
+        }
+        if (lower.includes('mw')) {
+          if (num <= 0) return undefined;
+          const dbm = 10 * Math.log10(num);
+          return dbm > -45 && dbm < 15 ? Number(dbm.toFixed(2)) : undefined;
+        }
+        return num > -45 && num < 15 && num !== 0 ? Number(num.toFixed(2)) : undefined;
+      };
+
+      const parseCableMetersUplink = (rawVal: unknown): number | undefined => {
+        if (rawVal === undefined || rawVal === null) return undefined;
+        const lenStr = String(rawVal).trim().toLowerCase();
+        if (!lenStr || /^(-|--|n\/a|null|none)$/i.test(lenStr)) return undefined;
+        const lenNum = parseFloat(lenStr.replace(/[^0-9.]/g, ''));
+        if (!Number.isFinite(lenNum) || lenNum <= 0) return undefined;
+        const meters = lenStr.includes('km') ? Math.round(lenNum * 1000) : Math.round(lenNum);
+        return meters > 0 && meters <= 100000 ? meters : undefined;
+      };
+
+      const parseRateToMbps = (rawVal: unknown, hintUnit = ''): number | undefined => {
+        if (rawVal === undefined || rawVal === null || rawVal === '') return undefined;
+        const str = String(rawVal).trim();
+        const num = parseFloat(str.replace(/[^0-9.-]/g, ''));
+        if (!Number.isFinite(num) || num < 0) return undefined;
+        const unit = `${str} ${hintUnit}`.toLowerCase();
+        if (unit.includes('gbps') || unit.includes('g/s') || /\dg\b/.test(unit)) {
+          return Number((num * 1000).toFixed(2));
+        }
+        if (unit.includes('mbps') || unit.includes('m/s') || /\dm\b/.test(unit)) {
+          return Number(num.toFixed(2));
+        }
+        if (unit.includes('kbps') || unit.includes('k/s') || /\dk\b/.test(unit)) {
+          return Number((num / 1000).toFixed(2));
+        }
+        if (unit.includes('bps')) {
+          return Number((num / 1_000_000).toFixed(2));
+        }
+        if (num > 50000) return Number((num / 1_000_000).toFixed(2));
+        if (num > 1500) return Number((num / 1000).toFixed(2));
+        return Number(num.toFixed(2));
+      };
+
+      const ensureUplinkEntry = (resolvedPid: string, rawName: string): ApiUplinkRecord => {
+        const matchIdx = liveParsedUplinks.findIndex(
+          (u) =>
+            u.id.toUpperCase() === resolvedPid ||
+            u.label.toUpperCase() === resolvedPid ||
+            u.label.toUpperCase() === rawName ||
+            u.slotPort === rawName
+        );
+        if (matchIdx >= 0) return liveParsedUplinks[matchIdx];
+        const isXge = resolvedPid.startsWith('XGE');
+        const isSfp = isXge || resolvedPid.startsWith('GE_SFP_');
+        const sfpIdx = resolvedPid.startsWith('GE_SFP_') ? Number(resolvedPid.slice(-1)) : 0;
+        const cuIdx = resolvedPid.startsWith('GE_CU_') ? Number(resolvedPid.slice(-1)) : 0;
+        const displayLabel = isXge ? resolvedPid : isSfp ? `GE${sfpIdx + 4}` : `GE${cuIdx || 1}`;
+        const created: ApiUplinkRecord = {
+          id: resolvedPid,
+          label: displayLabel,
+          slotPort: isXge ? `0/2/${resolvedPid.slice(-1)}` : isSfp ? `0/1/${sfpIdx + 4}` : `0/1/${cuIdx || 1}`,
+          group: isXge ? 'XGE' : isSfp ? 'GE_SFP' : 'GE_COPPER',
+          media: isSfp ? 'Fiber' : 'Copper',
+          status: 'Down',
+          speed: isXge ? '10G' : '1000M',
+          description: isSfp ? 'Main Company SFP Uplink' : 'Copper Uplink',
+          rxMbps: 0,
+          txMbps: 0,
+          txPowerDbm: null,
+          rxPowerDbm: null,
+          temperatureC: null,
+          voltageV: null,
+          biasMa: null,
+          crcErrors: 0,
+          dropErrors: 0,
+          packetsRx: 0,
+          packetsTx: 0,
+          measuredCableLengthMeters: null,
+        };
+        liveParsedUplinks.push(created);
+        return created;
+      };
+
+      const stripHtmlTagsUplink = (html: string) =>
+        html.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim();
+
       try {
         const auth = await authenticateCDataOlt(
           targetOrigin,
@@ -4676,7 +7568,18 @@ async function startServer() {
           new Map(fixedCookieJars.olt)
         );
         if (auth.loggedIn) {
-          const endpoints = ['/cgi/getgeport.php', '/cgi/getportinfo.php', '/cgi/getsfpinfo.php'];
+          const endpoints = [
+            '/cgi/getgeport.php',
+            '/cgi/getportinfo.php',
+            '/cgi/getsfpinfo.php',
+            '/cgi/getgeoptical.php',
+            '/cgi/home.php?fun=ajax&function=getsfpinfo',
+            '/cgi/home.php?fun=ajax&function=getgeoptical',
+            '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=gePortInfoTable',
+            '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=sfpInfoTable',
+            '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=geOpticalParameterTable',
+            '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=geSfpInfoTable',
+          ];
           for (const ep of endpoints) {
             try {
               const r = await auth.fetchWithTimeout(
@@ -4688,40 +7591,177 @@ async function startServer() {
                     Cookie: jarToHeader(auth.jar),
                   },
                 },
-                2200
+                2400
               );
               if (r.ok) {
                 const txt = await r.text().catch(() => '');
-                if (txt && txt.trim().startsWith('[')) {
-                  const arr = JSON.parse(txt.replace(/,\s*([}\]])/g, '$1')) as Array<
+                const trimmed = txt.trim();
+                if (trimmed.startsWith('[')) {
+                  const arr = JSON.parse(trimmed.replace(/,\s*([}\]])/g, '$1')) as Array<
                     Record<string, unknown>
                   >;
                   if (Array.isArray(arr) && arr.length > 0) {
-                    source = 'live-olt-cgi';
-                    oltApiNote = `Live OLT CGI (${ep}) polled ${arr.length} interface record(s).`;
+                    let updatedAny = false;
                     for (const row of arr) {
                       const rawName = String(
-                        row.portname ?? row.port ?? row.ifname ?? row.name ?? ''
+                        row.portname ?? row.port ?? row.ifname ?? row.name ?? row.portid ?? row.slotport ?? ''
                       ).toUpperCase();
-                      const matchIdx = liveParsedUplinks.findIndex(
-                        (u) =>
-                          u.label.toUpperCase() === rawName ||
-                          u.slotPort === rawName ||
-                          u.id.toUpperCase() === rawName
+                      const resolvedPid = resolveUplinkPortId(rawName);
+                      if (!resolvedPid) continue;
+
+                      const cur = ensureUplinkEntry(resolvedPid, rawName);
+                      const stStr = String(row.status ?? row.link ?? row.oper ?? row.state ?? '').toLowerCase();
+                      if (stStr.includes('up') || stStr === '1') cur.status = 'Up';
+                      else if (stStr.includes('down') || stStr === '0') cur.status = 'Down';
+
+                      const spStr = String(row.speed ?? row.operSpeed ?? '').trim();
+                      if (spStr && spStr !== '--') cur.speed = spStr;
+                      const descStr = String(row.desc ?? row.description ?? row.alias ?? '').trim();
+                      if (descStr && !/^null$/i.test(descStr)) cur.description = descStr;
+
+                      const txDbm = parseOpticalDbmUplink(
+                        row.txpower ??
+                          row.tx_power ??
+                          row.txPower ??
+                          row.opticalTx ??
+                          row.tx_optical ??
+                          row.txOpticalPower ??
+                          row.opt_tx ??
+                          row.optical_tx ??
+                          row.sfp_tx ??
+                          row.txPowerDbm ??
+                          row.tx
                       );
-                      if (matchIdx >= 0) {
-                        const cur = liveParsedUplinks[matchIdx];
-                        const stStr = String(row.status ?? row.link ?? row.oper ?? '').toLowerCase();
-                        if (stStr.includes('up') || stStr === '1') cur.status = 'Up';
-                        else if (stStr.includes('down') || stStr === '0') cur.status = 'Down';
-                        const txP = Number(row.txpower ?? row.tx_power);
-                        const rxP = Number(row.rxpower ?? row.rx_power);
-                        const temp = Number(row.temperature ?? row.temp);
-                        if (Number.isFinite(txP) && txP > -45 && txP < 15) cur.txPowerDbm = txP;
-                        if (Number.isFinite(rxP) && rxP > -45 && rxP < 15) cur.rxPowerDbm = rxP;
-                        if (Number.isFinite(temp) && temp > -20 && temp < 100) cur.temperatureC = temp;
+                      const rxDbm = parseOpticalDbmUplink(
+                        row.rxpower ??
+                          row.rx_power ??
+                          row.rxPower ??
+                          row.opticalRx ??
+                          row.rx_optical ??
+                          row.rxOpticalPower ??
+                          row.opt_rx ??
+                          row.optical_rx ??
+                          row.sfp_rx ??
+                          row.rxPowerDbm ??
+                          row.rx
+                      );
+                      const temp = parseFloat(String(row.temperature ?? row.temp ?? row.sfpTemp ?? ''));
+                      const volt = parseFloat(String(row.voltage ?? row.volt ?? row.vcc ?? ''));
+                      const bias = parseFloat(
+                        String(row.bias ?? row.biascurrent ?? row.txbias ?? row.laserbias ?? row.biasMa ?? '')
+                      );
+
+                      if (txDbm !== undefined) cur.txPowerDbm = txDbm;
+                      if (rxDbm !== undefined) cur.rxPowerDbm = rxDbm;
+                      if (Number.isFinite(temp) && temp > -20 && temp < 105) {
+                        cur.temperatureC = Number(temp.toFixed(1));
+                      }
+                      if (Number.isFinite(volt) && volt > 1 && volt < 6) {
+                        cur.voltageV = Number(volt.toFixed(2));
+                      }
+                      if (Number.isFinite(bias) && bias > 0 && bias < 150) {
+                        cur.biasMa = Number(bias.toFixed(1));
+                      }
+
+                      const rxR = parseRateToMbps(row.rxrate ?? row.rxRate ?? row.inrate ?? row.rx_bps ?? row.rxMbps);
+                      const txR = parseRateToMbps(row.txrate ?? row.txRate ?? row.outrate ?? row.tx_bps ?? row.txMbps);
+                      if (rxR !== undefined) cur.rxMbps = rxR;
+                      if (txR !== undefined) cur.txMbps = txR;
+
+                      const pktRx = Number(row.rxpkts ?? row.packetsRx ?? row.inpkts);
+                      const pktTx = Number(row.txpkts ?? row.packetsTx ?? row.outpkts);
+                      const crc = Number(row.crc ?? row.crcErrors ?? row.fcserr);
+                      const drop = Number(row.drop ?? row.dropErrors ?? row.discard);
+                      if (Number.isFinite(pktRx) && pktRx >= 0) cur.packetsRx = pktRx;
+                      if (Number.isFinite(pktTx) && pktTx >= 0) cur.packetsTx = pktTx;
+                      if (Number.isFinite(crc) && crc >= 0) cur.crcErrors = crc;
+                      if (Number.isFinite(drop) && drop >= 0) cur.dropErrors = drop;
+                      const cableMeters = parseCableMetersUplink(
+                        row.cablelength ??
+                          row.cable_length ??
+                          row.cableLength ??
+                          row.tdr_length ??
+                          row.tdrLength ??
+                          row.measured_length ??
+                          row.measuredCableLengthMeters ??
+                          row.fiber_length ??
+                          row.fiberLength ??
+                          row.cable_len ??
+                          row.length ??
+                          row.distance ??
+                          row.distance_m
+                      );
+                      if (cableMeters !== undefined) {
+                        cur.measuredCableLengthMeters = cableMeters;
+                      }
+
+                      updatedAny = true;
+                    }
+                    if (updatedAny) {
+                      source = 'live-olt-cgi';
+                      oltApiNote = `Live OLT CGI (${ep}) polled ${arr.length} interface record(s).`;
+                    }
+                  }
+                } else if (/<tr\b/i.test(trimmed)) {
+                  let updatedHtml = false;
+                  for (const tm of trimmed.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+                    const cells = [...tm[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((td) =>
+                      stripHtmlTagsUplink(td[1])
+                    );
+                    if (cells.length < 2) continue;
+                    const resolvedPid = resolveUplinkPortId(cells[0]);
+                    if (!resolvedPid) continue;
+                    const cur = ensureUplinkEntry(resolvedPid, cells[0].toUpperCase());
+                    const rowTxt = cells.join(' ');
+                    if (/\bup\b|link\s*up/i.test(cells[1] || cells[2] || '')) cur.status = 'Up';
+                    else if (/\bdown\b|link\s*down/i.test(cells[1] || cells[2] || '')) cur.status = 'Down';
+                    const dbmMatches = [...rowTxt.matchAll(/(-?\d+(?:\.\d+)?)\s*dBm/gi)].map((m) =>
+                      parseFloat(m[1])
+                    );
+                    if (dbmMatches.length >= 1 && dbmMatches[0] > -45 && dbmMatches[0] < 15) {
+                      cur.txPowerDbm = Number(dbmMatches[0].toFixed(2));
+                      updatedHtml = true;
+                    }
+                    if (dbmMatches.length >= 2 && dbmMatches[1] > -45 && dbmMatches[1] < 15) {
+                      cur.rxPowerDbm = Number(dbmMatches[1].toFixed(2));
+                      updatedHtml = true;
+                    }
+                    const tempM = rowTxt.match(/(-?\d+(?:\.\d+)?)\s*°?C\b/i);
+                    if (tempM) {
+                      const tv = parseFloat(tempM[1]);
+                      if (Number.isFinite(tv) && tv > -20 && tv < 105) {
+                        cur.temperatureC = Number(tv.toFixed(1));
+                        updatedHtml = true;
                       }
                     }
+                    const voltM = rowTxt.match(/(\d+(?:\.\d+)?)\s*V\b/i);
+                    if (voltM) {
+                      const vv = parseFloat(voltM[1]);
+                      if (Number.isFinite(vv) && vv > 1 && vv < 6) {
+                        cur.voltageV = Number(vv.toFixed(2));
+                        updatedHtml = true;
+                      }
+                    }
+                    const biasM = rowTxt.match(/(\d+(?:\.\d+)?)\s*mA\b/i);
+                    if (biasM) {
+                      const bv = parseFloat(biasM[1]);
+                      if (Number.isFinite(bv) && bv > 0 && bv < 150) {
+                        cur.biasMa = Number(bv.toFixed(1));
+                        updatedHtml = true;
+                      }
+                    }
+                    const lenM = rowTxt.match(/(\d+(?:\.\d+)?)\s*(km|m)\b/i);
+                    if (lenM) {
+                      const parsedLen = parseCableMetersUplink(`${lenM[1]}${lenM[2]}`);
+                      if (parsedLen !== undefined) {
+                        cur.measuredCableLengthMeters = parsedLen;
+                        updatedHtml = true;
+                      }
+                    }
+                  }
+                  if (updatedHtml) {
+                    source = 'live-olt-cgi';
+                    oltApiNote = `Live OLT CGI (${ep}) polled uplink HTML table.`;
                   }
                 }
               }
@@ -4787,6 +7827,404 @@ async function startServer() {
       },
       uplinkPorts: liveParsedUplinks,
       ponHistoryCount: ponHistory.length,
+    });
+  });
+
+  // ===============================================================
+  // Single-Port SFP DOM (Digital Optical Monitoring) Diagnostic API
+  // ===============================================================
+  app.get('/api/olt/port-dom', async (req, res) => {
+    const portId =
+      typeof req.query.portId === 'string' && req.query.portId.trim()
+        ? req.query.portId.trim()
+        : '';
+    if (!portId) {
+      return res.status(400).json({ ok: false, error: 'portId query parameter is required.' });
+    }
+
+    const rawUrl =
+      typeof req.query.url === 'string' && req.query.url.trim()
+        ? req.query.url.trim()
+        : fixedVault.oltUrl || `${DEFAULT_OLT_ORIGIN}/cgi/login.php`;
+
+    let targetOrigin = DEFAULT_OLT_ORIGIN;
+    let parsedUrl: URL | null = null;
+    try {
+      parsedUrl = new URL(rawUrl);
+      if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+        targetOrigin = parsedUrl.origin;
+      }
+    } catch {
+      targetOrigin = parseTargetOrigin(rawUrl);
+    }
+
+    const cachedPorts = Array.isArray(latestWorkspaceCache?.ports)
+      ? (latestWorkspaceCache!.ports as Array<Record<string, unknown>>)
+      : [];
+    const cachedMatch = cachedPorts.find(
+      (p) => String(p.id || '').toUpperCase() === portId.toUpperCase()
+    );
+
+    const domRecord: {
+      txPowerDbm: number | null;
+      rxPowerDbm: number | null;
+      temperatureC: number | null;
+      voltageV: number | null;
+      biasMa: number | null;
+      crcErrors: number;
+      dropErrors: number;
+      packetsRx: number;
+      packetsTx: number;
+      status: string;
+      speed: string;
+      rxMbps: number;
+      txMbps: number;
+      sfpInventory: Record<string, unknown> | null;
+    } = {
+      txPowerDbm:
+        cachedMatch && typeof cachedMatch.txPowerDbm === 'number' ? cachedMatch.txPowerDbm : null,
+      rxPowerDbm:
+        cachedMatch && typeof cachedMatch.rxPowerDbm === 'number' ? cachedMatch.rxPowerDbm : null,
+      temperatureC:
+        cachedMatch && typeof cachedMatch.temperatureC === 'number'
+          ? cachedMatch.temperatureC
+          : null,
+      voltageV:
+        cachedMatch && typeof cachedMatch.voltageV === 'number' ? cachedMatch.voltageV : null,
+      biasMa: cachedMatch && typeof cachedMatch.biasMa === 'number' ? cachedMatch.biasMa : null,
+      crcErrors: cachedMatch ? Number(cachedMatch.crcErrors || 0) : 0,
+      dropErrors: cachedMatch ? Number(cachedMatch.dropErrors || 0) : 0,
+      packetsRx: cachedMatch ? Number(cachedMatch.packetsRx || 0) : 0,
+      packetsTx: cachedMatch ? Number(cachedMatch.packetsTx || 0) : 0,
+      status: cachedMatch ? String(cachedMatch.status || 'Down') : 'Down',
+      speed: cachedMatch ? String(cachedMatch.speed || '1000M') : '1000M',
+      rxMbps: cachedMatch ? Number(cachedMatch.rxMbps || 0) : 0,
+      txMbps: cachedMatch ? Number(cachedMatch.txMbps || 0) : 0,
+      sfpInventory:
+        cachedMatch && typeof cachedMatch.sfpInventory === 'object' && cachedMatch.sfpInventory !== null
+          ? { ...(cachedMatch.sfpInventory as Record<string, unknown>) }
+          : null,
+    };
+
+    const probeResult = await measureHttpProbeMs(
+      parsedUrl?.toString() || `${targetOrigin}/cgi/login.php`,
+      1800
+    );
+    const probeReachable = probeResult.ok;
+
+    let source: 'live-olt-cgi' | 'live-olt-snmp' | 'workspace-cache' | 'probe-only' = cachedMatch
+      ? 'workspace-cache'
+      : 'probe-only';
+    let note = probeReachable
+      ? 'OLT endpoint responded to probe; inspecting live SFP DOM registers.'
+      : 'Direct OLT reachability timed out from cloud backend; displaying latest synced workspace SFP DOM telemetry.';
+
+    const resolveAnyPortId = (rawName: string): string | null => {
+      const s = rawName.trim().toUpperCase().replace(/\s+/g, '');
+      if (!s) return null;
+      const ponM = s.match(/PON(?:0\/0\/)?([1-4])\b|GPON(?:0\/0\/)?([1-4])\b|EPON(?:0\/0\/)?([1-4])\b/);
+      if (ponM) return `PON${ponM[1] || ponM[2] || ponM[3]}`;
+      const xgeM = s.match(/XGE(?:0\/[12]\/)?([12])\b|10G(?:E)?(?:0\/[12]\/)?([12])\b/);
+      if (xgeM) return `XGE${xgeM[1] || xgeM[2]}`;
+      const geSlashM = s.match(/(?:GE)?0\/(\d+)\/(\d+)/);
+      if (geSlashM) {
+        const slot = parseInt(geSlashM[1], 10);
+        const idx = parseInt(geSlashM[2], 10);
+        if (slot === 0 && idx >= 1 && idx <= 4) return `PON${idx}`;
+        if (slot === 1 && idx >= 5 && idx <= 8) return `GE_SFP_${idx - 4}`;
+        if (slot === 1 && idx >= 1 && idx <= 4) return `GE_CU_${idx}`;
+        if (slot === 2 && idx >= 1 && idx <= 2) return `XGE${idx}`;
+        if (idx >= 5 && idx <= 8) return `GE_SFP_${idx - 4}`;
+        if (idx >= 1 && idx <= 4) return `GE_CU_${idx}`;
+      }
+      const geM = s.match(/\bGE[-_]?0?([1-8])\b/);
+      if (geM) {
+        const idx = parseInt(geM[1], 10);
+        return idx >= 5 ? `GE_SFP_${idx - 4}` : `GE_CU_${idx}`;
+      }
+      const sfpM = s.match(/\bSFP[-_]?0?([1-4])\b/);
+      if (sfpM) return `GE_SFP_${sfpM[1]}`;
+      return null;
+    };
+
+    const stripHtmlTags = (html: string) =>
+      html
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (probeReachable && fixedVault.oltUsername && fixedVault.oltPassword) {
+      try {
+        const auth = await authenticateCDataOlt(
+          targetOrigin,
+          fixedVault.oltUsername,
+          fixedVault.oltPassword,
+          new Map(fixedCookieJars.olt)
+        );
+        if (auth.loggedIn) {
+          const isPonTarget = /^PON([1-4])$/i.test(portId);
+          const ponNumMatch = portId.match(/^PON([1-4])$/i);
+          const ponNum = ponNumMatch ? ponNumMatch[1] : null;
+          const endpoints: Array<{ ep: string; defaultId?: string }> = isPonTarget && ponNum
+            ? [
+                {
+                  ep: `/cgi/home.php?isajax=1&runtab=1&fun=pon&page=ponOpticalParameterTable&entryid=${encodeURIComponent(
+                    `0/0/${ponNum}`
+                  )}`,
+                  defaultId: portId.toUpperCase(),
+                },
+                {
+                  ep: `/cgi/home.php?isajax=1&runtab=1&fun=pon&page=ponOpticalParameter&entryid=${encodeURIComponent(
+                    ponNum
+                  )}`,
+                  defaultId: portId.toUpperCase(),
+                },
+                { ep: '/cgi/home.php?fun=ajax&function=getponoptical' },
+                { ep: '/cgi/getsfpinfo.php' },
+              ]
+            : [
+                { ep: '/cgi/getsfpinfo.php' },
+                { ep: '/cgi/getgeoptical.php' },
+                { ep: '/cgi/getgeport.php' },
+                { ep: '/cgi/home.php?fun=ajax&function=getsfpinfo' },
+                { ep: '/cgi/home.php?fun=ajax&function=getgeoptical' },
+                { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=sfpInfoTable' },
+                { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=geOpticalParameterTable' },
+                { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=gePortInfoTable' },
+              ];
+
+          let liveUpdated = false;
+          const applyParsedRow = (row: Record<string, unknown>, fallbackId?: string) => {
+            const rawName = String(
+              row.portname ?? row.port ?? row.ifname ?? row.name ?? row.portid ?? row.slotport ?? ''
+            );
+            const resolved = resolveAnyPortId(rawName) || fallbackId || null;
+            if (!resolved || resolved.toUpperCase() !== portId.toUpperCase()) return false;
+
+            const parseDomPower = (rawP: unknown): number | undefined => {
+              if (rawP === undefined || rawP === null) return undefined;
+              const str = String(rawP).trim();
+              if (!str || /^(-|--|n\/a|null|none)$/i.test(str)) return undefined;
+              const val = parseFloat(str.replace(/[^0-9.-]/g, ''));
+              if (!Number.isFinite(val)) return undefined;
+              const low = str.toLowerCase();
+              if (low.includes('uw') || low.includes('µw')) {
+                if (val <= 0) return undefined;
+                const dbm = 10 * Math.log10(val / 1000);
+                return dbm > -45 && dbm < 15 ? Number(dbm.toFixed(2)) : undefined;
+              }
+              if (low.includes('mw')) {
+                if (val <= 0) return undefined;
+                const dbm = 10 * Math.log10(val);
+                return dbm > -45 && dbm < 15 ? Number(dbm.toFixed(2)) : undefined;
+              }
+              return val > -45 && val < 15 && val !== 0 ? Number(val.toFixed(2)) : undefined;
+            };
+
+            const txP = parseDomPower(
+              row.txpower ??
+                row.tx_power ??
+                row.txPower ??
+                row.opticalTx ??
+                row.tx_optical ??
+                row.txOpticalPower ??
+                row.opt_tx ??
+                row.sfp_tx ??
+                row.tx
+            );
+            const rxP = parseDomPower(
+              row.rxpower ??
+                row.rx_power ??
+                row.rxPower ??
+                row.opticalRx ??
+                row.rx_optical ??
+                row.rxOpticalPower ??
+                row.opt_rx ??
+                row.sfp_rx ??
+                row.rx
+            );
+            const temp = parseFloat(String(row.temperature ?? row.temp ?? row.sfpTemp ?? ''));
+            const volt = parseFloat(String(row.voltage ?? row.volt ?? row.vcc ?? ''));
+            const bias = parseFloat(
+              String(row.bias ?? row.biascurrent ?? row.txbias ?? row.laserbias ?? row.biasMa ?? '')
+            );
+
+            if (txP !== undefined) {
+              domRecord.txPowerDbm = txP;
+            }
+            if (rxP !== undefined) {
+              domRecord.rxPowerDbm = rxP;
+            }
+            if (Number.isFinite(temp) && temp > -20 && temp < 105) {
+              domRecord.temperatureC = Number(temp.toFixed(1));
+            }
+            if (Number.isFinite(volt) && volt > 1 && volt < 6) {
+              domRecord.voltageV = Number(volt.toFixed(2));
+            }
+            if (Number.isFinite(bias) && bias > 0 && bias < 150) {
+              domRecord.biasMa = Number(bias.toFixed(1));
+            }
+
+            const crc = Number(row.crc ?? row.crcErrors ?? row.fcserr);
+            const drop = Number(row.drop ?? row.dropErrors ?? row.discard);
+            if (Number.isFinite(crc) && crc >= 0) domRecord.crcErrors = crc;
+            if (Number.isFinite(drop) && drop >= 0) domRecord.dropErrors = drop;
+
+            const vendor = String(row.vendor ?? row.vendorName ?? '').trim();
+            const pn = String(row.pn ?? row.partNumber ?? row.model ?? '').trim();
+            const sn = String(row.sn ?? row.serial ?? row.serialNumber ?? '').trim();
+            const wl = String(row.wavelength ?? row.wave ?? '').trim();
+            if (vendor || pn || sn || wl) {
+              domRecord.sfpInventory = {
+                ...(domRecord.sfpInventory || {}),
+                ...(vendor ? { vendor } : {}),
+                ...(pn ? { partNumber: pn, model: pn } : {}),
+                ...(sn ? { serialNumber: sn } : {}),
+                ...(wl ? { wavelengthNm: wl } : {}),
+              };
+            }
+            return true;
+          };
+
+          for (const { ep, defaultId } of endpoints) {
+            try {
+              const r = await auth.fetchWithTimeout(
+                `${targetOrigin}${ep}`,
+                {
+                  method: 'GET',
+                  headers: {
+                    Referer: `${targetOrigin}/cgi/home.php`,
+                    Cookie: jarToHeader(auth.jar),
+                  },
+                },
+                2400
+              );
+              if (!r.ok) continue;
+              const txt = (await r.text().catch(() => '')).trim();
+              if (!txt) continue;
+
+              if (txt.startsWith('[')) {
+                const arr = JSON.parse(txt.replace(/,\s*([}\]])/g, '$1')) as Array<
+                  Record<string, unknown>
+                >;
+                if (Array.isArray(arr)) {
+                  for (const row of arr) {
+                    if (applyParsedRow(row, defaultId)) liveUpdated = true;
+                  }
+                }
+              } else if (/<tr\b/i.test(txt)) {
+                for (const tm of txt.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+                  const cells = [...tm[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((td) =>
+                    stripHtmlTags(td[1])
+                  );
+                  if (cells.length < 2) continue;
+                  const resolved = resolveAnyPortId(cells[0]);
+                  if (resolved && resolved.toUpperCase() === portId.toUpperCase()) {
+                    const rowTxt = cells.join(' ');
+                    const dbmMatches = [...rowTxt.matchAll(/(-?\d+(?:\.\d+)?)\s*dBm/gi)].map((m) =>
+                      parseFloat(m[1])
+                    );
+                    if (dbmMatches.length >= 1 && dbmMatches[0] > -45 && dbmMatches[0] < 15) {
+                      domRecord.txPowerDbm = Number(dbmMatches[0].toFixed(2));
+                      liveUpdated = true;
+                    }
+                    if (dbmMatches.length >= 2 && dbmMatches[1] > -45 && dbmMatches[1] < 15) {
+                      domRecord.rxPowerDbm = Number(dbmMatches[1].toFixed(2));
+                      liveUpdated = true;
+                    }
+                    const tempM = rowTxt.match(/(-?\d+(?:\.\d+)?)\s*°?C\b/i);
+                    if (tempM) {
+                      const tv = parseFloat(tempM[1]);
+                      if (Number.isFinite(tv) && tv > -20 && tv < 105) {
+                        domRecord.temperatureC = Number(tv.toFixed(1));
+                        liveUpdated = true;
+                      }
+                    }
+                    const voltM = rowTxt.match(/(\d+(?:\.\d+)?)\s*V\b/i);
+                    if (voltM) {
+                      const vv = parseFloat(voltM[1]);
+                      if (Number.isFinite(vv) && vv > 1 && vv < 6) {
+                        domRecord.voltageV = Number(vv.toFixed(2));
+                        liveUpdated = true;
+                      }
+                    }
+                    const biasM = rowTxt.match(/(\d+(?:\.\d+)?)\s*mA\b/i);
+                    if (biasM) {
+                      const bv = parseFloat(biasM[1]);
+                      if (Number.isFinite(bv) && bv > 0 && bv < 150) {
+                        domRecord.biasMa = Number(bv.toFixed(1));
+                        liveUpdated = true;
+                      }
+                    }
+                  } else if (defaultId && defaultId.toUpperCase() === portId.toUpperCase()) {
+                    const keyTxt = cells[0].toLowerCase();
+                    const valNum = parseFloat(String(cells[1] || '').replace(/[^0-9.-]/g, ''));
+                    if (!Number.isFinite(valNum)) continue;
+                    if (/(tx\s*power|transmit|output\s*power|txpower)/i.test(keyTxt) && valNum > -45 && valNum < 15) {
+                      domRecord.txPowerDbm = Number(valNum.toFixed(2));
+                      liveUpdated = true;
+                    } else if (/(rx\s*power|receive|rxpower)/i.test(keyTxt) && valNum > -45 && valNum < 15) {
+                      domRecord.rxPowerDbm = Number(valNum.toFixed(2));
+                      liveUpdated = true;
+                    } else if (/temp/i.test(keyTxt) && valNum > -20 && valNum < 105) {
+                      domRecord.temperatureC = Number(valNum.toFixed(1));
+                      liveUpdated = true;
+                    } else if (/volt/i.test(keyTxt) && valNum > 1 && valNum < 6) {
+                      domRecord.voltageV = Number(valNum.toFixed(2));
+                      liveUpdated = true;
+                    } else if (/bias/i.test(keyTxt) && valNum > 0 && valNum < 150) {
+                      domRecord.biasMa = Number(valNum.toFixed(1));
+                      liveUpdated = true;
+                    }
+                  }
+                }
+              }
+            } catch {
+              // continue next CGI endpoint
+            }
+          }
+
+          if (liveUpdated) {
+            source = 'live-olt-cgi';
+            note = `Live SFP DOM registers retrieved directly from OLT CGI for ${portId}.`;
+          }
+        }
+      } catch {
+        // non-fatal, keep workspace cache fallback
+      }
+    }
+
+    const isPon = /^PON/i.test(portId);
+    const isXge = /^XGE/i.test(portId);
+    const thresholds = {
+      temp: { lowAlarm: -5, lowWarn: 0, highWarn: 55, highAlarm: 65, unit: '°C' },
+      voltage: { lowAlarm: 3.0, lowWarn: 3.14, highWarn: 3.47, highAlarm: 3.6, unit: 'V' },
+      bias: {
+        lowAlarm: 2,
+        lowWarn: 6,
+        highWarn: isXge ? 55 : 45,
+        highAlarm: isXge ? 75 : 65,
+        unit: 'mA',
+      },
+      txPower: isPon
+        ? { lowAlarm: 0.5, lowWarn: 2.0, highWarn: 7.5, highAlarm: 9.0, unit: 'dBm' }
+        : { lowAlarm: -9.5, lowWarn: -7.5, highWarn: 1.0, highAlarm: 3.0, unit: 'dBm' },
+      rxPower: isPon
+        ? { lowAlarm: -30.0, lowWarn: -27.0, highWarn: -6.0, highAlarm: -3.0, unit: 'dBm' }
+        : { lowAlarm: -24.0, lowWarn: -20.0, highWarn: -1.0, highAlarm: 0.0, unit: 'dBm' },
+    };
+
+    return res.json({
+      ok: true,
+      fetchedAt: new Date().toISOString(),
+      portId,
+      source,
+      reachable: probeReachable,
+      latencyMs: probeResult.latencyMs,
+      note,
+      dom: domRecord,
+      thresholds,
     });
   });
 
@@ -5593,6 +9031,14 @@ async function startServer() {
         }
       } else {
         urls.add('/@vite/client');
+        const viteDepsDir = path.resolve(process.cwd(), 'node_modules', '.vite', 'deps');
+        if (fs.existsSync(viteDepsDir)) {
+          for (const depFile of fs.readdirSync(viteDepsDir)) {
+            if (/\.js$/i.test(depFile) && !depFile.startsWith('_')) {
+              urls.add(`/node_modules/.vite/deps/${depFile}`);
+            }
+          }
+        }
         const srcRoot = path.resolve(process.cwd(), 'src');
         const walk = (dir: string, relBase: string) => {
           if (!fs.existsSync(dir)) return;
@@ -5674,7 +9120,11 @@ async function startServer() {
       }
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
-      return res.sendFile(path.join(distPath, 'index.html'));
+      const indexHtmlPath = path.join(distPath, 'index.html');
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res.status(503).type('text/plain').send('Application build not found.');
+      }
+      return res.sendFile(indexHtmlPath);
     });
   };
 
@@ -5840,4 +9290,5 @@ process.on('unhandledRejection', (reason) => {
 
 startServer().catch((err) => {
   console.error('Failed to start OLT Manager server:', err);
+  process.exit(1);
 });

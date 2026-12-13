@@ -4,15 +4,23 @@ import {
   AlertTriangle,
   BatteryCharging,
   Cable,
+  Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Crosshair,
   Download,
   Eye,
   FileCheck2,
   GitBranch,
+  Maximize2,
+  MessageCircle,
+  Minimize2,
   Play,
   Radio,
+  RefreshCw,
   RotateCcw,
   Save,
   Search,
@@ -21,6 +29,7 @@ import {
   Trash2,
   Wifi,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -53,6 +62,21 @@ import {
   loadCableAuditRecords,
   saveCableAuditRecords,
 } from '../utils/opticalCableAuditEngine';
+import {
+  NotificationGatewayStatus,
+  dispatchFieldNotifications,
+  fetchFieldNotificationStatus,
+} from '../utils/fieldNotification';
+import {
+  DEFAULT_WHATSAPP_GROUP_URL,
+  buildOpticalAuditLinkWhatsAppReport,
+  buildOpticalAuditSummaryWhatsAppReport,
+  buildOpticalSignoffRecordWhatsAppReport,
+  buildWhatsAppDirectTextUrl,
+  copyFaultReportToClipboard,
+  getWhatsAppGroupUrl,
+  saveWhatsAppGroupUrl,
+} from '../utils/whatsappReport';
 
 interface OpticalCableAuditorViewProps {
   lang: 'en' | 'bn';
@@ -67,7 +91,100 @@ interface OpticalCableAuditorViewProps {
   onInspectLine?: (onu: OnuDevice) => void;
   onDispatchToFieldStaff?: (onu: OnuDevice, customer?: CustomerProfile | null) => void;
   onOpenRouteDirectory?: () => void;
+  onRefreshTelemetry?: () => void;
   onNotify?: (msg: string) => void;
+  readOnly?: boolean;
+}
+
+type TelemetryRefreshIntervalMs = 0 | 1000 | 3000 | 5000 | 10000 | 30000;
+
+const TELEMETRY_REFRESH_STORAGE_KEY = 'olt_optical_auditor_refresh_ms_v1';
+
+const TELEMETRY_INTERVAL_OPTIONS: ReadonlyArray<{
+  ms: TelemetryRefreshIntervalMs;
+  label: string;
+}> = [
+  { ms: 0, label: 'Off' },
+  { ms: 1000, label: '1s' },
+  { ms: 3000, label: '3s' },
+  { ms: 5000, label: '5s' },
+  { ms: 10000, label: '10s' },
+  { ms: 30000, label: '30s' },
+];
+
+function loadSavedTelemetryIntervalMs(): TelemetryRefreshIntervalMs {
+  try {
+    const raw = Number(localStorage.getItem(TELEMETRY_REFRESH_STORAGE_KEY));
+    if (
+      raw === 0 ||
+      raw === 1000 ||
+      raw === 3000 ||
+      raw === 5000 ||
+      raw === 10000 ||
+      raw === 30000
+    ) {
+      return raw;
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return 3000;
+}
+
+type CoreDistanceFilter = 'all' | 'short' | 'medium' | 'long' | 'gt-3km' | 'mismatch';
+type CoreLossFilter = 'all' | 'nominal' | 'elevated' | 'critical' | 'high-span' | 'gt-25db';
+type CoreSortMode =
+  | 'default'
+  | 'dist-desc'
+  | 'dist-asc'
+  | 'excess-desc'
+  | 'excess-asc'
+  | 'total-loss-desc'
+  | 'total-loss-asc';
+
+function matchesDistanceAndLossFilters(
+  link: AuditedCableLink,
+  distanceFilter: CoreDistanceFilter,
+  lossFilter: CoreLossFilter
+): boolean {
+  if (distanceFilter === 'short' && link.distanceMeters > 500) return false;
+  if (distanceFilter === 'medium' && (link.distanceMeters <= 500 || link.distanceMeters > 1500)) {
+    return false;
+  }
+  if (distanceFilter === 'long' && link.distanceMeters <= 1500) return false;
+  if (distanceFilter === 'gt-3km' && link.distanceMeters <= 3000) return false;
+  if (distanceFilter === 'mismatch' && link.distanceMismatchMeters <= 120) return false;
+
+  if (lossFilter === 'nominal' && link.excessLossDb > 1.5) return false;
+  if (lossFilter === 'elevated' && link.excessLossDb <= 1.5) return false;
+  if (lossFilter === 'critical' && link.excessLossDb <= 3.0) return false;
+  if (lossFilter === 'high-span' && link.actualTotalLossDb < 24.0) return false;
+  if (lossFilter === 'gt-25db' && link.actualTotalLossDb <= 25.0) return false;
+
+  return true;
+}
+
+function compareAuditedLinks(
+  a: AuditedCableLink,
+  b: AuditedCableLink,
+  sortBy: CoreSortMode
+): number {
+  switch (sortBy) {
+    case 'dist-desc':
+      return b.distanceMeters - a.distanceMeters;
+    case 'dist-asc':
+      return a.distanceMeters - b.distanceMeters;
+    case 'excess-desc':
+      return b.excessLossDb - a.excessLossDb;
+    case 'excess-asc':
+      return a.excessLossDb - b.excessLossDb;
+    case 'total-loss-desc':
+      return b.actualTotalLossDb - a.actualTotalLossDb;
+    case 'total-loss-asc':
+      return a.actualTotalLossDb - b.actualTotalLossDb;
+    default:
+      return a.traceNumber - b.traceNumber;
+  }
 }
 
 const VERDICT_META: Record<
@@ -107,13 +224,20 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
   onInspectLine,
   onDispatchToFieldStaff,
   onOpenRouteDirectory,
+  onRefreshTelemetry,
   onNotify,
-}) => {
+  readOnly = false,
+}: OpticalCableAuditorViewProps) => {
   const isBn = lang === 'bn';
 
   const [wavelengthNm, setWavelengthNm] = useState<AuditWavelengthNm>('1490');
   const [ponFilter, setPonFilter] = useState<string>('All');
   const [verdictFilter, setVerdictFilter] = useState<'All' | AuditVerdict | 'Conflicts' | 'Unmapped'>('All');
+  const [distanceFilter, setDistanceFilter] = useState<CoreDistanceFilter>('all');
+  const [lossFilter, setLossFilter] = useState<CoreLossFilter>('all');
+  const [coreSortBy, setCoreSortBy] = useState<CoreSortMode>('default');
+  const [coreFilterMenuOpen, setCoreFilterMenuOpen] = useState<boolean>(false);
+  const coreFilterDropdownRef = React.useRef<HTMLDivElement | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [workspaceTab, setWorkspaceTab] = useState<'matrix' | 'cores' | 'history'>('matrix');
 
@@ -129,13 +253,54 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
 
   // Interactive OTDR Hardware States
   const [selectedEventIdx, setSelectedEventIdx] = useState<number | null>(null);
+  const [traceZoomFault, setTraceZoomFault] = useState<boolean>(false);
+  const [showIdealBaseline, setShowIdealBaseline] = useState<boolean>(true);
+  const [showEventMarkers, setShowEventMarkers] = useState<boolean>(true);
   const [scanningProgress, setScanningProgress] = useState<number | null>(null);
-  const [liveSweepActive, setLiveSweepActive] = useState<boolean>(false);
+  const [refreshIntervalMs, setRefreshIntervalMs] = useState<TelemetryRefreshIntervalMs>(() =>
+    loadSavedTelemetryIntervalMs()
+  );
+  const lastNonZeroIntervalRef = React.useRef<Exclude<TelemetryRefreshIntervalMs, 0>>(
+    loadSavedTelemetryIntervalMs() || 3000
+  );
+  const [lastTelemetryAt, setLastTelemetryAt] = useState<number>(() => Date.now());
+  const [nextRefreshInSec, setNextRefreshInSec] = useState<number>(() => {
+    const initial = loadSavedTelemetryIntervalMs();
+    return initial > 0 ? Math.round(initial / 1000) : 0;
+  });
+  const [isRefreshingPulse, setIsRefreshingPulse] = useState<boolean>(false);
   const [sweepTick, setSweepTick] = useState<number>(0);
+  const liveSweepActive = refreshIntervalMs > 0;
   const [signoffNote, setSignoffNote] = useState<string>('');
   const [auditRecords, setAuditRecords] = useState<CableAuditSignoffRecord[]>(() =>
     loadCableAuditRecords()
   );
+
+  // WhatsApp Group Dispatch & Preview Modal States
+  const [waModalOpen, setWaModalOpen] = useState<boolean>(false);
+  const [waReportMode, setWaReportMode] = useState<'trace' | 'summary' | 'record'>('trace');
+  const [waTargetLink, setWaTargetLink] = useState<AuditedCableLink | null>(null);
+  const [waTargetRecord, setWaTargetRecord] = useState<CableAuditSignoffRecord | null>(null);
+  const [waGroupUrl, setWaGroupUrl] = useState<string>(() => getWhatsAppGroupUrl());
+  const [waGroupInput, setWaGroupInput] = useState<string>(() => getWhatsAppGroupUrl());
+  const [waCustomDraft, setWaCustomDraft] = useState<string>('');
+  const [waCopied, setWaCopied] = useState<boolean>(false);
+  const [waSendingWebhook, setWaSendingWebhook] = useState<boolean>(false);
+  const [waDispatchFeedback, setWaDispatchFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [notifStatus, setNotifStatus] = useState<NotificationGatewayStatus | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchFieldNotificationStatus().then((st) => {
+      if (active) setNotifStatus(st);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Consume deep-link ONU selection if provided
   useEffect(() => {
@@ -163,14 +328,59 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
     }
   }, [onus, selectedOnuId, manualMode]);
 
-  // Live continuous trace sweep timer (F4)
+  const triggerTelemetrySample = React.useCallback(() => {
+    setSweepTick((t) => (t + 1) % 10000);
+    setLastTelemetryAt(Date.now());
+    setIsRefreshingPulse(true);
+    onRefreshTelemetry?.();
+  }, [onRefreshTelemetry]);
+
   useEffect(() => {
-    if (!liveSweepActive) return;
-    const id = window.setInterval(() => {
-      setSweepTick((t) => (t + 1) % 10000);
-    }, 1400);
-    return () => window.clearInterval(id);
-  }, [liveSweepActive]);
+    if (!isRefreshingPulse) return;
+    const t = window.setTimeout(() => setIsRefreshingPulse(false), 380);
+    return () => window.clearTimeout(t);
+  }, [isRefreshingPulse]);
+
+  const handleSelectRefreshInterval = React.useCallback(
+    (ms: TelemetryRefreshIntervalMs) => {
+      setRefreshIntervalMs(ms);
+      if (ms !== 0) {
+        lastNonZeroIntervalRef.current = ms;
+        setNextRefreshInSec(Math.round(ms / 1000));
+        triggerTelemetrySample();
+      } else {
+        setNextRefreshInSec(0);
+      }
+      try {
+        localStorage.setItem(TELEMETRY_REFRESH_STORAGE_KEY, String(ms));
+      } catch {
+        // ignore storage failures
+      }
+    },
+    [triggerTelemetrySample]
+  );
+
+  // Live telemetry refresh scheduler & 1s countdown aligned with selected header interval
+  useEffect(() => {
+    if (refreshIntervalMs <= 0) {
+      setNextRefreshInSec(0);
+      return;
+    }
+    const intervalSec = Math.max(1, Math.round(refreshIntervalMs / 1000));
+    let remaining = intervalSec;
+    setNextRefreshInSec(remaining);
+
+    const timer = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        remaining = intervalSec;
+        triggerTelemetrySample();
+      }
+      setNextRefreshInSec(remaining);
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [refreshIntervalMs, triggerTelemetrySample]);
 
   const report = useMemo(
     () => auditCableInfrastructure(ports, onus, customers, thresholds, wavelengthNm),
@@ -187,9 +397,30 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
     [report.links]
   );
 
+  useEffect(() => {
+    if (!coreFilterMenuOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        coreFilterDropdownRef.current &&
+        !coreFilterDropdownRef.current.contains(event.target as Node)
+      ) {
+        setCoreFilterMenuOpen(false);
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setCoreFilterMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [coreFilterMenuOpen]);
+
   const filteredLinks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return report.links.filter((link) => {
+    const matched = report.links.filter((link) => {
       if (ponFilter !== 'All' && link.onu.ponPortId !== ponFilter) return false;
       if (verdictFilter === 'Conflicts' && !link.hasCoreConflict) return false;
       if (verdictFilter === 'Unmapped' && !link.needsRouteDocumentation) return false;
@@ -199,6 +430,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
       ) {
         return false;
       }
+      if (!matchesDistanceAndLossFilters(link, distanceFilter, lossFilter)) return false;
       if (!q) return true;
       const hay = [
         link.onu.name,
@@ -218,7 +450,80 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [report.links, ponFilter, verdictFilter, searchQuery]);
+    return coreSortBy === 'default'
+      ? matched
+      : [...matched].sort((a, b) => compareAuditedLinks(a, b, coreSortBy));
+  }, [report.links, ponFilter, verdictFilter, distanceFilter, lossFilter, coreSortBy, searchQuery]);
+
+  const hasActiveCoreDistLossFilter =
+    distanceFilter !== 'all' || lossFilter !== 'all' || coreSortBy !== 'default';
+
+  const { highLoss25Count, longDist3kmCount } = useMemo(() => {
+    let highLoss = 0;
+    let longDist = 0;
+    for (const link of report.links) {
+      if (ponFilter !== 'All' && link.onu.ponPortId !== ponFilter) continue;
+      if (link.actualTotalLossDb > 25.0) highLoss += 1;
+      if (link.distanceMeters > 3000) longDist += 1;
+    }
+    return { highLoss25Count: highLoss, longDist3kmCount: longDist };
+  }, [report.links, ponFilter]);
+
+  const filteredPonSummaries = useMemo(() => {
+    const hasFilter = distanceFilter !== 'all' || lossFilter !== 'all';
+    return report.ponSummaries
+      .filter((ps) => ponFilter === 'All' || ps.ponPortId === ponFilter)
+      .map((pon) => {
+        const nextSlots = pon.coreSlots
+          .map((slot) => {
+            const matchingLinks = hasFilter
+              ? slot.assignedLinks.filter((l) =>
+                  matchesDistanceAndLossFilters(l, distanceFilter, lossFilter)
+                )
+              : slot.assignedLinks;
+            return {
+              ...slot,
+              assignedLinks: matchingLinks,
+            };
+          })
+          .filter((slot) => (!hasFilter ? true : slot.assignedLinks.length > 0));
+
+        if (coreSortBy === 'default') {
+          return { ...pon, coreSlots: nextSlots };
+        }
+
+        const sortedSlots = [...nextSlots].sort((a, b) => {
+          const aUsed = a.assignedLinks.length > 0;
+          const bUsed = b.assignedLinks.length > 0;
+          if (aUsed !== bUsed) return aUsed ? -1 : 1;
+          if (!aUsed && !bUsed) return a.coreNumber - b.coreNumber;
+
+          const metricFor = (links: AuditedCableLink[]): number => {
+            if (coreSortBy === 'dist-desc') return Math.max(...links.map((l) => l.distanceMeters));
+            if (coreSortBy === 'dist-asc') return Math.min(...links.map((l) => l.distanceMeters));
+            if (coreSortBy === 'excess-desc') return Math.max(...links.map((l) => l.excessLossDb));
+            if (coreSortBy === 'excess-asc') return Math.min(...links.map((l) => l.excessLossDb));
+            if (coreSortBy === 'total-loss-desc') {
+              return Math.max(...links.map((l) => l.actualTotalLossDb));
+            }
+            return Math.min(...links.map((l) => l.actualTotalLossDb));
+          };
+
+          const va = metricFor(a.assignedLinks);
+          const vb = metricFor(b.assignedLinks);
+          if (
+            coreSortBy === 'dist-desc' ||
+            coreSortBy === 'excess-desc' ||
+            coreSortBy === 'total-loss-desc'
+          ) {
+            return vb - va;
+          }
+          return va - vb;
+        });
+
+        return { ...pon, coreSlots: sortedSlots };
+      });
+  }, [report.ponSummaries, ponFilter, distanceFilter, lossFilter, coreSortBy]);
 
   // Active OTDR trace link (either selected live ONU or custom manual test target)
   const activeLink: AuditedCableLink = useMemo(() => {
@@ -291,17 +596,43 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
     manualConnectorCount,
   ]);
 
-  // Apply subtle averaging ripple only when liveSweepActive is toggled on
+  // Apply subtle averaging ripple only when liveSweepActive is toggled on, plus optional fault-focus zoom
   const displayedTracePoints = useMemo(() => {
-    if (!liveSweepActive) return activeLink.tracePoints;
-    return activeLink.tracePoints.map((pt, idx) => {
-      const ripple = Number((Math.sin(sweepTick * 0.9 + idx * 0.45) * 0.18).toFixed(2));
-      return {
-        ...pt,
-        db: Math.max(-59.5, Math.min(2, +(pt.db + ripple).toFixed(2))),
-      };
-    });
-  }, [activeLink.tracePoints, liveSweepActive, sweepTick]);
+    const basePoints = !liveSweepActive
+      ? activeLink.tracePoints
+      : activeLink.tracePoints.map((pt, idx) => {
+          const ripple = Number((Math.sin(sweepTick * 0.9 + idx * 0.45) * 0.18).toFixed(2));
+          return {
+            ...pt,
+            db: Math.max(-59.5, Math.min(2, +(pt.db + ripple).toFixed(2))),
+          };
+        });
+
+    if (!traceZoomFault) return basePoints;
+
+    const focusEv =
+      (selectedEventIdx !== null
+        ? activeLink.events.find((e) => e.index === selectedEventIdx)
+        : null) ||
+      activeLink.events.find((e) => e.status === 'FAIL' || e.type === 'Break') ||
+      activeLink.events.find((e) => e.status === 'WARN') ||
+      activeLink.events[activeLink.events.length - 1];
+
+    if (!focusEv) return basePoints;
+    const windowRadiusKm = Math.max(0.25, activeLink.distanceKm * 0.28);
+    const minKm = Math.max(0, focusEv.distanceKm - windowRadiusKm);
+    const maxKm = Math.min(activeLink.distanceKm + 0.05, focusEv.distanceKm + windowRadiusKm);
+    const zoomed = basePoints.filter((pt) => pt.distanceKm >= minKm && pt.distanceKm <= maxKm);
+    return zoomed.length >= 3 ? zoomed : basePoints;
+  }, [
+    activeLink.tracePoints,
+    activeLink.events,
+    activeLink.distanceKm,
+    liveSweepActive,
+    sweepTick,
+    traceZoomFault,
+    selectedEventIdx,
+  ]);
 
   const activeIndexInFiltered = useMemo(
     () => filteredLinks.findIndex((l) => l.id === activeLink.id),
@@ -443,32 +774,276 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
       ? activeLink.events.find((e) => e.index === selectedEventIdx) || null
       : null;
 
+  const generatedWaMessage = useMemo(() => {
+    if (waReportMode === 'record' && waTargetRecord) {
+      return buildOpticalSignoffRecordWhatsAppReport(waTargetRecord);
+    }
+    if (waReportMode === 'summary') {
+      return buildOpticalAuditSummaryWhatsAppReport({
+        report,
+        filteredLinks,
+        ponFilter,
+        verdictFilter,
+        operatorName,
+      });
+    }
+    const target = waTargetLink || activeLink;
+    const isBench = !waTargetLink && manualMode;
+    return buildOpticalAuditLinkWhatsAppReport({
+      link: target,
+      operatorName,
+      signoffNote,
+      isManualBench: isBench,
+    });
+  }, [
+    waReportMode,
+    waTargetRecord,
+    waTargetLink,
+    activeLink,
+    manualMode,
+    report,
+    filteredLinks,
+    ponFilter,
+    verdictFilter,
+    operatorName,
+    signoffNote,
+  ]);
+
+  useEffect(() => {
+    if (waModalOpen) {
+      setWaCustomDraft(generatedWaMessage);
+    }
+  }, [waModalOpen, generatedWaMessage]);
+
+  const effectiveWaMessage = waCustomDraft.trim() ? waCustomDraft : generatedWaMessage;
+  const waDirectShareUrl = useMemo(
+    () => buildWhatsAppDirectTextUrl(effectiveWaMessage),
+    [effectiveWaMessage]
+  );
+
+  const openWhatsAppTraceModal = (link?: AuditedCableLink) => {
+    setWaTargetRecord(null);
+    setWaTargetLink(link || null);
+    setWaReportMode('trace');
+    setWaDispatchFeedback(null);
+    setWaCopied(false);
+    setWaModalOpen(true);
+  };
+
+  const openWhatsAppSummaryModal = () => {
+    setWaTargetRecord(null);
+    setWaTargetLink(null);
+    setWaReportMode('summary');
+    setWaDispatchFeedback(null);
+    setWaCopied(false);
+    setWaModalOpen(true);
+  };
+
+  const openWhatsAppRecordModal = (rec: CableAuditSignoffRecord) => {
+    setWaTargetLink(null);
+    setWaTargetRecord(rec);
+    setWaReportMode('record');
+    setWaDispatchFeedback(null);
+    setWaCopied(false);
+    setWaModalOpen(true);
+  };
+
+  const handleSaveWaGroupUrl = (nextUrl?: string) => {
+    const saved = saveWhatsAppGroupUrl(nextUrl ?? waGroupInput);
+    setWaGroupUrl(saved);
+    setWaGroupInput(saved);
+    setWaDispatchFeedback({
+      type: 'success',
+      text: isBn ? 'WhatsApp Group লিংক সংরক্ষণ করা হয়েছে।' : 'WhatsApp Group URL saved.',
+    });
+  };
+
+  const handleCopyWaMessage = () => {
+    void copyFaultReportToClipboard(effectiveWaMessage).then((ok) => {
+      if (ok) {
+        setWaCopied(true);
+        window.setTimeout(() => setWaCopied(false), 3000);
+        onNotify?.(
+          isBn
+            ? 'Optical Fiber Auditor রেজাল্ট কপি হয়েছে! WhatsApp Group-এ Paste করে Send করুন।'
+            : 'Optical Fiber Auditor report copied! Paste & Send in WhatsApp Group.'
+        );
+      }
+    });
+  };
+
+  const handleSendViaWaWebhook = async () => {
+    if (waSendingWebhook) return;
+    setWaSendingWebhook(true);
+    setWaDispatchFeedback(null);
+    const target = waTargetLink || activeLink;
+    const res = await dispatchFieldNotifications({
+      staffPhones: [],
+      staffNames: [operatorName || 'Network Engineer'],
+      smsMessage: effectiveWaMessage.slice(0, 1000),
+      whatsappMessage: effectiveWaMessage,
+      sendSms: false,
+      sendWhatsApp: true,
+      groupUrl: waGroupUrl,
+      meta: {
+        ponPortId:
+          waReportMode === 'record'
+            ? waTargetRecord?.ponPortId
+            : waReportMode === 'summary'
+            ? ponFilter
+            : target.onu.ponPortId,
+        customerName:
+          waReportMode === 'record'
+            ? waTargetRecord?.onuName
+            : waReportMode === 'summary'
+            ? 'Optical Audit Summary'
+            : target.customer?.fullName || target.onu.name,
+        customerPhone: waReportMode === 'trace' ? target.customer?.phone : undefined,
+        address:
+          waReportMode === 'trace'
+            ? target.customer?.address || target.onu.location
+            : undefined,
+        priority:
+          waReportMode === 'record'
+            ? waTargetRecord?.verdict === 'FAIL'
+              ? 'high'
+              : 'medium'
+            : waReportMode === 'summary'
+            ? report.kpis.failCount > 0
+              ? 'high'
+              : 'normal'
+            : target.verdict === 'FAIL'
+            ? 'high'
+            : 'medium',
+      },
+    });
+    setWaSendingWebhook(false);
+
+    if (res.ok && res.whatsapp?.sent) {
+      const msg = isBn
+        ? 'WhatsApp Group Webhook-এর মাধ্যমে অডিট রেজাল্ট পাঠানো হয়েছে!'
+        : 'Optical Audit report sent to WhatsApp Group via webhook!';
+      setWaDispatchFeedback({ type: 'success', text: msg });
+      onNotify?.(msg);
+      return;
+    }
+
+    const fallbackMsg = res.whatsapp?.configured
+      ? res.whatsapp.error || (isBn ? 'Webhook সেন্ড ব্যর্থ হয়েছে।' : 'Webhook send failed.')
+      : isBn
+      ? 'সার্ভারে WHATSAPP_WEBHOOK_URL সেট করা নেই — নিচের "Copy & Open Group" বা "Direct Share" ব্যবহার করুন।'
+      : 'Server WhatsApp webhook is not configured — use "Copy & Open Group" or "Direct Share" below.';
+    setWaDispatchFeedback({ type: 'error', text: fallbackMsg });
+  };
+
   const passPct =
     report.kpis.totalLinks > 0
       ? ((report.kpis.passCount / report.kpis.totalLinks) * 100).toFixed(1)
       : '0.0';
 
   return (
-    <div className="space-y-4">
-      {/* Top Bar: Breadcrumb / Title on left, primary actions on right */}
-      <div className="rounded-xl bg-[#0D1330] border border-[#25305C] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-[11px] font-mono text-cyan-300/90">
-            ERP OLT · {isBn ? 'অপটিক্যাল ক্যাবল অডিটর' : 'Optical Cable Auditor System'} · OTDR-5500 PRO
+    <div className="optical-fiber-auditor-container space-y-4">
+      {/* Top Bar: Precision Title + Live Telemetry Refresh Interval Controller + Actions */}
+      <div className="rounded-xl bg-[#0D1426] border border-[#232B59] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tracking-wider uppercase text-cyan-300/90">
+            <span>
+              ERP OLT · {isBn ? 'অপটিক্যাল ক্যাবল অডিটর' : 'Optical Fiber Auditor'} · OTDR-5500 PRO
+            </span>
+            <span aria-hidden="true" className="text-slate-600">·</span>
+            <span className="normal-case tracking-normal text-slate-400 tabular-nums">
+              {refreshIntervalMs > 0
+                ? isBn
+                  ? `লাইভ ${Math.round(refreshIntervalMs / 1000)}s · আপডেট ${new Date(lastTelemetryAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                  : `Live ${Math.round(refreshIntervalMs / 1000)}s · Updated ${new Date(lastTelemetryAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                : isBn
+                ? `রিফ্রেশ বন্ধ · শেষ আপডেট ${new Date(lastTelemetryAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                : `Refresh paused · Last ${new Date(lastTelemetryAt).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`}
+            </span>
           </div>
-          <h1 className="text-base sm:text-lg font-bold text-white truncate">
+          <h1 className="text-base sm:text-lg font-display font-bold text-white truncate">
             {isBn
-              ? 'অনলাইন অপটিক্যাল ক্যাবল ও OTDR-5500 অডিটর সিস্টেম'
-              : 'Online Optical Cable & OTDR-5500 Auditor System'}
+              ? 'অনলাইন অপটিক্যাল ক্যাবল ও OTDR-5500 ডিজিটাল অডিটর'
+              : 'Digital Optical Fiber & OTDR-5500 Auditor Console'}
           </h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Live Telemetry Refresh Interval Controller */}
+          <div
+            role="group"
+            aria-label={isBn ? 'লাইভ টেলিমেট্রি রিফ্রেশ ইন্টারভাল' : 'Live telemetry refresh interval'}
+            className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#0A101F] border border-[#232B59] shrink-0"
+          >
+            <span
+              className={`inline-flex items-center gap-1.5 px-1.5 text-[10.5px] font-mono font-semibold uppercase tracking-wider whitespace-nowrap ${
+                liveSweepActive ? 'text-cyan-300' : 'text-slate-400'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  liveSweepActive ? 'bg-cyan-400 animate-pulse' : 'bg-slate-500'
+                }`}
+              />
+              <span>{isBn ? 'লাইভ' : 'Live'}</span>
+            </span>
+
+            <div className="inline-flex items-center gap-0.5">
+              {TELEMETRY_INTERVAL_OPTIONS.map((opt) => {
+                const isSelected = refreshIntervalMs === opt.ms;
+                return (
+                  <button
+                    key={opt.ms}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => handleSelectRefreshInterval(opt.ms)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-mono tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'bg-cyan-600 text-white font-bold'
+                        : 'text-slate-300 hover:text-white hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <span aria-hidden="true" className="h-4 w-px bg-[#232B59] mx-0.5" />
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerTelemetrySample();
+                if (refreshIntervalMs > 0) {
+                  setNextRefreshInSec(Math.round(refreshIntervalMs / 1000));
+                }
+              }}
+              title={
+                isBn
+                  ? 'এখনই লাইভ টেলিমেট্রি রিফ্রেশ করুন'
+                  : 'Refresh live telemetry now'
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono tabular-nums text-cyan-300 hover:text-white hover:bg-white/[0.06] whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${isRefreshingPulse ? 'animate-spin' : ''}`}
+              />
+              <span>
+                {refreshIntervalMs > 0
+                  ? `${nextRefreshInSec}s`
+                  : isBn
+                  ? 'রিফ্রেশ'
+                  : 'Sync'}
+              </span>
+            </button>
+          </div>
+
           <select
             aria-label="Audit Wavelength"
             value={wavelengthNm}
             onChange={(e) => setWavelengthNm(e.target.value as AuditWavelengthNm)}
-            className="rounded-lg bg-[#080D24] border border-[#2D396B] px-2.5 py-1.5 text-xs font-mono text-cyan-200 focus:outline-none focus:border-cyan-400"
+            className="rounded-lg bg-[#0A101F] border border-[#232B59] px-2.5 py-1.5 text-xs font-mono text-cyan-200 focus:outline-none focus:border-cyan-400"
           >
             <option value="1490">λ 1490nm (PON Down · 0.25 dB/km)</option>
             <option value="1310">λ 1310nm (Upstream · 0.35 dB/km)</option>
@@ -479,7 +1054,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             aria-label="PON Filter"
             value={ponFilter}
             onChange={(e) => setPonFilter(e.target.value)}
-            className="rounded-lg bg-[#080D24] border border-[#2D396B] px-2.5 py-1.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+            className="rounded-lg bg-[#0A101F] border border-[#232B59] px-2.5 py-1.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
           >
             <option value="All">
               {isBn ? `সব PON পোর্ট (${report.kpis.totalLinks})` : `All PONs (${report.kpis.totalLinks})`}
@@ -494,7 +1069,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
           <button
             type="button"
             onClick={handleRunAutoScan}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EA580C] hover:bg-[#F97316] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Play className="w-3.5 h-3.5" />
             <span>{isBn ? 'OTDR স্ক্যান' : 'Run OTDR Scan'}</span>
@@ -504,51 +1079,81 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             type="button"
             onClick={handleExportAuditCsv}
             disabled={report.links.length === 0}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#141D47] hover:bg-[#1C275C] disabled:opacity-45 border border-[#313E78] text-slate-100 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A101F] hover:bg-[#19255A] disabled:opacity-45 border border-[#232B59] text-slate-100 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Download className="w-3.5 h-3.5 text-cyan-300" />
             <span>{isBn ? 'CSV রিপোর্ট' : 'Export CSV'}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={openWhatsAppSummaryModal}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 border border-emerald-400/50 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>{isBn ? 'WhatsApp গ্রুপ রিপোর্ট' : 'WhatsApp Group'}</span>
+          </button>
         </div>
       </div>
 
-      {/* 4-Cell Flat Fleet Audit KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 rounded-xl bg-[#0D1330] border border-[#25305C] divide-y lg:divide-y-0 lg:divide-x divide-[#25305C] overflow-hidden">
-        <div className="px-4 py-3">
-          <div className="text-[11px] text-slate-400">
+      {/* 4-Cell Precision Digital Fleet Audit KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 rounded-xl bg-[#0D1426] border border-[#232B59] divide-y lg:divide-y-0 lg:divide-x divide-[#232B59] overflow-hidden">
+        <div className="px-4 py-3.5 space-y-1">
+          <div className="text-[11px] font-medium tracking-wider uppercase text-slate-400">
             {isBn ? 'অডিটকৃত অপটিক্যাল লিংক' : 'Audited Cable Links'}
           </div>
-          <div className="text-xl font-mono font-bold text-white tabular-nums mt-0.5">
-            {report.kpis.totalLinks}
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-2xl sm:text-3xl font-mono font-bold text-white tabular-nums">
+              {report.kpis.totalLinks}
+            </span>
+            <span className="text-[11px] font-mono uppercase text-slate-400">
+              {isBn ? 'টি লিংক' : 'links'}
+            </span>
           </div>
-          <div className="text-[11px] font-mono text-cyan-300/85 tabular-nums mt-0.5">
+          <div className="text-[11px] font-mono text-cyan-300/90 tabular-nums">
             {isBn
-              ? `${report.kpis.unmappedRouteCount} টি রুট ডকুমেন্টেশন বাকি`
+              ? `${report.kpis.unmappedRouteCount} টি রুট বাকি · গড় Rx ${report.kpis.avgRxDbm ?? '--'} dBm`
               : `${report.kpis.unmappedRouteCount} unmapped · Avg Rx ${report.kpis.avgRxDbm ?? '--'} dBm`}
           </div>
         </div>
 
-        <div className="px-4 py-3">
-          <div className="text-[11px] text-[#4ADE80]">
-            {isBn ? 'PASS · স্বাভাবিক ক্যাবল' : 'PASS · Optimal Links'}
+        <div className="px-4 py-3.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-medium tracking-wider uppercase text-[#4ADE80]">
+            <span>{isBn ? 'PASS · স্বাভাবিক' : 'PASS · Optimal'}</span>
+            <span className="font-mono tabular-nums text-slate-300">{passPct}%</span>
           </div>
-          <div className="text-xl font-mono font-bold text-[#4ADE80] tabular-nums mt-0.5">
-            {report.kpis.passCount}{' '}
-            <span className="text-xs font-normal text-slate-300">({passPct}%)</span>
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-2xl sm:text-3xl font-mono font-bold text-[#4ADE80] tabular-nums">
+              {report.kpis.passCount}
+            </span>
+            <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+              / {report.kpis.totalLinks}
+            </span>
           </div>
-          <div className="text-[11px] font-mono text-slate-400 tabular-nums mt-0.5">
+          <div className="h-1.5 w-full rounded-full bg-slate-800/80 overflow-hidden">
+            <div
+              className="h-full bg-emerald-400 transition-all duration-300"
+              style={{ width: `${Math.min(100, Number(passPct) || 0)}%` }}
+            />
+          </div>
+          <div className="text-[11px] font-mono text-slate-400 tabular-nums">
             {isBn ? `গড় অতিরিক্ত লস +${report.kpis.avgExcessLossDb} dB` : `Avg Excess +${report.kpis.avgExcessLossDb} dB`}
           </div>
         </div>
 
-        <div className="px-4 py-3">
-          <div className="text-[11px] text-[#FBBF24]">
-            {isBn ? 'WARN · অতিরিক্ত লস / কোর দ্বন্দ্ব' : 'WARN · Excess Attenuation'}
+        <div className="px-4 py-3.5 space-y-1">
+          <div className="text-[11px] font-medium tracking-wider uppercase text-[#FBBF24]">
+            {isBn ? 'WARN · অতিরিক্ত লস' : 'WARN · Attenuation'}
           </div>
-          <div className="text-xl font-mono font-bold text-[#FBBF24] tabular-nums mt-0.5">
-            {report.kpis.warnCount}
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-2xl sm:text-3xl font-mono font-bold text-[#FBBF24] tabular-nums">
+              {report.kpis.warnCount}
+            </span>
+            <span className="text-[11px] font-mono uppercase text-slate-400">
+              {isBn ? 'সতর্কতা' : 'alerts'}
+            </span>
           </div>
-          <div className="text-[11px] font-mono text-slate-400 tabular-nums mt-0.5 flex flex-wrap items-center gap-1.5">
+          <div className="text-[11px] font-mono text-slate-400 tabular-nums flex flex-wrap items-center gap-1.5">
             {report.kpis.coreConflictCount > 0 ? (
               <button
                 type="button"
@@ -574,18 +1179,23 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
           </div>
         </div>
 
-        <div className="px-4 py-3">
-          <div className="text-[11px] text-[#F87171]">
-            {isBn ? 'FAIL · ক্যাবল কাটা / কনফ্লিক্ট' : 'FAIL · Cuts / Core Conflicts'}
+        <div className="px-4 py-3.5 space-y-1">
+          <div className="text-[11px] font-medium tracking-wider uppercase text-[#F87171]">
+            {isBn ? 'FAIL · কাট / কনফ্লিক্ট' : 'FAIL · Cuts / Conflicts'}
           </div>
-          <div className="text-xl font-mono font-bold text-[#F87171] tabular-nums mt-0.5">
-            {report.kpis.failCount}
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-2xl sm:text-3xl font-mono font-bold text-[#F87171] tabular-nums">
+              {report.kpis.failCount}
+            </span>
+            <span className="text-[11px] font-mono uppercase text-slate-400">
+              {isBn ? 'ক্রিটিক্যাল' : 'critical'}
+            </span>
           </div>
-          <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+          <div className="text-[11px] font-mono text-slate-400">
             {report.kpis.coreConflictCount > 0
               ? isBn
                 ? `${conflictedLinkCount}টি গ্রাহক লিংক একই কোরে কনফ্লিক্ট করছে`
-                : `${conflictedLinkCount} link(s) sharing duplicate fiber cores`
+                : `${conflictedLinkCount} link(s) sharing duplicate cores`
               : isBn
               ? 'তাৎক্ষণিক OTDR ও ফিল্ড টিম প্রয়োজন'
               : 'Requires OTDR trace & field dispatch'}
@@ -597,7 +1207,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
       {report.conflicts.length > 0 && (
         <div
           role="alert"
-          className="rounded-xl bg-[#DC2626]/14 border-2 border-[#DC2626]/65 px-4 py-3.5 space-y-2.5 shadow-lg"
+          className="rounded-xl bg-[#DC2626]/12 border border-[#DC2626]/55 px-4 py-3.5 space-y-2.5"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -634,7 +1244,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
               <button
                 type="button"
                 onClick={() => setWorkspaceTab('cores')}
-                className="px-3 py-1.5 rounded-lg bg-[#141D47] hover:bg-[#1C275C] border border-[#DC2626]/50 text-[#FCA5A5] text-xs font-semibold cursor-pointer whitespace-nowrap"
+                className="px-3 py-1.5 rounded-lg bg-[#0A101F] hover:bg-[#19255A] border border-[#DC2626]/50 text-[#FCA5A5] text-xs font-semibold cursor-pointer whitespace-nowrap"
               >
                 {isBn ? 'TIA-598 ম্যাট্রিক্স খুলুন' : 'Inspect TIA-598 Matrix'}
               </button>
@@ -645,7 +1255,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             {report.conflicts.slice(0, 4).map((c) => (
               <div
                 key={c.id}
-                className="rounded-lg bg-[#090E26]/90 border border-[#DC2626]/45 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                className="rounded-lg bg-[#0A101F] border border-[#DC2626]/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
               >
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
@@ -673,7 +1283,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                       key={ac.onuId}
                       type="button"
                       onClick={() => handleLoadTrace(ac.onuId)}
-                      className="px-2 py-1 rounded bg-[#141D47] hover:bg-orange-600/30 border border-[#313E78] hover:border-orange-400 text-[10.5px] font-mono text-cyan-200 cursor-pointer whitespace-nowrap"
+                      className="px-2 py-1 rounded bg-[#0D1426] hover:bg-cyan-600/25 border border-[#232B59] hover:border-cyan-400 text-[10.5px] font-mono text-cyan-200 cursor-pointer whitespace-nowrap"
                     >
                       {ac.customerName}
                     </button>
@@ -692,31 +1302,38 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
         </div>
       )}
 
-      {/* HARDWARE-AUTHENTIC OTDR-5500 PRO · OPTICAL FIBER AUDITOR CONSOLE */}
+      {/* SLEEK DIGITAL OTDR-5500 PRO · OPTICAL FIBER ANALYZER DISPLAY */}
       <section
-        aria-label="OTDR-5500 PRO Optical Fiber Auditor Console"
-        className="preserve-dark-surface rounded-2xl bg-[#1A1F29] border-2 border-[#EA580C]/70 shadow-2xl p-3 sm:p-4 space-y-3"
+        aria-label="OTDR-5500 PRO Digital Optical Fiber Analyzer"
+        className="preserve-dark-surface rounded-2xl bg-[#080D1A] border border-cyan-500/35 shadow-2xl p-3 sm:p-4 space-y-3"
       >
-        {/* Top Metallic Chassis Bezel Bar */}
+        {/* Top Precision Instrument Bezel Header */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="font-mono text-xs sm:text-sm font-extrabold tracking-wider text-white">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <span className="font-display text-sm sm:text-base font-extrabold tracking-tight text-white">
               OTDR-5500 PRO
             </span>
-            <span className="text-slate-500">·</span>
-            <span className="font-mono text-[11px] sm:text-xs font-semibold tracking-widest text-orange-400 uppercase">
-              OPTICAL FIBER AUDITOR
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span className="font-mono text-[11px] font-semibold tracking-wider text-cyan-300 uppercase">
+              {isBn ? 'ডিজিটাল অপটিক্যাল অ্যানালাইজার' : 'Digital Optical Analyzer'}
+            </span>
+            <span aria-hidden="true" className="hidden sm:inline text-slate-500">·</span>
+            <span className="hidden sm:inline font-mono text-[11px] text-slate-400 tabular-nums">
+              λ {wavelengthNm}nm · {activeLink.attenuationDbPerKm} dB/km · IOR 1.4677
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Target ONU Selector or Manual Bench Toggle */}
+            {/* Target ONU Selector */}
             {!manualMode && report.links.length > 0 && (
               <select
                 aria-label="Select Cable Trace"
                 value={activeLink.id}
-                onChange={(e) => handleLoadTrace(e.target.value)}
-                className="rounded bg-[#0D1118] border border-slate-700 px-2.5 py-1 text-[11px] font-mono text-cyan-200 max-w-[260px] focus:outline-none focus:border-orange-400"
+                onChange={(e) => {
+                  handleLoadTrace(e.target.value);
+                  setTraceZoomFault(false);
+                }}
+                className="rounded-lg bg-[#040811] border border-slate-700/90 px-2.5 py-1.5 text-[11px] font-mono text-cyan-200 max-w-[260px] focus:outline-none focus:border-cyan-400"
               >
                 {report.links.map((l) => (
                   <option key={l.id} value={l.id}>
@@ -727,24 +1344,38 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
               </select>
             )}
 
-            <button
-              type="button"
-              onClick={() => setManualMode((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-mono font-semibold border cursor-pointer whitespace-nowrap ${
-                manualMode
-                  ? 'bg-orange-600 text-white border-orange-400'
-                  : 'bg-[#0D1118] text-slate-300 border-slate-700 hover:text-white'
-              }`}
-            >
-              <Sliders className="w-3 h-3" />
-              <span>{manualMode ? (isBn ? 'ম্যানুয়াল বেঞ্চ চালু' : 'Manual Bench ON') : (isBn ? 'ম্যানুয়াল টেস্ট' : 'Manual Bench')}</span>
-            </button>
+            {/* Sleek Segmented Analyzer Source Switcher */}
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#040811] border border-slate-800 text-[11px] font-mono">
+              <button
+                type="button"
+                onClick={() => setManualMode(false)}
+                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                  !manualMode
+                    ? 'bg-cyan-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {isBn ? 'লাইভ ONU' : 'Live ONU'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setManualMode(true)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                  manualMode
+                    ? 'bg-cyan-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Sliders className="w-3 h-3" />
+                <span>{isBn ? 'ম্যানুয়াল বেঞ্চ' : 'Manual Bench'}</span>
+              </button>
+            </div>
           </div>
         </div>
 
         {/* Optional Manual Bench Controls inside Chassis */}
         {manualMode && (
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 rounded-lg bg-[#10151E] border border-slate-700/80 p-2.5 text-[11px]">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 rounded-xl bg-[#10151E] border border-slate-700/80 p-3 text-[11px]">
             <label className="space-y-1">
               <span className="block font-mono text-slate-400">OLT Tx (dBm)</span>
               <input
@@ -752,7 +1383,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                 step="0.1"
                 value={manualOltTxDbm}
                 onChange={(e) => setManualOltTxDbm(Number(e.target.value) || 0)}
-                className="w-full rounded bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white tabular-nums"
+                className="w-full rounded-lg bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white tabular-nums focus:outline-none focus:border-cyan-400"
               />
             </label>
             <label className="space-y-1">
@@ -763,7 +1394,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                 min={50}
                 value={manualDistanceM}
                 onChange={(e) => setManualDistanceM(Math.max(50, Number(e.target.value) || 50))}
-                className="w-full rounded bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white tabular-nums"
+                className="w-full rounded-lg bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white tabular-nums focus:outline-none focus:border-cyan-400"
               />
             </label>
             <label className="space-y-1">
@@ -771,7 +1402,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
               <select
                 value={manualSplitterRatio}
                 onChange={(e) => setManualSplitterRatio(e.target.value)}
-                className="w-full rounded bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white"
+                className="w-full rounded-lg bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white focus:outline-none focus:border-cyan-400"
               >
                 {['None', '1:2', '1:4', '1:8', '1:16', '1:32', '1:64'].map((r) => (
                   <option key={r} value={r}>
@@ -788,7 +1419,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                 max={24}
                 value={manualTjCount}
                 onChange={(e) => setManualTjCount(Math.max(1, Number(e.target.value) || 1))}
-                className="w-full rounded bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white tabular-nums"
+                className="w-full rounded-lg bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white tabular-nums focus:outline-none focus:border-cyan-400"
               />
             </label>
             <label className="space-y-1">
@@ -799,7 +1430,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                 max={8}
                 value={manualConnectorCount}
                 onChange={(e) => setManualConnectorCount(Math.max(1, Number(e.target.value) || 1))}
-                className="w-full rounded bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white tabular-nums"
+                className="w-full rounded-lg bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-white tabular-nums focus:outline-none focus:border-cyan-400"
               />
             </label>
             <label className="space-y-1">
@@ -809,39 +1440,46 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                 step="0.1"
                 value={manualActualRxDbm}
                 onChange={(e) => setManualActualRxDbm(Number(e.target.value) || -35)}
-                className="w-full rounded bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-cyan-300 tabular-nums"
+                className="w-full rounded-lg bg-[#070B12] border border-slate-700 px-2 py-1 font-mono text-cyan-300 tabular-nums focus:outline-none focus:border-cyan-400"
               />
             </label>
           </div>
         )}
 
-        {/* High-Contrast Instrument OLED Display Screen */}
-        <div className="rounded-xl bg-[#060C18] border-2 border-[#2A354D] overflow-hidden">
-          {/* Screen Top Telemetry Strip */}
+        {/* High-Contrast Digital OLED Analyzer Screen */}
+        <div className="rounded-xl bg-[#060C18] border border-[#1E2A44] overflow-hidden">
+          {/* Screen Top Telemetry Ribbon */}
           <div className="bg-[#0B1324] border-b border-[#1E2A44] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
               <span className="text-white font-bold">
-                TRACE {String(activeLink.traceNumber).padStart(2, '0')}: SM-A ({activeLink.distanceKm.toFixed(2)} km)
+                TRACE {String(activeLink.traceNumber).padStart(2, '0')} · SM-G.652D
               </span>
-              <span className="text-slate-500">·</span>
-              <span className="text-cyan-300 truncate max-w-[320px]">
-                {activeLink.customer?.fullName || activeLink.onu.name} · {activeLink.onu.ponPortId}
+              <span aria-hidden="true" className="text-slate-500">·</span>
+              <span className="text-cyan-300 truncate max-w-[300px] font-semibold">
+                {activeLink.customer?.fullName || activeLink.onu.name}
               </span>
-              <span className="text-slate-500">·</span>
-              <span className="text-slate-300 tabular-nums">λ {wavelengthNm}nm</span>
-              <span className="text-slate-500">·</span>
-              <span className="text-slate-400 tabular-nums">IOR 1.4677</span>
+              <span aria-hidden="true" className="text-slate-500">·</span>
+              <span className="text-slate-300 tabular-nums">
+                {activeLink.onu.ponPortId} / {activeLink.onu.mac}
+              </span>
+              <span aria-hidden="true" className="text-slate-500">·</span>
+              <span className="text-slate-300 tabular-nums">
+                {activeLink.distanceMeters} m ({activeLink.distanceKm.toFixed(2)} km)
+              </span>
             </div>
 
-            <div className="flex items-center gap-3 text-[11px] text-slate-300 shrink-0 tabular-nums">
+            <div className="flex items-center gap-3 text-[11px] shrink-0 tabular-nums">
               {scanningProgress !== null ? (
-                <span className="text-orange-400 font-bold">
-                  SCANNING {scanningProgress}%...
+                <span className="text-cyan-300 font-bold">
+                  SCANNING {scanningProgress}%
                 </span>
               ) : liveSweepActive ? (
-                <span className="text-cyan-300 font-semibold">AVERAGING LIVE</span>
+                <span className="inline-flex items-center gap-1.5 text-cyan-300 font-semibold">
+                  <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
+                  <span>LIVE · {Math.round(refreshIntervalMs / 1000)}s</span>
+                </span>
               ) : (
-                <span className="text-slate-400">SC/APC · READY</span>
+                <span className="text-slate-300">SC/APC · PAUSED</span>
               )}
               <Wifi className="w-3.5 h-3.5 text-cyan-300" />
               <BatteryCharging className="w-3.5 h-3.5 text-[#4ADE80]" />
@@ -851,7 +1489,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
           {scanningProgress !== null && (
             <div className="h-1 bg-[#0B1324]">
               <div
-                className="h-full bg-orange-500 transition-all duration-75"
+                className="h-full bg-cyan-400 transition-all duration-75"
                 style={{ width: `${scanningProgress}%` }}
               />
             </div>
@@ -877,7 +1515,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                       key={peer.onuId}
                       type="button"
                       onClick={() => handleLoadTrace(peer.onuId)}
-                      className="px-2 py-0.5 rounded bg-[#090E26] hover:bg-orange-600/30 border border-[#DC2626]/60 text-[#FCA5A5] cursor-pointer"
+                      className="px-2 py-0.5 rounded bg-[#070B12] hover:bg-orange-600/30 border border-[#DC2626]/60 text-[#FCA5A5] cursor-pointer"
                     >
                       {isBn ? `তুলনা: ${peer.customerName}` : `Compare: ${peer.customerName}`}
                     </button>
@@ -886,36 +1524,457 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             </div>
           )}
 
-          {/* Split Screen: Left OTDR Backscatter Graph (7 cols) + Right Event Table & Status (5 cols) */}
+          {/* 4-Channel Precision Digital Readout Strip + 12-Segment LED Optical Budget Meter */}
+          {(() => {
+            const liveSampleOffset =
+              liveSweepActive && activeLink.actualRxDbm !== null && !manualMode
+                ? Number((Math.sin(sweepTick * 1.15 + activeLink.traceNumber) * 0.05).toFixed(2))
+                : 0;
+            const rxVal =
+              activeLink.actualRxDbm !== null
+                ? Number((activeLink.actualRxDbm + liveSampleOffset).toFixed(2))
+                : null;
+            const rxNormalized =
+              rxVal === null ? 0 : Math.max(0, Math.min(100, ((rxVal - -32) / (-8 - -32)) * 100));
+            const litSegments = rxVal === null ? 0 : Math.max(1, Math.round((rxNormalized / 100) * 12));
+            return (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#1B253B] border-b border-[#1E2A44] bg-[#040811]">
+                {/* Channel 1: Optical Rx & 12-Segment LED Power Budget Meter */}
+                <div className="px-3.5 py-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10.5px] font-mono uppercase tracking-wider text-slate-400">
+                    <span>{isBn ? 'অপটিক্যাল RX পাওয়ার' : 'OPTICAL RX POWER'}</span>
+                    <span className="text-slate-300 tabular-nums">
+                      Exp {activeLink.expectedRxDbm.toFixed(2)} dBm
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-1.5 font-mono tabular-nums">
+                    <span className={`text-2xl sm:text-3xl font-bold tracking-tight ${verdictStyle.text}`}>
+                      {rxVal !== null ? rxVal.toFixed(2) : 'LOS'}
+                    </span>
+                    {rxVal !== null && (
+                      <span className="text-xs text-slate-400 uppercase">dBm</span>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <div
+                      className="grid grid-cols-12 gap-1"
+                      aria-label={`Signal meter ${litSegments} of 12 segments`}
+                    >
+                      {Array.from({ length: 12 }).map((_, idx) => {
+                        const isLit = idx < litSegments;
+                        const segColor = !isLit
+                          ? 'bg-slate-800/80'
+                          : idx < 3
+                          ? 'bg-rose-500'
+                          : idx < 6
+                          ? 'bg-amber-400'
+                          : 'bg-cyan-400';
+                        return (
+                          <span
+                            key={idx}
+                            className={`h-1.5 rounded-[2px] transition-colors ${segColor}`}
+                          />
+                        );
+                      })}
+                    </div>
+                    <div className="flex justify-between text-[9.5px] font-mono text-slate-500 tabular-nums">
+                      <span>-32 LOS</span>
+                      <span>-25 WARN</span>
+                      <span>-8 MAX</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Channel 2: Span Attenuation & Excess Loss */}
+                <div className="px-3.5 py-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10.5px] font-mono uppercase tracking-wider text-slate-400">
+                    <span>{isBn ? 'মোট স্প্যান লস' : 'TOTAL SPAN LOSS'}</span>
+                    <span className="text-slate-300 tabular-nums">
+                      Tx +{activeLink.oltTxDbm.toFixed(1)} dBm
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-1.5 font-mono tabular-nums">
+                    <span className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
+                      {activeLink.actualTotalLossDb.toFixed(2)}
+                    </span>
+                    <span className="text-xs text-slate-400 uppercase">dB</span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                    <span className="text-slate-400">
+                      Exp {activeLink.totalExpectedLossDb.toFixed(2)} dB
+                    </span>
+                    <span
+                      className={
+                        activeLink.excessLossDb > 3
+                          ? 'text-[#F87171] font-bold'
+                          : activeLink.excessLossDb > 1.5
+                          ? 'text-[#FBBF24] font-bold'
+                          : 'text-[#4ADE80] font-semibold'
+                      }
+                    >
+                      Δ +{activeLink.excessLossDb.toFixed(2)} dB
+                    </span>
+                  </div>
+                </div>
+
+                {/* Channel 3: Optical Distance & Link Margin */}
+                <div className="px-3.5 py-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10.5px] font-mono uppercase tracking-wider text-slate-400">
+                    <span>{isBn ? 'ফাইবার দূরত্ব ও মার্জিন' : 'DISTANCE & MARGIN'}</span>
+                    <span className="text-cyan-300 tabular-nums">
+                      {activeLink.splitterRatio} · {activeLink.tjCount} TJ
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2 font-mono tabular-nums">
+                    <span className="text-2xl sm:text-3xl font-bold tracking-tight text-cyan-300">
+                      {activeLink.distanceMeters}
+                    </span>
+                    <span className="text-xs text-slate-400 uppercase">m</span>
+                    <span className="text-xs text-slate-400">
+                      ({activeLink.distanceKm.toFixed(2)} km)
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                    <span className="text-slate-400">
+                      Margin:{' '}
+                      <span className={activeLink.linkMarginDb >= 2 ? 'text-cyan-300' : 'text-[#F87171]'}>
+                        {activeLink.linkMarginDb >= 0
+                          ? `+${activeLink.linkMarginDb.toFixed(2)}`
+                          : activeLink.linkMarginDb.toFixed(2)}{' '}
+                        dB
+                      </span>
+                    </span>
+                    {activeLink.distanceMismatchMeters > 120 && (
+                      <span className="text-[#FBBF24]">
+                        Mismatch Δ{activeLink.distanceMismatchMeters}m
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Channel 4: Digital Verdict & TIA-598 Core Path */}
+                <div className={`px-3.5 py-3 space-y-1.5 ${verdictStyle.bg}`}>
+                  <div className="flex items-center justify-between text-[10.5px] font-mono uppercase tracking-wider text-slate-300">
+                    <span>{isBn ? 'অডিট স্ট্যাটাস ও কোর' : 'VERDICT & CORE ROUTE'}</span>
+                    <span className="text-slate-200 truncate max-w-[130px]">
+                      {activeLink.cableTrace.feederTjName}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 font-mono">
+                    <span className={`text-2xl sm:text-3xl font-extrabold tracking-wide ${verdictStyle.text}`}>
+                      {activeLink.verdict}
+                    </span>
+                    <span className="text-[11px] font-semibold text-white truncate">
+                      {activeLink.faultCategory}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                    <span className="inline-flex items-center gap-1.5 text-slate-200">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-white/60 shrink-0"
+                        style={{ backgroundColor: activeLink.cableTrace.oltCoreColor.hex }}
+                      />
+                      <span>#{activeLink.cableTrace.oltCoreNumber}</span>
+                      <span className="text-slate-400">→</span>
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-white/60 shrink-0"
+                        style={{ backgroundColor: activeLink.cableTrace.dropCoreColor.hex }}
+                      />
+                      <span>#{activeLink.cableTrace.dropCoreNumber}</span>
+                    </span>
+                    {activeLink.hasCoreConflict ? (
+                      <span className="text-[#FCA5A5] font-bold">CONFLICT</span>
+                    ) : (
+                      <span className="text-slate-300">
+                        {isBn
+                          ? activeLink.cableTrace.dropCoreColor.nameBn
+                          : activeLink.cableTrace.dropCoreColor.nameEn}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Interactive Digital Optical Span Schematic (SVG) */}
+          <div className="bg-[#050A15] border-b border-[#1E2A44] px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5 text-[10.5px] font-mono text-slate-400">
+              <span className="uppercase tracking-wider text-cyan-300/90 font-semibold">
+                {isBn
+                  ? 'ডিজিটাল অপটিক্যাল পাথ স্কিম্যাটিক (যেকোনো ইভেন্ট পয়েন্টে ক্লিক করুন)'
+                  : 'Digital Optical Span Schematic (Click any OTDR event node to inspect)'}
+              </span>
+              <span className="tabular-nums text-slate-300">
+                OLT #{activeLink.cableTrace.oltCoreNumber} ({activeLink.cableTrace.oltCoreColor.nameEn}) →{' '}
+                {activeLink.splitterRatio} → Drop #{activeLink.cableTrace.dropCoreNumber} (
+                {activeLink.cableTrace.dropCoreColor.nameEn})
+              </span>
+            </div>
+
+            <div className="w-full overflow-x-auto">
+              <svg
+                viewBox="0 0 860 94"
+                className="w-full min-w-[620px] h-[90px] select-none"
+                role="img"
+                aria-label="Interactive Digital Optical Path Schematic"
+              >
+                {/* Calibrated span tick marks */}
+                {[0, 0.25, 0.5, 0.75, 1].map((pct) => {
+                  const tx = 85 + pct * 685;
+                  const distVal = Math.round(activeLink.distanceMeters * pct);
+                  return (
+                    <g key={pct}>
+                      <line x1={tx} y1="36" x2={tx} y2="48" stroke="#1E293B" strokeWidth="1" />
+                      <text x={tx} y="88" textAnchor="middle" fill="#475569" fontSize="8.5" fontFamily="monospace">
+                        {distVal}m
+                      </text>
+                    </g>
+                  );
+                })}
+
+                {/* Background calibrated conduit */}
+                <line x1="60" y1="42" x2="800" y2="42" stroke="#1E293B" strokeWidth="6" strokeLinecap="round" />
+                {/* Active TIA-598 Optical Fiber Core Trace */}
+                <line
+                  x1="60"
+                  y1="42"
+                  x2={
+                    activeLink.faultDistanceKm && activeLink.verdict === 'FAIL'
+                      ? Math.max(
+                          110,
+                          Math.min(
+                            780,
+                            60 + (activeLink.faultDistanceKm / Math.max(0.1, activeLink.distanceKm)) * 740
+                          )
+                        )
+                      : 800
+                  }
+                  y2="42"
+                  stroke={activeLink.cableTrace.dropCoreColor.hex || '#38BDF8'}
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                />
+                {/* Broken / attenuated trailing segment if FAIL */}
+                {activeLink.faultDistanceKm && activeLink.verdict === 'FAIL' && (
+                  <line
+                    x1={Math.max(
+                      110,
+                      Math.min(
+                        780,
+                        60 + (activeLink.faultDistanceKm / Math.max(0.1, activeLink.distanceKm)) * 740
+                      )
+                    )}
+                    y1="42"
+                    x2="800"
+                    y2="42"
+                    stroke="#EF4444"
+                    strokeWidth="2.5"
+                    strokeDasharray="6 5"
+                  />
+                )}
+
+                {/* OLT Source Endpoint */}
+                <g>
+                  <rect x="8" y="22" width="66" height="40" rx="6" fill="#0B1324" stroke="#0EA5E9" strokeWidth="1.5" />
+                  <text x="41" y="38" textAnchor="middle" fill="#E2E8F0" fontSize="10" fontFamily="monospace" fontWeight="bold">
+                    OLT TX
+                  </text>
+                  <text x="41" y="53" textAnchor="middle" fill="#38BDF8" fontSize="9.5" fontFamily="monospace">
+                    +{activeLink.oltTxDbm.toFixed(1)}dBm
+                  </text>
+                </g>
+
+                {/* ONU / End Terminal Endpoint */}
+                <g>
+                  <rect
+                    x="786"
+                    y="22"
+                    width="68"
+                    height="40"
+                    rx="6"
+                    fill="#0B1324"
+                    stroke={
+                      activeLink.verdict === 'FAIL'
+                        ? '#EF4444'
+                        : activeLink.verdict === 'WARN'
+                        ? '#F59E0B'
+                        : '#10B981'
+                    }
+                    strokeWidth="1.5"
+                  />
+                  <text x="820" y="38" textAnchor="middle" fill="#E2E8F0" fontSize="10" fontFamily="monospace" fontWeight="bold">
+                    ONU RX
+                  </text>
+                  <text
+                    x="820"
+                    y="53"
+                    textAnchor="middle"
+                    fill={
+                      activeLink.verdict === 'FAIL'
+                        ? '#F87171'
+                        : activeLink.verdict === 'WARN'
+                        ? '#FBBF24'
+                        : '#4ADE80'
+                    }
+                    fontSize="9.5"
+                    fontFamily="monospace"
+                  >
+                    {activeLink.actualRxDbm !== null ? `${activeLink.actualRxDbm.toFixed(1)}dBm` : 'LOS'}
+                  </text>
+                </g>
+
+                {/* Interactive OTDR Event Nodes Along Span */}
+                {activeLink.events
+                  .filter((ev) => ev.index > 0)
+                  .map((ev) => {
+                    const ratio = Math.max(
+                      0.08,
+                      Math.min(0.92, ev.distanceKm / Math.max(0.1, activeLink.distanceKm))
+                    );
+                    const cx = 85 + ratio * 685;
+                    const isSel = selectedEventIdx === ev.index;
+                    const nodeColor =
+                      ev.type === 'Break' || ev.status === 'FAIL'
+                        ? '#EF4444'
+                        : ev.status === 'WARN'
+                        ? '#FACC15'
+                        : ev.type === 'Splitter'
+                        ? '#A78BFA'
+                        : '#38BDF8';
+                    return (
+                      <g
+                        key={ev.index}
+                        onClick={() =>
+                          setSelectedEventIdx((prev) => (prev === ev.index ? null : ev.index))
+                        }
+                        className="cursor-pointer"
+                      >
+                        <circle
+                          cx={cx}
+                          cy={42}
+                          r={isSel ? 11 : 8}
+                          fill="#060C18"
+                          stroke={isSel ? '#FFFFFF' : nodeColor}
+                          strokeWidth={isSel ? 2.5 : 1.8}
+                        />
+                        <text
+                          x={cx}
+                          y={45.5}
+                          textAnchor="middle"
+                          fill={isSel ? '#FFFFFF' : nodeColor}
+                          fontSize="9"
+                          fontFamily="monospace"
+                          fontWeight="bold"
+                        >
+                          {ev.index}
+                        </text>
+                        <text
+                          x={cx}
+                          y={18}
+                          textAnchor="middle"
+                          fill={isSel ? '#FFFFFF' : nodeColor}
+                          fontSize="9.5"
+                          fontFamily="monospace"
+                          fontWeight={isSel ? 'bold' : 'normal'}
+                        >
+                          {ev.type}
+                        </text>
+                        <text
+                          x={cx}
+                          y={71}
+                          textAnchor="middle"
+                          fill="#94A3B8"
+                          fontSize="9"
+                          fontFamily="monospace"
+                        >
+                          {ev.distanceMeters}m ({ev.eventLossDb.toFixed(1)}dB)
+                        </text>
+                      </g>
+                    );
+                  })}
+              </svg>
+            </div>
+          </div>
+
+          {/* Split Screen: Left OTDR Backscatter Graph (7 cols) + Right Event Table & Diagnostic Readout (5 cols) */}
           <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[#1E2A44]">
             {/* LEFT 7 COLS: OTDR Backscatter Trace Graph */}
-            <div className="lg:col-span-7 p-3 sm:p-4 space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
-                <span>dB (Relative Loss / Distance km)</span>
-                <span className="tabular-nums text-cyan-300">
-                  {activeLink.attenuationDbPerKm} dB/km · {activeLink.splitterRatio} Split · {activeLink.tjCount} TJ
-                </span>
+            <div className="lg:col-span-7 p-3 sm:p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+                <div className="flex items-center gap-2">
+                  <Crosshair className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>dB (Backscatter Loss / Distance km)</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="tabular-nums text-cyan-300 mr-1">
+                    {activeLink.attenuationDbPerKm} dB/km · {activeLink.splitterRatio} · {activeLink.tjCount} TJ
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowIdealBaseline((v) => !v)}
+                    className={`px-2 py-0.5 rounded border text-[10.5px] cursor-pointer transition-colors ${
+                      showIdealBaseline
+                        ? 'bg-slate-800 border-slate-500 text-slate-100'
+                        : 'bg-[#0B1324] border-[#1E2A44] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {isBn ? 'আদর্শ লাইন' : 'G.652D Ref'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowEventMarkers((v) => !v)}
+                    className={`px-2 py-0.5 rounded border text-[10.5px] cursor-pointer transition-colors ${
+                      showEventMarkers
+                        ? 'bg-cyan-600/20 border-cyan-500/50 text-cyan-200'
+                        : 'bg-[#0B1324] border-[#1E2A44] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {isBn ? 'মার্কার' : 'Markers'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTraceZoomFault((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] cursor-pointer transition-colors ${
+                      traceZoomFault
+                        ? 'bg-cyan-600/30 border-cyan-400 text-cyan-200'
+                        : 'bg-[#0B1324] border-[#1E2A44] text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {traceZoomFault ? (
+                      <>
+                        <Minimize2 className="w-3 h-3" />
+                        <span>{isBn ? 'ফুল স্প্যান' : 'Full Span'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="w-3 h-3" />
+                        <span>{isBn ? 'ইভেন্ট জুম' : 'Focus Event'}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
-              <div className="h-64 sm:h-72 w-full bg-[#040811] border border-[#1B253B] rounded-lg p-2">
+              <div className="h-64 sm:h-72 w-full bg-[#040811] border border-[#1B253B] rounded-lg p-2 cursor-crosshair">
                 <ResponsiveContainer width="100%" height="100%">
                   <ComposedChart
                     data={displayedTracePoints}
-                    margin={{ top: 12, right: 14, left: -12, bottom: 4 }}
+                    margin={{ top: 14, right: 14, left: -12, bottom: 4 }}
                   >
                     <defs>
                       <linearGradient id="otdrBackscatterFill" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#0EA5E9" stopOpacity={0.35} />
+                        <stop offset="5%" stopColor="#06B6D4" stopOpacity={0.38} />
                         <stop offset="95%" stopColor="#0284C7" stopOpacity={0.02} />
                       </linearGradient>
                     </defs>
-                    <CartesianGrid stroke="#17233B" strokeDasharray="3 3" />
+                    <CartesianGrid stroke="#132038" strokeDasharray="3 3" />
                     <XAxis
                       dataKey="distanceKm"
                       type="number"
-                      domain={[0, 'dataMax']}
+                      domain={['dataMin', 'dataMax']}
                       tick={{ fill: '#94A3B8', fontSize: 10, fontFamily: 'monospace' }}
-                      tickFormatter={(v: number) => `${v.toFixed(1)}`}
+                      tickFormatter={(v: number) => `${v.toFixed(2)}`}
                     />
                     <YAxis
                       domain={[-60, 4]}
@@ -925,7 +1984,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                     <Tooltip
                       contentStyle={{
                         backgroundColor: '#0A1020',
-                        borderColor: '#334155',
+                        borderColor: '#1E293B',
                         borderRadius: '8px',
                         fontSize: '11px',
                         fontFamily: 'monospace',
@@ -938,49 +1997,52 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                         `Distance: ${Number(km).toFixed(3)} km (${Math.round(Number(km) * 1000)}m)`
                       }
                     />
-                    {activeLink.events
-                      .filter((ev) => ev.index > 0)
-                      .map((ev) => {
-                        const strokeColor =
-                          ev.index === selectedEventIdx
-                            ? '#FFFFFF'
-                            : ev.type === 'Break' || ev.status === 'FAIL'
-                            ? '#EF4444'
-                            : ev.type === 'Splice' || ev.status === 'WARN'
-                            ? '#FACC15'
-                            : ev.type === 'Splitter'
-                            ? '#A78BFA'
-                            : '#38BDF8';
-                        return (
-                          <ReferenceLine
-                            key={ev.index}
-                            x={ev.distanceKm}
-                            stroke={strokeColor}
-                            strokeDasharray="3 3"
-                            strokeWidth={ev.index === selectedEventIdx ? 2 : 1}
-                            label={{
-                              value: `${ev.index}:${ev.type}`,
-                              position: 'top',
-                              fill: strokeColor,
-                              fontSize: 9,
-                              fontFamily: 'monospace',
-                            }}
-                          />
-                        );
-                      })}
-                    <Line
-                      type="monotone"
-                      dataKey="expectedDb"
-                      stroke="#475569"
-                      strokeWidth={1.2}
-                      strokeDasharray="4 4"
-                      dot={false}
-                      isAnimationActive={false}
-                    />
+                    {showEventMarkers &&
+                      activeLink.events
+                        .filter((ev) => ev.index > 0)
+                        .map((ev) => {
+                          const strokeColor =
+                            ev.index === selectedEventIdx
+                              ? '#FFFFFF'
+                              : ev.type === 'Break' || ev.status === 'FAIL'
+                              ? '#EF4444'
+                              : ev.type === 'Splice' || ev.status === 'WARN'
+                              ? '#FACC15'
+                              : ev.type === 'Splitter'
+                              ? '#A78BFA'
+                              : '#38BDF8';
+                          return (
+                            <ReferenceLine
+                              key={ev.index}
+                              x={ev.distanceKm}
+                              stroke={strokeColor}
+                              strokeDasharray="3 3"
+                              strokeWidth={ev.index === selectedEventIdx ? 2 : 1}
+                              label={{
+                                value: `${ev.index}:${ev.type}`,
+                                position: 'top',
+                                fill: strokeColor,
+                                fontSize: 9,
+                                fontFamily: 'monospace',
+                              }}
+                            />
+                          );
+                        })}
+                    {showIdealBaseline && (
+                      <Line
+                        type="monotone"
+                        dataKey="expectedDb"
+                        stroke="#475569"
+                        strokeWidth={1.2}
+                        strokeDasharray="4 4"
+                        dot={false}
+                        isAnimationActive={false}
+                      />
+                    )}
                     <Area
                       type="monotone"
                       dataKey="db"
-                      stroke="#38BDF8"
+                      stroke="#22D3EE"
                       strokeWidth={2}
                       fill="url(#otdrBackscatterFill)"
                       dot={false}
@@ -990,16 +2052,28 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                 </ResponsiveContainer>
               </div>
 
-              {/* Event marker details strip */}
-              <div className="rounded bg-[#0A1120] border border-[#1B253B] px-3 py-2 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
+              {/* Digital Marker & Event Inspector Strip */}
+              <div className="rounded-lg bg-[#040811] border border-[#1B253B] px-3 py-2 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2">
                 {selectedEvent ? (
                   <>
-                    <span className="text-cyan-200">
-                      Event #{selectedEvent.index} ({selectedEvent.type}) @ {selectedEvent.distanceKm} km ({selectedEvent.distanceMeters}m)
+                    <span className="text-cyan-200 tabular-nums">
+                      Event #{selectedEvent.index} ({selectedEvent.type}) @ {selectedEvent.distanceKm.toFixed(2)} km ({selectedEvent.distanceMeters}m) · Loss {selectedEvent.eventLossDb.toFixed(2)} dB
                     </span>
-                    <span className={VERDICT_META[selectedEvent.status].text}>
-                      {isBn ? selectedEvent.noteBn : selectedEvent.noteEn}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className={VERDICT_META[selectedEvent.status].text}>
+                        {isBn ? selectedEvent.noteBn : selectedEvent.noteEn}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedEventIdx(null);
+                          setTraceZoomFault(false);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-[#0B1324] border border-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                      >
+                        {isBn ? 'রিসেট' : 'Clear'}
+                      </button>
+                    </div>
                   </>
                 ) : (
                   <>
@@ -1014,25 +2088,28 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
               </div>
             </div>
 
-            {/* RIGHT 5 COLS: Event Table + STATUS: PASS/WARN/FAIL Segmented Display */}
+            {/* RIGHT 5 COLS: Digital Event Table + Diagnosis & Field Action Readout */}
             <div className="lg:col-span-5 p-3 sm:p-4 flex flex-col justify-between gap-3">
               {/* Event Table */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11px] font-mono text-slate-300">
-                  <span className="font-bold text-white">Event Table ({activeLink.events.length})</span>
+                  <span className="font-bold text-white">
+                    {isBn ? `অপটিক্যাল ইভেন্ট টেবিল (${activeLink.events.length})` : `Event Table (${activeLink.events.length})`}
+                  </span>
                   <span className="text-slate-400">
                     {isBn ? 'ইভেন্ট ক্লিক করে মার্কার দেখুন' : 'Click row to highlight marker'}
                   </span>
                 </div>
 
-                <div className="max-h-44 overflow-y-auto rounded border border-[#1E2A44] bg-[#040811]">
+                <div className="max-h-56 overflow-y-auto rounded-lg border border-[#1E2A44] bg-[#040811]">
                   <table className="w-full text-left border-collapse text-[11px] font-mono">
                     <thead>
-                      <tr className="border-b border-[#1E2A44] text-slate-400">
+                      <tr className="border-b border-[#1E2A44] text-slate-400 bg-[#080F1E]">
                         <th className="py-1.5 px-2">#</th>
                         <th className="py-1.5 px-2">Type</th>
                         <th className="py-1.5 px-2 text-right">Dist</th>
                         <th className="py-1.5 px-2 text-right">Loss</th>
+                        <th className="py-1.5 px-2 text-right">Cumul</th>
                         <th className="py-1.5 px-2 text-right">Refl</th>
                       </tr>
                     </thead>
@@ -1058,6 +2135,9 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                             <td className={`py-1.5 px-2 text-right tabular-nums ${evTone}`}>
                               {ev.eventLossDb.toFixed(2)}dB
                             </td>
+                            <td className="py-1.5 px-2 text-right text-slate-300 tabular-nums">
+                              {ev.cumulativeDb.toFixed(1)}
+                            </td>
                             <td className="py-1.5 px-2 text-right text-slate-400 tabular-nums">
                               {ev.reflectanceDb !== null ? `${ev.reflectanceDb.toFixed(1)}` : '--'}
                             </td>
@@ -1069,85 +2149,48 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                 </div>
               </div>
 
-              {/* Hardware Segmented Verdict & Telemetry Readout */}
-              <div className={`rounded-lg border p-3 space-y-2 ${verdictStyle.bg} ${verdictStyle.border}`}>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="font-mono text-sm sm:text-base font-extrabold tracking-wide text-white">
-                    STATUS:{' '}
-                    <span className={verdictStyle.text}>{activeLink.verdict}</span>
-                  </div>
-                  <span className="font-mono text-[11px] text-slate-200 tabular-nums">
-                    {activeLink.faultCategory}
+              {/* Digital Diagnostic & Recommended Action Box */}
+              <div className="rounded-lg bg-[#040811] border border-[#1E2A44] p-3 space-y-2 text-[11px] font-mono">
+                <div className="flex items-center justify-between gap-2 border-b border-[#131C30] pb-1.5">
+                  <span className="text-cyan-300 font-bold uppercase tracking-wider">
+                    {isBn ? 'ডিজিটাল অডিট ডায়াগনসিস' : 'DIGITAL AUDIT DIAGNOSTICS'}
+                  </span>
+                  <span className={`font-bold ${verdictStyle.text}`}>
+                    {activeLink.verdict} · {activeLink.faultCategory}
                   </span>
                 </div>
-
-                <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums pt-1 border-t border-white/10">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Actual Rx:</span>
-                    <span className={`font-bold ${verdictStyle.text}`}>
-                      {activeLink.actualRxDbm !== null ? `${activeLink.actualRxDbm.toFixed(2)} dBm` : 'LOS'}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Expected Rx:</span>
-                    <span className="text-slate-100">{activeLink.expectedRxDbm.toFixed(2)} dBm</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Total Loss:</span>
-                    <span className="text-slate-100">{activeLink.actualTotalLossDb.toFixed(2)} dB</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Excess Δ:</span>
-                    <span className={activeLink.excessLossDb > 1.5 ? 'text-[#FBBF24] font-bold' : 'text-[#4ADE80]'}>
-                      +{activeLink.excessLossDb.toFixed(2)} dB
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Link Margin:</span>
-                    <span className="text-cyan-300">
-                      {activeLink.linkMarginDb >= 0 ? `+${activeLink.linkMarginDb.toFixed(2)}` : activeLink.linkMarginDb.toFixed(2)} dB
-                    </span>
-                  </div>
-                  <div className="flex justify-between items-center gap-2">
-                    <span className="text-slate-400">Core Path:</span>
-                    <span
-                      className={
-                        activeLink.hasCoreConflict
-                          ? 'text-[#FCA5A5] font-bold flex items-center gap-1.5'
-                          : 'text-slate-100'
-                      }
-                    >
-                      #{activeLink.cableTrace.oltCoreNumber} → #{activeLink.cableTrace.dropCoreNumber}
-                      {activeLink.hasCoreConflict && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#DC2626]/30 border border-[#DC2626]/70 text-[9.5px] text-[#FCA5A5]">
-                          CONFLICT
-                        </span>
-                      )}
-                    </span>
-                  </div>
+                <div className="text-slate-200 leading-relaxed">
+                  {isBn ? activeLink.diagnosisBn : activeLink.diagnosisEn}
+                </div>
+                <div className="pt-1 border-t border-[#131C30] text-cyan-300">
+                  {isBn ? 'করণীয়: ' : 'Action: '}
+                  {isBn ? activeLink.recommendedActionBn : activeLink.recommendedActionEn}
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Bottom Physical Function Keys (F1-F5, Ticket) + Hardware LEDs */}
+        {/* Bottom Physical Function Keys (F1-F5, WhatsApp, Ticket) + Hardware Status */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleRunAutoScan}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#272F3F] hover:bg-[#343E52] border border-slate-600 text-xs font-mono text-white cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161F33] hover:bg-[#1F2C47] border border-slate-700 text-xs font-mono text-white cursor-pointer whitespace-nowrap transition-colors"
             >
-              <Play className="w-3.5 h-3.5 text-orange-400" />
+              <Play className="w-3.5 h-3.5 text-cyan-400" />
               <span>F1 · Auto Scan</span>
             </button>
 
             <button
               type="button"
-              onClick={() => handleStepTrace(-1)}
+              onClick={() => {
+                handleStepTrace(-1);
+                setTraceZoomFault(false);
+              }}
               disabled={filteredLinks.length === 0}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#272F3F] hover:bg-[#343E52] disabled:opacity-45 border border-slate-600 text-xs font-mono text-slate-200 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#161F33] hover:bg-[#1F2C47] disabled:opacity-45 border border-slate-700 text-xs font-mono text-slate-200 cursor-pointer whitespace-nowrap transition-colors"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
               <span>F2 · Prev</span>
@@ -1155,9 +2198,12 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
 
             <button
               type="button"
-              onClick={() => handleStepTrace(1)}
+              onClick={() => {
+                handleStepTrace(1);
+                setTraceZoomFault(false);
+              }}
               disabled={filteredLinks.length === 0}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#272F3F] hover:bg-[#343E52] disabled:opacity-45 border border-slate-600 text-xs font-mono text-slate-200 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#161F33] hover:bg-[#1F2C47] disabled:opacity-45 border border-slate-700 text-xs font-mono text-slate-200 cursor-pointer whitespace-nowrap transition-colors"
             >
               <span>F3 · Next</span>
               <ChevronRight className="w-3.5 h-3.5" />
@@ -1165,42 +2211,61 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
 
             <button
               type="button"
-              onClick={() => setLiveSweepActive((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded border text-xs font-mono cursor-pointer whitespace-nowrap ${
+              onClick={() =>
+                handleSelectRefreshInterval(
+                  liveSweepActive ? 0 : lastNonZeroIntervalRef.current
+                )
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-mono cursor-pointer whitespace-nowrap transition-colors ${
                 liveSweepActive
                   ? 'bg-cyan-600/25 border-cyan-400 text-cyan-200'
-                  : 'bg-[#272F3F] hover:bg-[#343E52] border-slate-600 text-slate-200'
+                  : 'bg-[#161F33] hover:bg-[#1F2C47] border-slate-700 text-slate-200'
               }`}
             >
               <Activity className="w-3.5 h-3.5" />
-              <span>F4 · {liveSweepActive ? 'Live ON' : 'Live Sweep'}</span>
+              <span>
+                F4 · {liveSweepActive ? `Live (${Math.round(refreshIntervalMs / 1000)}s)` : 'Live Paused'}
+              </span>
             </button>
 
-            <input
-              type="text"
-              value={signoffNote}
-              onChange={(e) => setSignoffNote(e.target.value)}
-              placeholder={isBn ? 'অডিট নোট লিখুন...' : 'Technician note...'}
-              className="w-40 sm:w-48 rounded bg-[#0D1118] border border-slate-700 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
-            />
+            {!readOnly && (
+              <>
+                <input
+                  type="text"
+                  value={signoffNote}
+                  onChange={(e) => setSignoffNote(e.target.value)}
+                  placeholder={isBn ? 'অডিট নোট লিখুন...' : 'Technician note...'}
+                  className="w-40 sm:w-48 rounded-lg bg-[#070B12] border border-slate-700 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                />
+
+                <button
+                  type="button"
+                  onClick={() => handleSaveSignoff(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-mono font-semibold cursor-pointer whitespace-nowrap transition-colors"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>F5 · Save Sign-off</span>
+                </button>
+              </>
+            )}
 
             <button
               type="button"
-              onClick={() => handleSaveSignoff(false)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-mono font-semibold cursor-pointer whitespace-nowrap"
+              onClick={() => openWhatsAppTraceModal()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 border border-emerald-400/50 text-white text-xs font-mono font-semibold cursor-pointer whitespace-nowrap transition-colors"
             >
-              <Save className="w-3.5 h-3.5" />
-              <span>F5 · Save Sign-off</span>
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>{isBn ? 'WhatsApp-এ পাঠান' : 'Send WhatsApp'}</span>
             </button>
 
-            {onDispatchToFieldStaff && !manualMode && (
+            {!readOnly && onDispatchToFieldStaff && !manualMode && (
               <button
                 type="button"
                 onClick={() => {
                   onDispatchToFieldStaff(activeLink.onu, activeLink.customer);
                   handleSaveSignoff(true);
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#272F3F] hover:bg-rose-600/30 border border-rose-500/50 text-rose-200 text-xs font-mono font-semibold cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161F33] hover:bg-rose-600/30 border border-rose-500/50 text-rose-200 text-xs font-mono font-semibold cursor-pointer whitespace-nowrap transition-colors"
               >
                 <Send className="w-3.5 h-3.5 text-rose-400" />
                 <span>{isBn ? 'ফিল্ড টিকেট পাঠান' : 'Dispatch Ticket'}</span>
@@ -1208,44 +2273,25 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             )}
           </div>
 
-          {/* Hardware Chassis LEDs */}
-          <div className="flex items-center gap-4 text-[10.5px] font-mono text-slate-300 px-2">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-sky-400" />
-              <span>PWR</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  activeLink.verdict === 'FAIL' ? 'bg-slate-600' : 'bg-[#16A34A]'
-                }`}
-              />
-              <span>LINK/ACT</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  activeLink.verdict === 'FAIL'
-                    ? 'bg-[#DC2626]'
-                    : activeLink.verdict === 'WARN'
-                    ? 'bg-[#D97706]'
-                    : 'bg-slate-600'
-                }`}
-              />
-              <span>FAIL</span>
+          {/* Real Instrument State Readout */}
+          <div className="flex items-center gap-3 text-[10.5px] font-mono text-slate-300 px-2">
+            <span className="text-sky-400">PWR: OK</span>
+            <span aria-hidden="true" className="text-slate-600">/</span>
+            <span className={activeLink.verdict === 'FAIL' ? 'text-rose-400' : 'text-emerald-400'}>
+              {activeLink.verdict === 'FAIL' ? 'LINK: FAULT' : 'LINK: SYNC'}
             </span>
           </div>
         </div>
       </section>
 
       {/* Workspace Sub-Tabs Below OTDR Instrument */}
-      <div className="rounded-xl bg-[#0D1330] border border-[#25305C] overflow-hidden">
-        <div className="px-4 py-3 bg-[#090E26] border-b border-[#25305C] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1">
+      <div className="rounded-xl bg-[#0D1426] border border-[#232B59]">
+        <div className="rounded-t-xl px-4 py-3 bg-[#0A101F] border-b border-[#232B59] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#080D1A] border border-[#232B59]">
             <button
               type="button"
               onClick={() => setWorkspaceTab('matrix')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                 workspaceTab === 'matrix'
                   ? 'bg-cyan-600 text-white'
                   : 'text-slate-300 hover:bg-white/[0.05]'
@@ -1262,7 +2308,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             <button
               type="button"
               onClick={() => setWorkspaceTab('cores')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                 workspaceTab === 'cores'
                   ? 'bg-cyan-600 text-white'
                   : 'text-slate-300 hover:bg-white/[0.05]'
@@ -1279,7 +2325,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             <button
               type="button"
               onClick={() => setWorkspaceTab('history')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                 workspaceTab === 'history'
                   ? 'bg-cyan-600 text-white'
                   : 'text-slate-300 hover:bg-white/[0.05]'
@@ -1294,16 +2340,222 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             </button>
           </div>
 
-          {onOpenRouteDirectory && (
-            <button
-              type="button"
-              onClick={onOpenRouteDirectory}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#141D47] hover:bg-[#1C275C] border border-[#313E78] text-xs text-cyan-200 cursor-pointer whitespace-nowrap"
-            >
-              <Wrench className="w-3.5 h-3.5" />
-              <span>{isBn ? 'TJ ও রুট এডিটর খুলুন' : 'Open TJ & Route Editor'}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {workspaceTab !== 'history' && (
+              <div ref={coreFilterDropdownRef} className="relative">
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  aria-expanded={coreFilterMenuOpen}
+                  onClick={() => setCoreFilterMenuOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-mono cursor-pointer whitespace-nowrap transition-colors ${
+                    hasActiveCoreDistLossFilter
+                      ? 'bg-cyan-600/20 border-cyan-400 text-cyan-200 font-semibold'
+                      : 'bg-[#0A101F] hover:bg-[#19255A] border-[#232B59] text-slate-200'
+                  }`}
+                >
+                  <Sliders className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span className="max-w-[240px] truncate">
+                    {!hasActiveCoreDistLossFilter
+                      ? isBn
+                        ? 'দূরত্ব ও লস ফিল্টার / সর্ট'
+                        : 'Filter & Sort: Distance / Loss'
+                      : [
+                          distanceFilter !== 'all'
+                            ? distanceFilter === 'short'
+                              ? '≤500m'
+                              : distanceFilter === 'medium'
+                              ? '500–1500m'
+                              : distanceFilter === 'long'
+                              ? '>1500m'
+                              : distanceFilter === 'gt-3km'
+                              ? '>3 km'
+                              : 'Mismatch >120m'
+                            : null,
+                          lossFilter !== 'all'
+                            ? lossFilter === 'nominal'
+                              ? '≤1.5dB Δ'
+                              : lossFilter === 'elevated'
+                              ? '>1.5dB Δ'
+                              : lossFilter === 'critical'
+                              ? '>3dB Δ'
+                              : lossFilter === 'gt-25db'
+                              ? '>25 dB'
+                              : 'Span ≥24dB'
+                            : null,
+                          coreSortBy !== 'default'
+                            ? coreSortBy === 'dist-desc'
+                              ? 'Dist ↓'
+                              : coreSortBy === 'dist-asc'
+                              ? 'Dist ↑'
+                              : coreSortBy === 'excess-desc'
+                              ? 'Excess Δ ↓'
+                              : coreSortBy === 'excess-asc'
+                              ? 'Excess Δ ↑'
+                              : coreSortBy === 'total-loss-desc'
+                              ? 'Span Loss ↓'
+                              : 'Span Loss ↑'
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
+                      coreFilterMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {coreFilterMenuOpen && (
+                  <div
+                    role="dialog"
+                    aria-label={
+                      isBn
+                        ? 'দূরত্ব ও অ্যাটেনুয়েশন লস অনুযায়ী অপটিক্যাল কোর সর্ট ও ফিল্টার'
+                        : 'Sort and filter optical cores by physical distance and attenuation loss'
+                    }
+                    className="absolute right-0 mt-1.5 z-40 w-[320px] sm:w-[372px] rounded-xl bg-[#0D1426] border border-[#232B59] shadow-2xl p-3.5 space-y-3"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="text-[10.5px] font-mono font-semibold uppercase tracking-wider text-cyan-300">
+                        {isBn ? 'সর্ট অর্ডার (দূরত্ব / লস)' : 'Sort Order (Distance / Attenuation)'}
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          [
+                            { id: 'default', label: isBn ? 'ডিফল্ট অর্ডার' : 'Default Order' },
+                            { id: 'dist-desc', label: isBn ? 'দূরত্ব ↓ (দীর্ঘতম)' : 'Distance ↓ Longest' },
+                            { id: 'dist-asc', label: isBn ? 'দূরত্ব ↑ (নিকটতম)' : 'Distance ↑ Shortest' },
+                            { id: 'excess-desc', label: isBn ? 'অতিরিক্ত লস ↓' : 'Excess Δ ↓ Highest' },
+                            { id: 'excess-asc', label: isBn ? 'অতিরিক্ত লস ↑' : 'Excess Δ ↑ Lowest' },
+                            { id: 'total-loss-desc', label: isBn ? 'মোট স্প্যান লস ↓' : 'Total Loss ↓ Highest' },
+                            { id: 'total-loss-asc', label: isBn ? 'মোট স্প্যান লস ↑' : 'Total Loss ↑ Lowest' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setCoreSortBy(opt.id)}
+                            className={`px-2 py-1.5 rounded-md border text-[11px] font-mono text-left cursor-pointer whitespace-nowrap truncate transition-colors ${
+                              coreSortBy === opt.id
+                                ? 'bg-cyan-600 border-cyan-400 text-white font-semibold'
+                                : 'bg-[#0A101F] border-[#232B59] text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 pt-2 border-t border-[#1E293B]">
+                      <div className="text-[10.5px] font-mono font-semibold uppercase tracking-wider text-cyan-300">
+                        {isBn ? 'ফিজিক্যাল দূরত্ব ফিল্টার' : 'Physical Distance Filter'}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            { id: 'all', label: isBn ? 'সব দূরত্ব' : 'All Spans' },
+                            { id: 'short', label: '≤ 500 m' },
+                            { id: 'medium', label: '500–1500 m' },
+                            { id: 'long', label: '> 1500 m' },
+                            { id: 'gt-3km', label: '> 3 km' },
+                            { id: 'mismatch', label: isBn ? 'অমিল > 120m' : 'Mismatch > 120m' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setDistanceFilter(opt.id)}
+                            className={`px-2 py-1 rounded-md border text-[11px] font-mono tabular-nums cursor-pointer whitespace-nowrap transition-colors ${
+                              distanceFilter === opt.id
+                                ? 'bg-cyan-600 border-cyan-400 text-white font-semibold'
+                                : 'bg-[#0A101F] border-[#232B59] text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 pt-2 border-t border-[#1E293B]">
+                      <div className="text-[10.5px] font-mono font-semibold uppercase tracking-wider text-cyan-300">
+                        {isBn ? 'অ্যাটেনুয়েশন লস ফিল্টার' : 'Attenuation Loss Filter'}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            { id: 'all', label: isBn ? 'সব লস লেভেল' : 'All Loss' },
+                            { id: 'nominal', label: 'Optimal ≤ 1.5 dB Δ' },
+                            { id: 'elevated', label: 'Elevated > 1.5 dB Δ' },
+                            { id: 'critical', label: 'Critical > 3.0 dB Δ' },
+                            { id: 'high-span', label: 'Total Span ≥ 24 dB' },
+                            { id: 'gt-25db', label: 'High Loss > 25 dB' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setLossFilter(opt.id)}
+                            className={`px-2 py-1 rounded-md border text-[11px] font-mono tabular-nums cursor-pointer whitespace-nowrap transition-colors ${
+                              lossFilter === opt.id
+                                ? 'bg-cyan-600 border-cyan-400 text-white font-semibold'
+                                : 'bg-[#0A101F] border-[#232B59] text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#1E293B] text-[11px] font-mono">
+                      <span className="text-slate-400 tabular-nums">
+                        {isBn
+                          ? `${filteredLinks.length}টি কোর মিলেছে`
+                          : `${filteredLinks.length} matching core(s)`}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {hasActiveCoreDistLossFilter && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDistanceFilter('all');
+                              setLossFilter('all');
+                              setCoreSortBy('default');
+                            }}
+                            className="px-2 py-1 rounded-md bg-[#0A101F] border border-[#232B59] text-slate-300 hover:text-white cursor-pointer"
+                          >
+                            {isBn ? 'রিসেট' : 'Reset'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setCoreFilterMenuOpen(false)}
+                          className="px-2.5 py-1 rounded-md bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
+                        >
+                          {isBn ? 'ঠিক আছে' : 'Apply'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {onOpenRouteDirectory && (
+              <button
+                type="button"
+                onClick={onOpenRouteDirectory}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0A101F] hover:bg-[#19255A] border border-[#232B59] text-xs text-cyan-200 cursor-pointer whitespace-nowrap transition-colors"
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                <span>{isBn ? 'TJ ও রুট এডিটর খুলুন' : 'Open TJ & Route Editor'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {/* TAB 1: CABLE LINK AUDIT MATRIX */}
@@ -1335,14 +2587,14 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                     key={f.id}
                     type="button"
                     onClick={() => setVerdictFilter(f.id)}
-                    className={`px-2.5 py-1 rounded border text-xs font-mono cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-mono cursor-pointer transition-colors ${
                       verdictFilter === f.id
                         ? f.id === 'Conflicts'
                           ? 'bg-[#DC2626] border-[#F87171] text-white font-semibold'
                           : 'bg-cyan-600 border-cyan-400 text-white font-semibold'
                         : f.id === 'Conflicts' && conflictedLinkCount > 0
                         ? 'bg-[#DC2626]/15 border-[#DC2626]/60 text-[#FCA5A5] hover:bg-[#DC2626]/25 font-semibold'
-                        : 'bg-[#080D24] border-[#283363] text-slate-300 hover:text-white'
+                        : 'bg-[#0A101F] border-[#232B59] text-slate-300 hover:text-white'
                     }`}
                   >
                     {f.label}
@@ -1357,13 +2609,75 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={isBn ? 'নাম, MAC, TJ বক্স বা কালার খুঁজুন...' : 'Search ONU, MAC, TJ box, color...'}
-                  className="w-64 rounded-lg bg-[#080D24] border border-[#2D396B] pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                  className="w-64 rounded-lg bg-[#0A101F] border border-[#232B59] pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                 />
               </div>
             </div>
 
+            {/* Quick Preset Filters right above Audited Cores Table */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-1 border-b border-[#1E293B]">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-[11px] font-mono uppercase tracking-wider text-slate-400 mr-1">
+                  {isBn ? 'দ্রুত প্রিসেট:' : 'Quick Presets:'}
+                </span>
+
+                <button
+                  type="button"
+                  aria-pressed={lossFilter === 'gt-25db'}
+                  onClick={() =>
+                    setLossFilter((prev) => (prev === 'gt-25db' ? 'all' : 'gt-25db'))
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-mono tabular-nums cursor-pointer whitespace-nowrap transition-colors ${
+                    lossFilter === 'gt-25db'
+                      ? 'bg-amber-600/25 border-amber-400 text-amber-200 font-semibold'
+                      : 'bg-[#0A101F] border-[#232B59] text-slate-300 hover:text-white hover:border-amber-400/50'
+                  }`}
+                >
+                  <span>
+                    {isBn
+                      ? `উচ্চ লস (>25 dB) (${highLoss25Count})`
+                      : `High Attenuation (>25 dB) (${highLoss25Count})`}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={distanceFilter === 'gt-3km'}
+                  onClick={() =>
+                    setDistanceFilter((prev) => (prev === 'gt-3km' ? 'all' : 'gt-3km'))
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-mono tabular-nums cursor-pointer whitespace-nowrap transition-colors ${
+                    distanceFilter === 'gt-3km'
+                      ? 'bg-cyan-600/25 border-cyan-400 text-cyan-200 font-semibold'
+                      : 'bg-[#0A101F] border-[#232B59] text-slate-300 hover:text-white hover:border-cyan-400/50'
+                  }`}
+                >
+                  <span>
+                    {isBn
+                      ? `দীর্ঘ কোর (>3 km) (${longDist3kmCount})`
+                      : `Long Distance (>3 km) (${longDist3kmCount})`}
+                  </span>
+                </button>
+              </div>
+
+              {hasActiveCoreDistLossFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDistanceFilter('all');
+                    setLossFilter('all');
+                    setCoreSortBy('default');
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono text-cyan-300 hover:text-white cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>{isBn ? 'প্রিসেট পরিষ্কার' : 'Clear Presets'}</span>
+                </button>
+              )}
+            </div>
+
             {filteredLinks.length === 0 ? (
-              <div className="rounded-lg bg-[#080D24] border border-dashed border-[#2D396B] p-8 text-center space-y-3">
+              <div className="rounded-lg bg-[#0A101F] border border-dashed border-[#232B59] p-8 text-center space-y-3">
                 <Radio className="w-6 h-6 text-cyan-400 mx-auto" />
                 <div className="text-sm font-semibold text-white">
                   {onus.length === 0
@@ -1388,7 +2702,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                     <button
                       type="button"
                       onClick={() => setManualMode(true)}
-                      className="px-3.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-xs font-semibold cursor-pointer"
+                      className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer"
                     >
                       {isBn ? 'ম্যানুয়াল OTDR বেঞ্চ চালু করুন' : 'Open Manual OTDR Bench'}
                     </button>
@@ -1399,8 +2713,11 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                         setSearchQuery('');
                         setVerdictFilter('All');
                         setPonFilter('All');
+                        setDistanceFilter('all');
+                        setLossFilter('all');
+                        setCoreSortBy('default');
                       }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#141D47] border border-[#313E78] text-xs text-cyan-200 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D1426] border border-[#232B59] text-xs text-cyan-200 cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       <span>{isBn ? 'ফিল্টার রিসেট' : 'Reset Filters'}</span>
@@ -1412,7 +2729,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-[#25305C] text-slate-400">
+                    <tr className="border-b border-[#232B59] text-slate-400">
                       <th className="py-2.5 px-3 whitespace-nowrap">PON / ONU</th>
                       <th className="py-2.5 px-3 whitespace-nowrap">
                         {isBn ? 'গ্রাহক ও রুট (TJ)' : 'Customer & Feeder Path'}
@@ -1420,12 +2737,12 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                       <th className="py-2.5 px-3 whitespace-nowrap">TIA-598 Core</th>
                       <th className="py-2.5 px-3 whitespace-nowrap text-right">Dist (m)</th>
                       <th className="py-2.5 px-3 whitespace-nowrap text-right">Exp / Actual Rx</th>
-                      <th className="py-2.5 px-3 whitespace-nowrap text-right">Excess Δ</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap text-right">Loss / Excess Δ</th>
                       <th className="py-2.5 px-3 whitespace-nowrap">Verdict</th>
                       <th className="py-2.5 px-3 whitespace-nowrap text-right">Action</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#1C254B]">
+                  <tbody className="divide-y divide-[#1E293B]">
                     {filteredLinks.map((link) => {
                       const isActive = !manualMode && activeLink.id === link.id;
                       const vm = VERDICT_META[link.verdict];
@@ -1444,8 +2761,8 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                           className={`transition-colors ${
                             link.hasCoreConflict
                               ? isActive
-                                ? 'bg-[#DC2626]/22 border-l-2 border-l-[#F87171]'
-                                : 'bg-[#DC2626]/10 border-l-2 border-l-[#DC2626] hover:bg-[#DC2626]/18'
+                                ? 'bg-[#DC2626]/22'
+                                : 'bg-[#DC2626]/10 hover:bg-[#DC2626]/18'
                               : isActive
                               ? 'bg-cyan-500/12'
                               : 'hover:bg-white/[0.03]'
@@ -1505,7 +2822,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                             </div>
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap tabular-nums">
-                            <span
+                            <div
                               className={
                                 link.excessLossDb > 3
                                   ? 'text-[#F87171] font-bold'
@@ -1515,7 +2832,10 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                               }
                             >
                               +{link.excessLossDb.toFixed(2)} dB
-                            </span>
+                            </div>
+                            <div className="text-[10.5px] text-slate-400">
+                              Span {link.actualTotalLossDb.toFixed(1)} dB
+                            </div>
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap">
                             <div className={`inline-flex items-center gap-1 font-mono font-bold ${vm.text}`}>
@@ -1541,16 +2861,28 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                               <button
                                 type="button"
                                 onClick={() => handleLoadTrace(link.id)}
-                                className="px-2.5 py-1 rounded bg-orange-600/20 hover:bg-orange-600/35 border border-orange-500/45 text-[11px] font-mono font-semibold text-orange-200 cursor-pointer"
+                                className="px-2.5 py-1 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-500/45 text-[11px] font-mono font-semibold text-cyan-200 cursor-pointer transition-colors"
                               >
                                 {isBn ? 'OTDR লোড' : 'Load Trace'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openWhatsAppTraceModal(link)}
+                                title={
+                                  isBn
+                                    ? 'এই লাইনের অডিট রেজাল্ট WhatsApp Group-এ পাঠান'
+                                    : 'Send OTDR result to WhatsApp Group'
+                                }
+                                className="p-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/45 text-emerald-300 cursor-pointer"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
                               </button>
                               {onInspectLine && (
                                 <button
                                   type="button"
                                   onClick={() => onInspectLine(link.onu)}
                                   title="Inspect Optical Path"
-                                  className="p-1.5 rounded bg-[#141D47] hover:bg-[#1E2B66] border border-[#313E78] text-cyan-200 cursor-pointer"
+                                  className="p-1.5 rounded-lg bg-[#0A101F] hover:bg-[#19255A] border border-[#232B59] text-cyan-200 cursor-pointer"
                                 >
                                   <Eye className="w-3.5 h-3.5" />
                                 </button>
@@ -1560,7 +2892,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                                   type="button"
                                   onClick={() => onDispatchToFieldStaff(link.onu, link.customer)}
                                   title="Dispatch Field Technician"
-                                  className="p-1.5 rounded bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 cursor-pointer"
+                                  className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/40 text-rose-300 cursor-pointer"
                                 >
                                   <Send className="w-3.5 h-3.5" />
                                 </button>
@@ -1581,7 +2913,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
         {workspaceTab === 'cores' && (
           <div className="p-4 space-y-4">
             {report.conflicts.length > 0 && (
-              <div className="rounded-lg bg-[#DC2626]/12 border-2 border-[#DC2626]/55 p-3.5 space-y-2.5">
+              <div className="rounded-lg bg-[#DC2626]/12 border border-[#DC2626]/55 p-3.5 space-y-2.5">
                 <div className="text-xs font-bold text-[#FCA5A5] flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 text-[#F87171] shrink-0" />
                   <span>
@@ -1619,7 +2951,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                             key={ac.onuId}
                             type="button"
                             onClick={() => handleLoadTrace(ac.onuId)}
-                            className="px-2.5 py-1 rounded bg-[#141D47] hover:bg-orange-600/30 border border-[#313E78] hover:border-orange-400 text-[11px] font-mono text-cyan-200 cursor-pointer"
+                            className="px-2.5 py-1 rounded-lg bg-[#0A101F] hover:bg-cyan-600/30 border border-[#232B59] hover:border-cyan-400 text-[11px] font-mono text-cyan-200 cursor-pointer"
                           >
                             {isBn ? `ট্রেস: ${ac.customerName}` : `Inspect: ${ac.customerName}`}
                           </button>
@@ -1632,16 +2964,14 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {report.ponSummaries
-                .filter((ps) => ponFilter === 'All' || ps.ponPortId === ponFilter)
-                .map((pon) => (
+              {filteredPonSummaries.map((pon) => (
                   <div
                     key={pon.ponPortId}
-                    className={`rounded-lg bg-[#080D24] border p-3.5 space-y-3 ${
-                      pon.conflictCount > 0 ? 'border-[#DC2626]/55' : 'border-[#25305C]'
+                    className={`rounded-xl bg-[#0A101F] border p-3.5 space-y-3 ${
+                      pon.conflictCount > 0 ? 'border-[#DC2626]/55' : 'border-[#232B59]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 border-b border-[#1D2750] pb-2">
+                    <div className="flex items-center justify-between gap-2 border-b border-[#1E293B] pb-2">
                       <div>
                         <div className="text-sm font-bold text-white font-mono flex items-center gap-2">
                           <span>
@@ -1658,7 +2988,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                         </div>
                       </div>
                       <div className="flex flex-col items-end gap-1 font-mono text-[11px] tabular-nums">
-                        {onChangePonCableCores && (
+                        {!readOnly && onChangePonCableCores && (
                           <select
                             aria-label={`${pon.ponPortId} Core Count`}
                             value={pon.capacity}
@@ -1668,7 +2998,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                                 Number(e.target.value) as FiberCableCoreCount
                               )
                             }
-                            className="rounded bg-[#0F173B] border border-cyan-500/45 px-1.5 py-0.5 text-[10.5px] text-cyan-200 cursor-pointer"
+                            className="rounded bg-[#0D1426] border border-cyan-500/45 px-1.5 py-0.5 text-[10.5px] text-cyan-200 cursor-pointer"
                           >
                             {FIBER_CABLE_CORE_OPTIONS.map((c) => (
                               <option key={c} value={c}>
@@ -1687,72 +3017,94 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {pon.coreSlots.map((slot) => {
-                        const used = slot.assignedLinks.length > 0;
-                        const toneClass = slot.hasConflict
-                          ? 'border-[#DC2626] ring-1 ring-[#DC2626]/50 bg-[#DC2626]/16'
-                          : slot.hasFault
-                          ? 'border-[#D97706]/55 bg-[#D97706]/10'
-                          : used
-                          ? 'border-[#2D3B73] bg-[#0F173B]'
-                          : 'border-[#16A34A]/35 bg-[#16A34A]/5';
-                        return (
-                          <button
-                            key={slot.coreNumber}
-                            type="button"
-                            disabled={!used}
-                            onClick={() => {
-                              const firstTarget =
-                                slot.assignedLinks.find((l) => l.hasCoreConflict) ||
-                                slot.assignedLinks[0];
-                              if (firstTarget) {
-                                handleLoadTrace(firstTarget.id);
-                              }
-                            }}
-                            className={`rounded border px-2.5 py-2 text-left text-[11px] transition-colors ${
-                              used ? 'cursor-pointer hover:border-cyan-400' : 'cursor-default'
-                            } ${toneClass}`}
-                          >
-                            <div className="flex items-center justify-between gap-1 font-mono">
-                              <span className="inline-flex items-center gap-1.5 text-white font-semibold">
-                                <span
-                                  className="w-2.5 h-2.5 rounded-full border border-white/50 shrink-0"
-                                  style={{ backgroundColor: slot.color.hex }}
-                                />
-                                #{slot.coreNumber} {isBn ? slot.color.nameBn : slot.color.nameEn}
-                              </span>
-                              {slot.hasConflict ? (
-                                <span className="px-1 py-0.5 rounded bg-[#DC2626] text-[9px] font-bold text-white">
-                                  CONFLICT
-                                </span>
-                              ) : (
-                                <span
-                                  className={
-                                    used ? 'text-cyan-300 tabular-nums' : 'text-[#4ADE80]'
-                                  }
-                                >
-                                  {used ? `${slot.assignedLinks.length}` : 'Free'}
-                                </span>
-                              )}
-                            </div>
-                            <div
-                              className={`text-[10.5px] truncate mt-0.5 ${
-                                slot.hasConflict ? 'text-[#FCA5A5]' : 'text-slate-400'
-                              }`}
+                    {pon.coreSlots.length === 0 ? (
+                      <div className="rounded-lg bg-[#0D1426] border border-dashed border-[#232B59] px-3 py-4 text-center text-[11px] font-mono text-slate-400">
+                        {isBn
+                          ? 'বর্তমান দূরত্ব বা লস ফিল্টারের সাথে কোনো কোর মেলেনি।'
+                          : 'No cores match current distance/attenuation filter.'}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {pon.coreSlots.map((slot) => {
+                          const used = slot.assignedLinks.length > 0;
+                          const maxDistM = used
+                            ? Math.max(...slot.assignedLinks.map((l) => l.distanceMeters))
+                            : 0;
+                          const maxLossDb = used
+                            ? Math.max(...slot.assignedLinks.map((l) => l.actualTotalLossDb))
+                            : 0;
+                          const maxExcessDb = used
+                            ? Math.max(...slot.assignedLinks.map((l) => l.excessLossDb))
+                            : 0;
+                          const toneClass = slot.hasConflict
+                            ? 'border-[#DC2626] ring-1 ring-[#DC2626]/50 bg-[#DC2626]/16'
+                            : slot.hasFault
+                            ? 'border-[#D97706]/55 bg-[#D97706]/10'
+                            : used
+                            ? 'border-[#232B59] bg-[#0D1426]'
+                            : 'border-[#16A34A]/35 bg-[#16A34A]/5';
+                          return (
+                            <button
+                              key={slot.coreNumber}
+                              type="button"
+                              disabled={!used}
+                              onClick={() => {
+                                const firstTarget =
+                                  slot.assignedLinks.find((l) => l.hasCoreConflict) ||
+                                  slot.assignedLinks[0];
+                                if (firstTarget) {
+                                  handleLoadTrace(firstTarget.id);
+                                }
+                              }}
+                              className={`rounded-lg border px-2.5 py-2 text-left text-[11px] transition-colors ${
+                                used ? 'cursor-pointer hover:border-cyan-400' : 'cursor-default'
+                              } ${toneClass}`}
                             >
-                              {used
-                                ? slot.assignedLinks
-                                    .map((l) => l.customer?.fullName || l.onu.name)
-                                    .join(', ')
-                                : isBn
-                                ? 'ফ্রি কোর'
-                                : 'Available core'}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
+                              <div className="flex items-center justify-between gap-1 font-mono">
+                                <span className="inline-flex items-center gap-1.5 text-white font-semibold">
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full border border-white/50 shrink-0"
+                                    style={{ backgroundColor: slot.color.hex }}
+                                  />
+                                  #{slot.coreNumber} {isBn ? slot.color.nameBn : slot.color.nameEn}
+                                </span>
+                                {slot.hasConflict ? (
+                                  <span className="px-1 py-0.5 rounded bg-[#DC2626] text-[9px] font-bold text-white">
+                                    CONFLICT
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={
+                                      used ? 'text-cyan-300 tabular-nums' : 'text-[#4ADE80]'
+                                    }
+                                  >
+                                    {used ? `${slot.assignedLinks.length}` : 'Free'}
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className={`text-[10.5px] truncate mt-0.5 ${
+                                  slot.hasConflict ? 'text-[#FCA5A5]' : 'text-slate-400'
+                                }`}
+                              >
+                                {used
+                                  ? slot.assignedLinks
+                                      .map((l) => l.customer?.fullName || l.onu.name)
+                                      .join(', ')
+                                  : isBn
+                                  ? 'ফ্রি কোর'
+                                  : 'Available core'}
+                              </div>
+                              {used && (
+                                <div className="text-[10px] font-mono text-cyan-300/85 tabular-nums truncate mt-0.5">
+                                  {maxDistM}m · {maxLossDb.toFixed(1)}dB (+{maxExcessDb.toFixed(1)}Δ)
+                                </div>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 ))}
             </div>
@@ -1770,7 +3122,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-[#25305C] text-slate-400">
+                    <tr className="border-b border-[#232B59] text-slate-400">
                       <th className="py-2 px-3">PON Port</th>
                       <th className="py-2 px-3 text-right">OLT Tx</th>
                       <th className="py-2 px-3 text-right">Links</th>
@@ -1781,7 +3133,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                       <th className="py-2 px-3 text-right">Core Usage</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#1C254B] font-mono tabular-nums">
+                  <tbody className="divide-y divide-[#1E293B] font-mono tabular-nums">
                     {report.ponSummaries.map((ps) => (
                       <tr key={ps.ponPortId} className="hover:bg-white/[0.03]">
                         <td className="py-2 px-3 text-cyan-300 font-semibold">
@@ -1828,14 +3180,14 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
             </div>
 
             {/* Technician Audit Sign-off Ledger */}
-            <div className="space-y-2 pt-3 border-t border-[#25305C]">
+            <div className="space-y-2 pt-3 border-t border-[#232B59]">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-semibold text-white">
                   {isBn
                     ? `সংরক্ষিত অডিট সাইন-অফ লেজার (${auditRecords.length})`
                     : `Saved Technician Audit Sign-Off Ledger (${auditRecords.length})`}
                 </div>
-                {auditRecords.length > 0 && (
+                {!readOnly && auditRecords.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1850,7 +3202,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
               </div>
 
               {auditRecords.length === 0 ? (
-                <div className="rounded-lg bg-[#080D24] border border-[#25305C] p-6 text-center text-xs text-slate-400">
+                <div className="rounded-lg bg-[#0A101F] border border-[#232B59] p-6 text-center text-xs text-slate-400">
                   {isBn
                     ? 'এখনো কোনো ক্যাবল অডিট সাইন-অফ সংরক্ষিত হয়নি। OTDR কনসোলের "F5 · Save Sign-off" বাটনে চাপ দিয়ে রিপোর্ট সংরক্ষণ করুন।'
                     : 'No saved cable audit sign-offs yet. Select a cable trace above and press "F5 · Save Sign-off" to record verified field inspections.'}
@@ -1859,7 +3211,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="border-b border-[#25305C] text-slate-400">
+                      <tr className="border-b border-[#232B59] text-slate-400">
                         <th className="py-2 px-3">Timestamp</th>
                         <th className="py-2 px-3">PON / Target</th>
                         <th className="py-2 px-3">Verdict</th>
@@ -1868,7 +3220,7 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                         <th className="py-2 px-3 text-right">Delete</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#1C254B]">
+                    <tbody className="divide-y divide-[#1E293B]">
                       {auditRecords.map((rec) => {
                         const vm = VERDICT_META[rec.verdict];
                         return (
@@ -1905,15 +3257,31 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
                               <div className="text-[11px] font-mono text-cyan-300">{rec.auditorName}</div>
                               <div className="text-[11px] truncate">{rec.notes}</div>
                             </td>
-                            <td className="py-2 px-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteAuditRecord(rec.id)}
-                                aria-label="Delete audit record"
-                                className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                            <td className="py-2 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openWhatsAppRecordModal(rec)}
+                                  title={
+                                    isBn
+                                      ? 'সংরক্ষিত অডিট WhatsApp Group-এ পাঠান'
+                                      : 'Send saved audit to WhatsApp Group'
+                                  }
+                                  className="p-1 rounded hover:bg-emerald-500/20 text-emerald-300 cursor-pointer"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                </button>
+                                {!readOnly && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteAuditRecord(rec.id)}
+                                    aria-label="Delete audit record"
+                                    className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1926,6 +3294,236 @@ export const OpticalCableAuditorView: React.FC<OpticalCableAuditorViewProps> = (
           </div>
         )}
       </div>
+
+      {/* WhatsApp Group Optical Audit Dispatch & Preview Modal */}
+      {waModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Optical Fiber Auditor WhatsApp Group Dispatch"
+          onClick={() => setWaModalOpen(false)}
+          className="fixed inset-0 z-[95] flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl rounded-2xl bg-[#0B141A] border border-emerald-500/45 shadow-2xl overflow-hidden text-slate-100"
+          >
+            {/* Modal Header */}
+            <div className="flex items-center justify-between gap-3 px-4 py-3 bg-[#1F2C34] border-b border-emerald-500/25">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-full bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center shrink-0">
+                  <MessageCircle className="w-4 h-4 text-emerald-300" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-bold text-white truncate">
+                    {isBn
+                      ? 'অপটিক্যাল ফাইবার অডিটর → WhatsApp গ্রুপ'
+                      : 'Optical Fiber Auditor → WhatsApp Group'}
+                  </div>
+                  <div className="text-[11px] text-emerald-300 truncate">
+                    {waReportMode === 'record'
+                      ? isBn
+                        ? 'সংরক্ষিত সাইন-অফ অডিট রিপোর্ট'
+                        : 'Saved Audit Sign-Off Report'
+                      : waReportMode === 'summary'
+                      ? isBn
+                        ? 'ফ্লিট / ফিল্টারকৃত ফাইবার অডিট সামারি'
+                        : 'Fleet / Filtered Fiber Audit Summary'
+                      : isBn
+                      ? `সিঙ্গেল OTDR ট্রেস রিপোর্ট · ${(waTargetLink || activeLink).customer?.fullName || (waTargetLink || activeLink).onu.name}`
+                      : `Single OTDR Trace Report · ${(waTargetLink || activeLink).customer?.fullName || (waTargetLink || activeLink).onu.name}`}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWaModalOpen(false)}
+                aria-label="Close WhatsApp Modal"
+                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Report Scope Toggle & Target Group URL */}
+            <div className="px-4 py-3 bg-[#111B21] border-b border-white/10 space-y-2.5">
+              {waReportMode !== 'record' && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex rounded-lg bg-[#0B141A] border border-white/10 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setWaReportMode('trace')}
+                      className={`px-3 py-1 rounded-md font-medium cursor-pointer transition-colors ${
+                        waReportMode === 'trace'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {isBn ? 'সিঙ্গেল OTDR ট্রেস' : 'Single OTDR Trace'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setWaReportMode('summary')}
+                      className={`px-3 py-1 rounded-md font-medium cursor-pointer transition-colors ${
+                        waReportMode === 'summary'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {isBn
+                        ? `সারাংশ রিপোর্ট (${filteredLinks.length})`
+                        : `Summary Report (${filteredLinks.length})`}
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setWaCustomDraft(generatedWaMessage)}
+                    className="inline-flex items-center gap-1 text-[11px] font-mono text-cyan-300 hover:underline cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>{isBn ? 'টেমপ্লেট রিসেট' : 'Reset Draft'}</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label className="text-[11px] font-mono text-slate-300 shrink-0">
+                  {isBn ? 'টার্গেট গ্রুপ লিংক:' : 'Target Group URL:'}
+                </label>
+                <input
+                  type="url"
+                  value={waGroupInput}
+                  readOnly={readOnly}
+                  onChange={(e) => setWaGroupInput(e.target.value)}
+                  placeholder={DEFAULT_WHATSAPP_GROUP_URL}
+                  className="flex-1 min-w-[200px] rounded-lg bg-[#0B141A] border border-emerald-500/35 px-2.5 py-1 text-[11px] font-mono text-emerald-200 focus:outline-none focus:border-emerald-400 read-only:opacity-75"
+                />
+                {!readOnly && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveWaGroupUrl()}
+                      className="px-2.5 py-1 rounded-lg bg-[#233138] hover:bg-[#2E4049] border border-white/15 text-[11px] font-medium text-white cursor-pointer"
+                    >
+                      {isBn ? 'সেভ' : 'Save'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveWaGroupUrl(DEFAULT_WHATSAPP_GROUP_URL)}
+                      className="px-2 py-1 rounded-lg bg-[#1A252C] hover:bg-[#233138] border border-white/10 text-[11px] text-slate-300 cursor-pointer"
+                    >
+                      {isBn ? 'ডিফল্ট' : 'Default'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Editable WhatsApp Chat Bubble */}
+            <div className="p-4 bg-[#0B141A] space-y-2.5">
+              <textarea
+                aria-label="WhatsApp Audit Report Message"
+                value={effectiveWaMessage}
+                onChange={(e) => setWaCustomDraft(e.target.value)}
+                rows={13}
+                className="w-full rounded-xl rounded-tl-none bg-[#005C4B]/90 border border-emerald-400/30 p-3.5 text-[12px] leading-relaxed text-[#E9EDEF] font-sans focus:outline-none focus:border-emerald-300 resize-y"
+              />
+
+              {waDispatchFeedback && (
+                <div
+                  className={`rounded-lg px-3 py-2 text-xs font-medium border ${
+                    waDispatchFeedback.type === 'success'
+                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                      : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                  }`}
+                >
+                  {waDispatchFeedback.text}
+                </div>
+              )}
+
+              <div className="text-[11px] text-slate-400">
+                {notifStatus?.whatsappWebhookConfigured
+                  ? isBn
+                    ? 'সার্ভার WhatsApp Webhook চালু আছে — "Webhook-এ অটো পাঠান" বাটনে ক্লিক করলে সরাসরি গ্রুপে যাবে, অথবা নিচের বাটনে গ্রুপ খুলে Paste করুন।'
+                    : 'Server WhatsApp Webhook is active — send automatically or copy & paste directly into your WhatsApp Group.'
+                  : isBn
+                  ? 'টিপস: "কপি করে WhatsApp Group খুলুন" বাটনে ক্লিক করলে রিপোর্টটি অটো-কপি হয়ে আপনার WhatsApp Group খুলবে — সেখানে সরাসরি Paste করে Send করুন।'
+                  : 'Tip: Clicking "Copy & Open Group" copies the formatted report and opens your WhatsApp Group so you can Paste & Send immediately.'}
+              </div>
+            </div>
+
+            {/* Action Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-[#141E24] border-t border-white/10">
+              <div>
+                {notifStatus?.whatsappWebhookConfigured && (
+                  <button
+                    type="button"
+                    onClick={handleSendViaWaWebhook}
+                    disabled={waSendingWebhook}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>
+                      {waSendingWebhook
+                        ? isBn
+                          ? 'পাঠানো হচ্ছে...'
+                          : 'Sending...'
+                        : isBn
+                        ? 'Webhook-এ অটো পাঠান'
+                        : 'Auto-Send Webhook'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopyWaMessage}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#233138] hover:bg-[#2E4049] border border-white/15 text-xs font-medium text-slate-100 cursor-pointer"
+                >
+                  {waCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-300" />
+                      <span>{isBn ? 'কপি হয়েছে' : 'Copied'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-cyan-300" />
+                      <span>{isBn ? 'টেক্সট কপি' : 'Copy Text'}</span>
+                    </>
+                  )}
+                </button>
+
+                <a
+                  href={waDirectShareUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={handleCopyWaMessage}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#143B2E] hover:bg-[#194E3D] border border-emerald-500/45 text-xs font-semibold text-emerald-200"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{isBn ? 'Direct Share (অটো-টেক্সট)' : 'Direct Share'}</span>
+                </a>
+
+                <a
+                  href={waGroupUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={handleCopyWaMessage}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>
+                    {isBn ? 'কপি করে WhatsApp Group খুলুন' : 'Copy & Open Group'}
+                  </span>
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

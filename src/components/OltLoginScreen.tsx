@@ -356,11 +356,11 @@ export const OltLoginScreen: React.FC<OltLoginScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[#0D0A2A] text-slate-100 flex flex-col justify-between p-4 sm:p-6 relative overflow-hidden">
+    <div className="min-h-screen bg-[#060A14] text-slate-100 flex flex-col justify-between p-4 sm:p-6 relative overflow-hidden">
       {/* Subtle Background Glow */}
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_20%_15%,rgba(124,58,237,0.18),transparent_42%),radial-gradient(circle_at_80%_80%,rgba(6,182,212,0.14),transparent_42%)]"
+        className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_20%_15%,rgba(14,165,233,0.12),transparent_45%),radial-gradient(circle_at_80%_80%,rgba(56,189,248,0.09),transparent_45%)]"
       />
 
       {/* Top Strip (Responsive + Theme & Language Controls) */}
@@ -373,8 +373,7 @@ export const OltLoginScreen: React.FC<OltLoginScreenProps> = ({
             />
             <path
               d="M21 5L14 12L21 19L24.5 15.5L21 12L24.5 8.5L21 5Z"
-              fill="#A855F7"
-              fillOpacity="0.9"
+              fill="#38BDF8"
             />
             <defs>
               <linearGradient
@@ -391,10 +390,10 @@ export const OltLoginScreen: React.FC<OltLoginScreenProps> = ({
             </defs>
           </svg>
           <div className="min-w-0">
-            <div className="text-sm sm:text-base font-bold tracking-tight text-white leading-none truncate">
-              ERP OLT SYSTEM · {systemInfo.model}
+            <div className="font-display text-sm sm:text-base font-bold tracking-tight text-white leading-none truncate">
+              ERP OLT System · {systemInfo.model}
             </div>
-            <div className="text-[11px] font-mono text-[#9E97C8] mt-0.5 tabular-nums truncate">
+            <div className="text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums truncate">
               Host: {systemInfo.hostname} · {systemInfo.mgmtIp}
             </div>
           </div>
@@ -407,7 +406,7 @@ export const OltLoginScreen: React.FC<OltLoginScreenProps> = ({
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
             title={theme === 'dark' ? (lang === 'bn' ? 'লাইট মোড' : 'Light Mode') : (lang === 'bn' ? 'ডার্ক মোড' : 'Dark Mode')}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A1447] hover:bg-[#241C5E] border border-[#322973] text-xs font-medium text-slate-200 cursor-pointer"
+            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 text-xs font-medium text-slate-200 cursor-pointer transition-colors"
           >
             {theme === 'dark' ? (
               <Sun className="w-3.5 h-3.5 text-amber-400" />

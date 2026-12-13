@@ -77,6 +77,7 @@ interface CustomerManagementViewProps {
   onAutoImportFromOnus: () => void;
   onInspectLine: (onu: OnuDevice) => void;
   onOpenFiberAudit: (onuId: string) => void;
+  onOpenCustomerFiberMap?: (onuId: string) => void;
   onOpenWebLinks: () => void;
   onOpenSyncModal?: () => void;
   onOpenDualPortals?: () => void;
@@ -92,6 +93,8 @@ interface CustomerManagementViewProps {
   firebaseUserEmail?: string | null;
   onSignInFirebase?: () => void;
   onReconcileCustomerLinks?: () => void;
+  readOnly?: boolean;
+  canViewFinancials?: boolean;
 }
 
 export const CustomerManagementView: React.FC<CustomerManagementViewProps> = React.memo(({
@@ -112,6 +115,7 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
   onAutoImportFromOnus,
   onInspectLine,
   onOpenFiberAudit,
+  onOpenCustomerFiberMap,
   onOpenWebLinks,
   onOpenSyncModal,
   onOpenDualPortals,
@@ -124,6 +128,8 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
   firebaseUserEmail,
   onSignInFirebase,
   onReconcileCustomerLinks,
+  readOnly = false,
+  canViewFinancials = true,
 }) => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | CustomerProfile['billingStatus']>('All');
@@ -641,16 +647,23 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Customer & Link ONU</span>
-          </button>
+          {readOnly && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-400/40 text-amber-200 font-semibold">
+              Read-Only (Edit / Delete বন্ধ)
+            </span>
+          )}
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={openAddModal}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Customer & Link ONU</span>
+            </button>
+          )}
 
-          {onOpenSyncModal && (
+          {!readOnly && onOpenSyncModal && (
             <button
               type="button"
               onClick={onOpenSyncModal}
@@ -661,7 +674,7 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
             </button>
           )}
 
-          {unlinkedOnusCount > 0 && (
+          {!readOnly && unlinkedOnusCount > 0 && (
             <button
               type="button"
               onClick={onAutoImportFromOnus}
@@ -736,7 +749,7 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
             <span>All Customers Map ({customers.length})</span>
           </button>
 
-          {onRequestClearAllData && (customers.length > 0 || onus.length > 0) && (
+          {!readOnly && onRequestClearAllData && (customers.length > 0 || onus.length > 0) && (
             <button
               type="button"
               onClick={onRequestClearAllData}
@@ -758,7 +771,9 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
         autoSyncIntervalSec={autoSyncIntervalSec}
         autoSyncing={autoSyncing}
         lastSyncedAt={lastSyncedAt}
-        onTriggerSyncNow={onTriggerSyncNow}
+        hideFinancials={!canViewFinancials}
+        readOnly={readOnly}
+        onTriggerSyncNow={readOnly ? undefined : onTriggerSyncNow}
         onFilterActive={() => {
           setStatusFilter('Active');
           setLinkFilter('All');
@@ -1194,28 +1209,30 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
                         কোনো সদস্য/কাস্টমার পাওয়া যায়নি। Live Billing Portal থেকে সিঙ্ক করুন অথবা OLT-র{' '}
                         <strong className="text-white">{onus.length}টি ONU</strong> থেকে সদস্য তৈরি করুন।
                       </div>
-                      <div className="flex flex-wrap items-center justify-center gap-2">
-                        {onOpenSyncModal && (
-                          <button
-                            type="button"
-                            onClick={onOpenSyncModal}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            <span>Sync Billing Web</span>
-                          </button>
-                        )}
-                        {unlinkedOnusCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={onAutoImportFromOnus}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer"
-                          >
-                            <Users className="w-3.5 h-3.5" />
-                            <span>ONU থেকে সদস্য তৈরি ({unlinkedOnusCount})</span>
-                          </button>
-                        )}
-                      </div>
+                      {!readOnly && (
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          {onOpenSyncModal && (
+                            <button
+                              type="button"
+                              onClick={onOpenSyncModal}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Sync Billing Web</span>
+                            </button>
+                          )}
+                          {unlinkedOnusCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={onAutoImportFromOnus}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer"
+                            >
+                              <Users className="w-3.5 h-3.5" />
+                              <span>ONU থেকে সদস্য তৈরি ({unlinkedOnusCount})</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -1273,7 +1290,11 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
                       <td className="py-3 px-4 whitespace-nowrap">
                         <div className="font-medium text-white">{cust.packageName}</div>
                         <div className="text-[11px] font-mono mt-0.5 tabular-nums">
-                          <span className="text-slate-300">৳{cust.monthlyFeeBdt}</span> ·{' '}
+                          {canViewFinancials && (
+                            <>
+                              <span className="text-slate-300">৳{cust.monthlyFeeBdt}</span> ·{' '}
+                            </>
+                          )}
                           <span
                             className={
                               cust.billingStatus === 'Active'
@@ -1285,7 +1306,7 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
                           >
                             {cust.portalStatusLabel || cust.billingStatus}
                           </span>
-                          {cust.balanceBdt !== undefined && (
+                          {canViewFinancials && cust.balanceBdt !== undefined && (
                             <>
                               {' '}
                               ·{' '}
@@ -1373,14 +1394,16 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
                               >
                                 {!onlineNow ? 'Offline (No ONU)' : 'Online (No ONU)'}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(cust)}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 cursor-pointer"
-                              >
-                                <Link2 className="w-3 h-3" />
-                                <span>Link ONU</span>
-                              </button>
+                              {!readOnly && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(cust)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/35 cursor-pointer"
+                                >
+                                  <Link2 className="w-3 h-3" />
+                                  <span>Link ONU</span>
+                                </button>
+                              )}
                             </div>
                             {(cust.routerMac || cust.onuPortHint || cust.oltNameHint) && (
                               <div className="text-[10.5px] font-mono text-[#9E97C8]">
@@ -1516,6 +1539,17 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
                             >
                               Line Faults
                             </button>
+                            {onOpenCustomerFiberMap && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenCustomerFiberMap(onu.id)}
+                                title="Office -> TJ -> Splitter -> ONU + Router Google Map & Live Graph"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 font-medium cursor-pointer align-middle"
+                              >
+                                <MapPin className="w-3 h-3" />
+                                <span>TJ Map</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => onOpenFiberAudit(onu.id)}
@@ -1535,22 +1569,26 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
                         </a>
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(cust)}
-                          title="Edit Customer & ONU Link"
-                          className="p-1.5 rounded bg-[#251E5D] hover:bg-[#31287A] text-slate-200 cursor-pointer align-middle"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteCustomer(cust.id)}
-                          title="Delete Customer"
-                          className="p-1.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer align-middle"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {!readOnly && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(cust)}
+                              title="Edit Customer & ONU Link"
+                              className="p-1.5 rounded bg-[#251E5D] hover:bg-[#31287A] text-slate-200 cursor-pointer align-middle"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteCustomer(cust.id)}
+                              title="Delete Customer"
+                              className="p-1.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer align-middle"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
                       </td>
                     </tr>
                   );

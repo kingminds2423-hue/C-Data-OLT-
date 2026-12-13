@@ -34,6 +34,7 @@ interface MacMatchingViewProps {
   onResolveMismatch: (onuId: string, customerId: string) => void;
   onInspectLine?: (onu: OnuDevice) => void;
   onOpenSyncModal?: () => void;
+  readOnly?: boolean;
 }
 
 function normalizeMacHex(raw?: string): string {
@@ -64,6 +65,7 @@ export const MacMatchingView: React.FC<MacMatchingViewProps> = ({
   onResolveMismatch,
   onInspectLine,
   onOpenSyncModal,
+  readOnly = false,
 }) => {
   const [matchFilter, setMatchFilter] = useState<'All' | 'Matched' | 'Unmatched'>('All');
   const [areaFilter, setAreaFilter] = useState<string | null>(null);
@@ -312,6 +314,7 @@ export const MacMatchingView: React.FC<MacMatchingViewProps> = ({
   }, [customers, customerModalSearch]);
 
   const openResolveModal = (entry: MacMatchEntry) => {
+    if (readOnly) return;
     setResolvingEntry(entry);
     setCustomerModalSearch('');
     const bestUnlinked = unlinkedCustomers[0]?.id || customers[0]?.id || '';
@@ -320,7 +323,7 @@ export const MacMatchingView: React.FC<MacMatchingViewProps> = ({
 
   const handleConfirmResolve = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!resolvingEntry || !selectedCustomerId) return;
+    if (readOnly || !resolvingEntry || !selectedCustomerId) return;
     onResolveMismatch(resolvingEntry.onu.id, selectedCustomerId);
     setResolvingEntry(null);
   };
@@ -349,16 +352,18 @@ export const MacMatchingView: React.FC<MacMatchingViewProps> = ({
               <span className="text-[#7E76AC]">· Last: {lastRefreshedAt}</span>
             </div>
 
-            <button
-              type="button"
-              onClick={handleManualRefresh}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${autoSyncing ? 'animate-spin' : ''}`} />
-              <span>{autoSyncing ? 'Syncing...' : 'Sync & Update Now'}</span>
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={handleManualRefresh}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${autoSyncing ? 'animate-spin' : ''}`} />
+                <span>{autoSyncing ? 'Syncing...' : 'Sync & Update Now'}</span>
+              </button>
+            )}
 
-            {onOpenSyncModal && (
+            {!readOnly && onOpenSyncModal && (
               <button
                 type="button"
                 onClick={onOpenSyncModal}
@@ -366,6 +371,12 @@ export const MacMatchingView: React.FC<MacMatchingViewProps> = ({
               >
                 Portal Sync Setup
               </button>
+            )}
+
+            {readOnly && (
+              <span className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/35 text-amber-200 font-semibold">
+                Read-Only Search
+              </span>
             )}
           </div>
         </div>
@@ -808,14 +819,20 @@ export const MacMatchingView: React.FC<MacMatchingViewProps> = ({
 
                     <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-2">
                       {!item.matched ? (
-                        <button
-                          type="button"
-                          onClick={() => openResolveModal(item)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer"
-                        >
-                          <Link2 className="w-3.5 h-3.5" />
-                          <span>Resolve Mismatch</span>
-                        </button>
+                        readOnly ? (
+                          <span className="text-[11px] font-mono text-[#9E97C8]">
+                            Unlinked (Read-Only)
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openResolveModal(item)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold cursor-pointer"
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                            <span>Resolve Mismatch</span>
+                          </button>
+                        )
                       ) : (
                         <>
                           {onInspectLine && (
@@ -827,13 +844,15 @@ export const MacMatchingView: React.FC<MacMatchingViewProps> = ({
                               Inspect Line
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => openResolveModal(item)}
-                            className="px-2.5 py-1 rounded bg-[#251E5D] hover:bg-[#31287A] text-slate-200 cursor-pointer"
-                          >
-                            Re-link
-                          </button>
+                          {!readOnly && (
+                            <button
+                              type="button"
+                              onClick={() => openResolveModal(item)}
+                              className="px-2.5 py-1 rounded bg-[#251E5D] hover:bg-[#31287A] text-slate-200 cursor-pointer"
+                            >
+                              Re-link
+                            </button>
+                          )}
                         </>
                       )}
                     </td>

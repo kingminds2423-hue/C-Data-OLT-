@@ -38,6 +38,7 @@ interface HomeSystemsViewProps {
   onOpenSyncModal?: () => void;
   primaryCustomerUrl?: string;
   onOpenWebLinks?: () => void;
+  readOnly?: boolean;
 }
 
 export const HomeSystemsView: React.FC<HomeSystemsViewProps> = ({
@@ -54,6 +55,7 @@ export const HomeSystemsView: React.FC<HomeSystemsViewProps> = ({
   onOpenSyncModal,
   primaryCustomerUrl = 'https://admin.bhola.net/index3.jsp',
   onOpenWebLinks,
+  readOnly = false,
 }) => {
   const [selectedPonFilter, setSelectedPonFilter] = useState<string>('All');
   const [search, setSearch] = useState('');
@@ -136,7 +138,7 @@ export const HomeSystemsView: React.FC<HomeSystemsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          {onOpenSyncModal && (
+          {!readOnly && onOpenSyncModal && (
             <button
               type="button"
               onClick={onOpenSyncModal}
@@ -146,17 +148,19 @@ export const HomeSystemsView: React.FC<HomeSystemsViewProps> = ({
               <span>Sync OLT + Billing</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              setPreselectSnapTargetId('olt-chassis');
-              snapshotSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
-          >
-            <Camera className="w-3.5 h-3.5" />
-            <span>Snap OLT / TJ Photo</span>
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={() => {
+                setPreselectSnapTargetId('olt-chassis');
+                snapshotSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>Snap OLT / TJ Photo</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onNavigateTab('live-olt')}
@@ -204,6 +208,7 @@ export const HomeSystemsView: React.FC<HomeSystemsViewProps> = ({
           onDeleteSnapshot={onDeleteSnapshot}
           preselectedTargetId={preselectSnapTargetId}
           onClearPreselect={() => setPreselectSnapTargetId(null)}
+          readOnly={readOnly}
         />
       </div>
 
@@ -502,20 +507,22 @@ export const HomeSystemsView: React.FC<HomeSystemsViewProps> = ({
                       >
                         সমস্যা দেখুন
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPreselectSnapTargetId(onu.id);
-                          snapshotSectionRef.current?.scrollIntoView({
-                            behavior: 'smooth',
-                            block: 'start',
-                          });
-                        }}
-                        title="Capture TJ Box / ONU Camera Snapshot"
-                        className="p-1.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 cursor-pointer align-middle"
-                      >
-                        <Camera className="w-3.5 h-3.5" />
-                      </button>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreselectSnapTargetId(onu.id);
+                            snapshotSectionRef.current?.scrollIntoView({
+                              behavior: 'smooth',
+                              block: 'start',
+                            });
+                          }}
+                          title="Capture TJ Box / ONU Camera Snapshot"
+                          className="p-1.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 cursor-pointer align-middle"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onOpenFiberAudit(onu.id)}

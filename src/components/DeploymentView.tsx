@@ -5,6 +5,7 @@ import {
   Cable,
   CheckCircle2,
   ChevronDown,
+  Compass,
   FlaskConical,
   GitBranch,
   Layers,
@@ -35,6 +36,9 @@ import { NetworkTopologyMap } from './NetworkTopologyMap';
 import { PonTgSplitterTree } from './PonTgSplitterTree';
 import { SplitterDetailExplorer } from './SplitterDetailExplorer';
 import { SplitterManagementView } from './SplitterManagementView';
+import { FiberCoreDistributionSchematic } from './FiberCoreDistributionSchematic';
+import { CustomerFiberPathMapView } from './CustomerFiberPathMapView';
+import { OnuPolarClusterChart } from './OnuPolarClusterChart';
 
 interface DeploymentViewProps {
   systemInfo?: OltSystemInfo;
@@ -46,12 +50,15 @@ interface DeploymentViewProps {
   fiberSplitters?: FiberSplitterUnit[];
   initialSubTab?:
     | 'topology'
+    | 'core-schematic'
+    | 'polar-clusters'
     | 'discovery'
     | 'splitters'
     | 'splitter-management'
     | 'audit'
     | 'cable-routes'
-    | 'map';
+    | 'map'
+    | 'customer-fiber-map';
   preselectedAuditOnuId?: string | null;
   snmpScannerConfig?: SnmpScannerConfig;
   snmpScannerStatus?: SnmpScannerStatus | null;
@@ -80,6 +87,7 @@ interface DeploymentViewProps {
   onApplyAllPonCableCores?: (cores: FiberCableCoreCount) => void;
   onInspectLine?: (onu: OnuDevice) => void;
   onOpenCableAuditor?: (onuId?: string | null) => void;
+  readOnly?: boolean;
 }
 
 export const DeploymentView: React.FC<DeploymentViewProps> = ({
@@ -113,9 +121,19 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
   onApplyAllPonCableCores,
   onInspectLine,
   onOpenCableAuditor,
+  readOnly = false,
 }) => {
   const [subTab, setSubTab] = useState<
-    'topology' | 'discovery' | 'splitters' | 'splitter-management' | 'audit' | 'cable-routes' | 'map'
+    | 'topology'
+    | 'core-schematic'
+    | 'polar-clusters'
+    | 'discovery'
+    | 'splitters'
+    | 'splitter-management'
+    | 'audit'
+    | 'cable-routes'
+    | 'map'
+    | 'customer-fiber-map'
   >(
     initialSubTab
   );
@@ -213,6 +231,30 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setSubTab('core-schematic')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              subTab === 'core-schematic'
+                ? 'bg-[#2A2166] text-white'
+                : 'text-[#9E97C8] hover:text-white'
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5 text-cyan-300" />
+            <span>Core Distribution (D3)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('polar-clusters')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              subTab === 'polar-clusters'
+                ? 'bg-[#2A2166] text-white'
+                : 'text-[#9E97C8] hover:text-white'
+            }`}
+          >
+            <Compass className="w-3.5 h-3.5 text-amber-300" />
+            <span>ONU Polar Distance</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setSubTab('discovery')}
             className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               subTab === 'discovery'
@@ -293,6 +335,18 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
             <MapPin className="w-3.5 h-3.5 text-amber-300" />
             <span>ফাইবার ও ONU ম্যাপ (Google Maps)</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('customer-fiber-map')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              subTab === 'customer-fiber-map'
+                ? 'bg-cyan-600 text-white shadow-sm'
+                : 'text-cyan-200 hover:text-white bg-cyan-500/10 border border-cyan-500/25'
+            }`}
+          >
+            <Cable className="w-3.5 h-3.5 text-cyan-300" />
+            <span>কাস্টমার লাইন ও Google Map (TJ + Live Graph)</span>
+          </button>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -347,6 +401,32 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
             setSubTab('audit');
           }}
         />
+      ) : subTab === 'core-schematic' ? (
+        <FiberCoreDistributionSchematic
+          ponPorts={ponPorts}
+          onus={onus}
+          customers={customers}
+          fiberSplitters={fiberSplitters}
+          onChangePonCableCores={readOnly ? undefined : onChangePonCableCores}
+          onInspectLine={onInspectLine}
+          onOpenAuditForOnu={(onuId) => {
+            setLocalAuditOnuId(onuId);
+            setSubTab('audit');
+          }}
+          onOpenCableRoutes={() => setSubTab('cable-routes')}
+        />
+      ) : subTab === 'polar-clusters' ? (
+        <OnuPolarClusterChart
+          systemInfo={systemInfo}
+          ports={ports}
+          onus={onus}
+          customers={customers}
+          onInspectLine={onInspectLine}
+          onOpenAuditForOnu={(onuId) => {
+            setLocalAuditOnuId(onuId);
+            setSubTab('audit');
+          }}
+        />
       ) : subTab === 'map' ? (
         <DeploymentFiberMap
           ports={ports}
@@ -359,19 +439,33 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
           }}
           focusRouteKey={focusRouteKey}
         />
+      ) : subTab === 'customer-fiber-map' ? (
+        <CustomerFiberPathMapView
+          systemInfo={systemInfo}
+          ports={ports}
+          onus={onus}
+          customers={customers}
+          fiberSplitters={fiberSplitters}
+          preselectedOnuId={localAuditOnuId}
+          onInspectLine={onInspectLine}
+          onOpenAuditForOnu={(onuId) => {
+            setLocalAuditOnuId(onuId);
+            setSubTab('audit');
+          }}
+        />
       ) : subTab === 'splitter-management' ? (
         <SplitterManagementView
           ponPorts={ponPorts}
           onus={onus}
           customers={customers}
           fiberSplitters={fiberSplitters}
-          onAddSplitter={onAddSplitter || (() => undefined)}
-          onUpdateSplitter={onUpdateSplitter || (() => undefined)}
-          onDeleteSplitter={onDeleteSplitter || (() => undefined)}
-          onAutoGenerateSplitters={onAutoGenerateSplitters || (() => undefined)}
-          onAssignOnuToSplitter={onAssignOnuToSplitter || (() => undefined)}
-          onUnassignOnuFromSplitter={onUnassignOnuFromSplitter || (() => undefined)}
-          onReconcileCustomerLinks={onReconcileCustomerLinks}
+          onAddSplitter={(!readOnly && onAddSplitter) || (() => undefined)}
+          onUpdateSplitter={(!readOnly && onUpdateSplitter) || (() => undefined)}
+          onDeleteSplitter={(!readOnly && onDeleteSplitter) || (() => undefined)}
+          onAutoGenerateSplitters={(!readOnly && onAutoGenerateSplitters) || (() => undefined)}
+          onAssignOnuToSplitter={(!readOnly && onAssignOnuToSplitter) || (() => undefined)}
+          onUnassignOnuFromSplitter={(!readOnly && onUnassignOnuFromSplitter) || (() => undefined)}
+          onReconcileCustomerLinks={readOnly ? undefined : onReconcileCustomerLinks}
           onInspectLine={onInspectLine}
           onOpenSplitterDetail={(splitterKey) => {
             setFocusSplitterKey(splitterKey);
@@ -385,7 +479,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
           customers={customers}
           fiberSplitters={fiberSplitters}
           focusSplitterKey={focusSplitterKey}
-          onUpdateOnu={onUpdateOnu}
+          onUpdateOnu={readOnly ? undefined : onUpdateOnu}
           onInspectLine={onInspectLine}
           onOpenAuditForOnu={(onuId) => {
             setLocalAuditOnuId(onuId);
@@ -398,9 +492,9 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
           onus={onus}
           ponPorts={ponPorts}
           customers={customers}
-          onUpdateOnu={onUpdateOnu}
-          onChangePonCableCores={onChangePonCableCores}
-          onApplyAllPonCableCores={onApplyAllPonCableCores}
+          onUpdateOnu={readOnly ? undefined : onUpdateOnu}
+          onChangePonCableCores={readOnly ? undefined : onChangePonCableCores}
+          onApplyAllPonCableCores={readOnly ? undefined : onApplyAllPonCableCores}
           onInspectLine={onInspectLine}
           onOpenAuditForOnu={(onuId) => {
             setLocalAuditOnuId(onuId);

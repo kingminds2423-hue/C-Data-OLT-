@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Download,
   Layers,
+  Network,
   RotateCcw,
   Save,
   Sliders,
@@ -20,40 +21,67 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  AlarmEntry,
   BillingPortalSummary,
   CustomerProfile,
+  FiberHealthAlert,
+  FieldWorkOrder,
   OltPort,
+  OltSystemInfo,
   OnuDevice,
   PonBandwidthSample,
   PonThresholdConfig,
+  VlanEntry,
 } from '../types/olt';
 import {
   DEFAULT_PON_THRESHOLDS,
   evaluatePonPort,
   getEffectivePonThreshold,
 } from '../utils/ponThresholds';
+import { OltSmsAlertLogEntry } from '../utils/oltSmsAlerts';
+import { buildVlanTraffic60mDataset, exportVlanTraffic60mCsv } from '../utils/vlanTrafficExport';
+import { DailyReportGeneratorPanel } from './DailyReportGeneratorPanel';
+import { VlanThroughputLineChart } from './VlanThroughputLineChart';
 import { TIA_FIBER_COLORS, buildCustomerOpticalCableTrace } from '../utils/fiberCoreMap';
 
 interface StatisticsViewProps {
+  lang?: 'en' | 'bn';
+  canEditReportConfig?: boolean;
+  systemInfo?: OltSystemInfo;
   ports: OltPort[];
   onus: OnuDevice[];
+  alarms?: AlarmEntry[];
+  fiberHealthAlerts?: FiberHealthAlert[];
+  fieldTasks?: FieldWorkOrder[];
+  recentSmsAlerts?: OltSmsAlertLogEntry[];
   customers?: CustomerProfile[];
   billingSummary?: BillingPortalSummary | null;
   ponHistory?: PonBandwidthSample[];
+  vlans?: VlanEntry[];
   thresholds: PonThresholdConfig;
   onUpdateThresholds: (next: PonThresholdConfig) => void;
   onResetCounters: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 export const StatisticsView: React.FC<StatisticsViewProps> = React.memo(({
+  lang = 'bn',
+  canEditReportConfig = true,
+  systemInfo,
   ports,
   onus,
+  alarms = [],
+  fiberHealthAlerts = [],
+  fieldTasks = [],
+  recentSmsAlerts = [],
   customers = [],
   billingSummary = null,
   ponHistory = [],
+  vlans = [],
   thresholds,
   onUpdateThresholds,
   onResetCounters,
+  onNotify,
 }) => {
   const activePorts = ports.filter((p) => p.group !== 'CONSOLE');
   const ponPorts = useMemo(() => ports.filter((p) => p.group === 'PON'), [ports]);
@@ -68,7 +96,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = React.memo(({
 
   const [draft, setDraft] = useState<PonThresholdConfig>(thresholds);
   const [savedBanner, setSavedBanner] = useState(false);
-  const [activeSection, setActiveSection] = useState<'all' | 'billing-status' | 'port-density'>('all');
+  const [activeSection, setActiveSection] = useState<
+    'all' | 'vlan-traffic' | 'billing-status' | 'port-density' | 'daily-reports'
+  >('all');
 
   useEffect(() => {
     setDraft(thresholds);
@@ -148,6 +178,22 @@ export const StatisticsView: React.FC<StatisticsViewProps> = React.memo(({
     setTimeout(() => setSavedBanner(false), 2200);
   };
 
+  const vlan60mDataset = useMemo(
+    () => buildVlanTraffic60mDataset(ponHistory, vlans, onus),
+    [ponHistory, vlans, onus]
+  );
+
+  const handleExportVlan60mCsv = () => {
+    const result = exportVlanTraffic60mCsv(ponHistory, vlans, onus);
+    if (!result.exported) {
+      onNotify?.('No 60-minute VLAN traffic samples available yet to export.');
+      return;
+    }
+    onNotify?.(
+      `Exported ${result.rowCount} VLAN telemetry samples (${result.vlanCount} VLANs, last 60m) to ${result.filename}`
+    );
+  };
+
   const handleExportCsv = () => {
     const header = 'Port,Slot,Media,Status,Speed,RX_Mbps,TX_Mbps,Packets_RX,Packets_TX,CRC_Errors\n';
     const rows = activePorts
@@ -186,6 +232,18 @@ export const StatisticsView: React.FC<StatisticsViewProps> = React.memo(({
           </button>
           <button
             type="button"
+            onClick={() => setActiveSection('vlan-traffic')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeSection === 'vlan-traffic'
+                ? 'bg-[#2A2166] text-white'
+                : 'text-[#9E97C8] hover:text-white'
+            }`}
+          >
+            <Network className="w-3.5 h-3.5 text-sky-400" />
+            <span>VLAN Traffic (60m)</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveSection('billing-status')}
             className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               activeSection === 'billing-status'
@@ -208,11 +266,61 @@ export const StatisticsView: React.FC<StatisticsViewProps> = React.memo(({
             <Layers className="w-3.5 h-3.5 text-emerald-400" />
             <span>Port Density (Capacity Planning)</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('daily-reports')}
+            className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              activeSection === 'daily-reports'
+                ? 'bg-[#2A2166] text-white'
+                : 'text-[#9E97C8] hover:text-white'
+            }`}
+          >
+            <Download className="w-3.5 h-3.5 text-sky-400" />
+            <span>Daily WhatsApp Reports</span>
+          </button>
         </div>
-        <span className="text-[11px] font-mono text-[#9E97C8] tabular-nums">
-          {ponPorts.length} PON Ports · {onus.length} ONUs · {customers.length} Customers
-        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-[11px] font-mono text-[#9E97C8] tabular-nums">
+            {ponPorts.length} PON Ports · {onus.length} ONUs · {customers.length} Customers
+          </span>
+          <button
+            type="button"
+            onClick={handleExportVlan60mCsv}
+            disabled={vlan60mDataset.timelineRows.length === 0 || vlan60mDataset.vlanSeries.length === 0}
+            title="Download the last 60 minutes of per-VLAN traffic throughput (Total, Download, Upload Mbps) as CSV"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1E1650] hover:bg-[#2A206E] disabled:opacity-50 border border-[#342A73] text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5 text-cyan-400" />
+            <span>Export VLAN 60m CSV</span>
+          </button>
+        </div>
       </div>
+
+      {/* Real-Time D3.js Per-VLAN Throughput Line Chart (Last 60 Minutes) */}
+      {(activeSection === 'all' || activeSection === 'vlan-traffic') && (
+        <VlanThroughputLineChart
+          ponHistory={ponHistory}
+          vlans={vlans}
+          onus={onus}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Automated Daily OLT Health, Alarms & Pending Tasks WhatsApp Report */}
+      {systemInfo && (activeSection === 'all' || activeSection === 'daily-reports') && (
+        <DailyReportGeneratorPanel
+          lang={lang}
+          canEditConfig={canEditReportConfig}
+          systemInfo={systemInfo}
+          ports={ports}
+          onus={onus}
+          alarms={alarms}
+          fiberHealthAlerts={fiberHealthAlerts}
+          tasks={fieldTasks}
+          recentSmsAlerts={recentSmsAlerts}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* Monthly Billing Status Breakdown (Recharts) */}
       {(activeSection === 'all' || activeSection === 'billing-status') && (

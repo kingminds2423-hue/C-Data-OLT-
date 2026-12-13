@@ -1,15 +1,36 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { arc as d3Arc, scaleLinear } from 'd3';
-import { AlertTriangle, CheckCircle2, Gauge, Radio } from 'lucide-react';
-import { OltPort, PonThresholdConfig } from '../types/olt';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Gauge,
+  Layers,
+  Maximize2,
+  Network,
+  Radio,
+  Stethoscope,
+} from 'lucide-react';
+import { OltPort, PonBandwidthSample, PonThresholdConfig } from '../types/olt';
 import { getEffectivePonThreshold } from '../utils/ponThresholds';
+import { isUplinkPort } from '../utils/uplinkTelemetry';
+import { RxPowerSparkline, RxSparklinePoint } from './RxPowerSparkline';
+import { PortAliasBar } from './PortAliasBar';
 
 interface OpticalPowerMeterProps {
   ports: OltPort[];
+  ponHistory?: PonBandwidthSample[];
+  fallbackRxByPortId?: Record<string, number | null>;
   thresholds: PonThresholdConfig;
   selectedPortId: string;
   onSelectPortId: (portId: string) => void;
+  onExpandPort?: (portId: string) => void;
+  onDiagnosticsPort?: (portId: string) => void;
+  onSaveAlias?: (portId: string, alias: string) => void;
   isStreaming: boolean;
+  isDemoMode?: boolean;
+  groupByRole?: boolean;
+  showUplinkRole?: boolean;
+  showAccessRole?: boolean;
 }
 
 type MeterChannel = 'rx' | 'tx';
@@ -31,7 +52,8 @@ function assessOpticalState(
   portStatus: OltPort['status'],
   channel: MeterChannel,
   minRxNormal: number,
-  maxRxNormal: number
+  maxRxNormal: number,
+  isUplink = false
 ): OpticalZoneAssessment {
   if (portStatus !== 'Up' || dbm === null || !Number.isFinite(dbm)) {
     return {
@@ -81,8 +103,12 @@ function assessOpticalState(
     };
   }
 
-  // SFP Tx laser thresholds (+1.5 to +7.5 dBm normal)
-  if (dbm < 0.5) {
+  // SFP Tx laser thresholds: Ethernet Uplink (LX/LR: -8.5 to +3.0 dBm) vs PON OLT (+1.5 to +7.5 dBm)
+  const critTxFloor = isUplink ? -10.5 : 0.5;
+  const lowTxFloor = isUplink ? -8.5 : 1.5;
+  const highTxCeil = isUplink ? 3.0 : 7.5;
+
+  if (dbm < critTxFloor) {
     return {
       state: 'critical',
       label: 'Critical Low Tx',
@@ -91,7 +117,7 @@ function assessOpticalState(
       borderClass: 'border-rose-500/65',
     };
   }
-  if (dbm < 1.5) {
+  if (dbm < lowTxFloor) {
     return {
       state: 'low',
       label: 'Low Tx Power',
@@ -100,7 +126,7 @@ function assessOpticalState(
       borderClass: 'border-amber-500/60',
     };
   }
-  if (dbm > 7.5) {
+  if (dbm > highTxCeil) {
     return {
       state: 'high',
       label: 'High Tx Drive',
@@ -120,10 +146,19 @@ function assessOpticalState(
 
 export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
   ports,
+  ponHistory = [],
+  fallbackRxByPortId = {},
   thresholds,
   selectedPortId,
   onSelectPortId,
+  onExpandPort,
+  onDiagnosticsPort,
+  onSaveAlias,
   isStreaming,
+  isDemoMode = false,
+  groupByRole = true,
+  showUplinkRole = true,
+  showAccessRole = true,
 }) => {
   const [channel, setChannel] = useState<MeterChannel>('rx');
   const [healthFilter, setHealthFilter] = useState<HealthFilter>('all');
@@ -133,12 +168,12 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
 
   // Sync baseline readings when upstream port props update
   useEffect(() => {
-    setLiveReadings((prev) => {
+    setLiveReadings(() => {
       const next: Record<string, { rxDbm: number | null; txDbm: number | null }> = {};
       for (const p of ports) {
         next[p.id] = {
-          rxDbm: p.rxPowerDbm ?? prev[p.id]?.rxDbm ?? null,
-          txDbm: p.txPowerDbm ?? prev[p.id]?.txDbm ?? null,
+          rxDbm: p.rxPowerDbm ?? null,
+          txDbm: p.txPowerDbm ?? null,
         };
       }
       return next;
@@ -152,7 +187,7 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
       setLiveReadings(() => {
         const next: Record<string, { rxDbm: number | null; txDbm: number | null }> = {};
         for (const p of ports) {
-          if (p.status !== 'Up') {
+          if (p.status !== 'Up' || !isDemoMode) {
             next[p.id] = { rxDbm: p.rxPowerDbm, txDbm: p.txPowerDbm };
             continue;
           }
@@ -173,7 +208,7 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
       });
     }, 3500);
     return () => clearInterval(timer);
-  }, [isStreaming, ports]);
+  }, [isStreaming, ports, isDemoMode]);
 
   const gaugeItems = useMemo(() => {
     return ports.map((port) => {
@@ -181,16 +216,18 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
         rxDbm: port.rxPowerDbm,
         txDbm: port.txPowerDbm,
       };
+      const isUplink = isUplinkPort(port);
       const eff = getEffectivePonThreshold(thresholds, port.id);
-      const minRxNormal = eff.minRxDbm;
-      const maxRxNormal = eff.maxRxDbm;
+      const minRxNormal = isUplink ? -20.0 : eff.minRxDbm;
+      const maxRxNormal = isUplink ? -1.0 : eff.maxRxDbm;
       const activeValue = channel === 'rx' ? reading.rxDbm : reading.txDbm;
       const assessment = assessOpticalState(
         activeValue,
         port.status,
         channel,
         minRxNormal,
-        maxRxNormal
+        maxRxNormal,
+        isUplink
       );
       return {
         port,
@@ -204,10 +241,19 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
     });
   }, [ports, liveReadings, thresholds, channel]);
 
+  const roleFilteredGaugeItems = useMemo(() => {
+    return gaugeItems.filter((item) => {
+      const isUplink = isUplinkPort(item.port);
+      if (isUplink && !showUplinkRole) return false;
+      if (!isUplink && !showAccessRole) return false;
+      return true;
+    });
+  }, [gaugeItems, showUplinkRole, showAccessRole]);
+
   const counts = useMemo(() => {
     let normal = 0;
     let alerts = 0;
-    for (const item of gaugeItems) {
+    for (const item of roleFilteredGaugeItems) {
       if (item.assessment.state === 'normal') normal++;
       else if (
         item.assessment.state === 'low' ||
@@ -217,12 +263,47 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
         alerts++;
       }
     }
-    return { total: gaugeItems.length, normal, alerts };
-  }, [gaugeItems]);
+    return { total: roleFilteredGaugeItems.length, normal, alerts };
+  }, [roleFilteredGaugeItems]);
+
+  const rx30mByPortId = useMemo(() => {
+    const map: Record<string, RxSparklinePoint[]> = {};
+    if (ponHistory.length === 0) return map;
+    const latestTs = ponHistory[ponHistory.length - 1]?.timestampMs ?? Date.now();
+    const cutoff = latestTs - 30 * 60 * 1000;
+    const within30m = ponHistory.filter((s) => (s.timestampMs ?? latestTs) >= cutoff);
+    const source = within30m.length > 0 ? within30m : ponHistory;
+    const maxPts = 48;
+    const step = source.length > maxPts ? (source.length - 1) / (maxPts - 1) : 1;
+    const sampled: PonBandwidthSample[] =
+      source.length <= maxPts
+        ? source
+        : Array.from({ length: maxPts }, (_, idx) => source[Math.round(idx * step)]);
+
+    for (const port of ports) {
+      const fb = fallbackRxByPortId[port.id] ?? port.rxPowerDbm ?? null;
+      const fbTx = port.txPowerDbm ?? null;
+      map[port.id] = sampled.map((sample) => {
+        const sfpPt = sample.perSfp?.[port.id];
+        return {
+          time: sample.time,
+          rxPowerDbm:
+            port.status === 'Up'
+              ? sfpPt?.rxPowerDbm ?? fb
+              : null,
+          txPowerDbm:
+            port.status === 'Up'
+              ? sfpPt?.txPowerDbm ?? fbTx
+              : null,
+        };
+      });
+    }
+    return map;
+  }, [ponHistory, ports, fallbackRxByPortId]);
 
   const visibleGauges = useMemo(() => {
     if (healthFilter === 'alerts') {
-      return gaugeItems.filter(
+      return roleFilteredGaugeItems.filter(
         (g) =>
           g.assessment.state === 'low' ||
           g.assessment.state === 'critical' ||
@@ -231,15 +312,25 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
       );
     }
     if (healthFilter === 'normal') {
-      return gaugeItems.filter((g) => g.assessment.state === 'normal');
+      return roleFilteredGaugeItems.filter((g) => g.assessment.state === 'normal');
     }
-    return gaugeItems;
-  }, [gaugeItems, healthFilter]);
+    return roleFilteredGaugeItems;
+  }, [roleFilteredGaugeItems, healthFilter]);
 
-  const scaleMin = channel === 'rx' ? -35 : -5;
-  const scaleMax = channel === 'rx' ? -2 : 10;
+  const uplinkGauges = useMemo(
+    () => visibleGauges.filter((g) => isUplinkPort(g.port)),
+    [visibleGauges]
+  );
+
+  const accessGauges = useMemo(
+    () => visibleGauges.filter((g) => !isUplinkPort(g.port)),
+    [visibleGauges]
+  );
+
+  const scaleMin = channel === 'rx' ? -35 : -12;
+  const scaleMax = channel === 'rx' ? 0 : 10;
   const tickValues =
-    channel === 'rx' ? [-35, -29, -25, -16, -8, -2] : [-5, 0.5, 1.5, 4.5, 7.5, 10];
+    channel === 'rx' ? [-35, -29, -24, -16, -8, -1] : [-12, -8, -3, 1.5, 5.5, 10];
 
   // D3 linear scale mapping dBm -> radians along [-120°, +120°]
   const angleScale = useMemo(
@@ -385,77 +476,103 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
       </div>
 
       {/* Single-Elevation D3 Gauge Grid */}
-      {visibleGauges.length === 0 ? (
-        <div className="rounded-xl bg-[#0D0926] border border-[#2C2366] p-6 text-center text-xs text-[#9E97C8]">
-          নির্বাচিত ফিল্টারে কোনো SFP পোর্ট নেই।
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {visibleGauges.map(
-            ({ port, rxDbm, txDbm, activeValue, minRxNormal, maxRxNormal, assessment }) => {
-              const isSelected = selectedPortId === port.id;
-              const cx = 100;
-              const cy = 92;
+      {(() => {
+        const renderGaugeCard = ({
+          port,
+          rxDbm,
+          txDbm,
+          activeValue,
+          minRxNormal,
+          maxRxNormal,
+          assessment,
+        }: (typeof visibleGauges)[number]) => {
+          const isSelected = selectedPortId === port.id;
+          const isUplink = isUplinkPort(port);
+          const cx = 100;
+          const cy = 92;
 
-              // Compute D3 arc radians for each threshold band
-              const criticalMax = channel === 'rx' ? minRxNormal - 4 : 0.5;
-              const lowMax = channel === 'rx' ? minRxNormal : 1.5;
-              const normalMax = channel === 'rx' ? maxRxNormal : 7.5;
+          // Compute D3 arc radians for each threshold band
+          const criticalMax = channel === 'rx' ? minRxNormal - 4 : isUplink ? -10.5 : 0.5;
+          const lowMax = channel === 'rx' ? minRxNormal : isUplink ? -8.5 : 1.5;
+          const normalMax = channel === 'rx' ? maxRxNormal : isUplink ? 3.0 : 7.5;
 
-              const radCritEnd = angleScale(criticalMax);
-              const radLowEnd = angleScale(lowMax);
-              const radNormEnd = angleScale(normalMax);
+          const radCritEnd = angleScale(criticalMax);
+          const radLowEnd = angleScale(lowMax);
+          const radNormEnd = angleScale(normalMax);
 
-              const critBandPath =
-                radCritEnd > ARC_START_RAD
-                  ? zoneArcGen({ startAngle: ARC_START_RAD, endAngle: radCritEnd }) || ''
-                  : '';
-              const lowBandPath =
-                radLowEnd > radCritEnd
-                  ? zoneArcGen({ startAngle: radCritEnd, endAngle: radLowEnd }) || ''
-                  : '';
-              const normBandPath =
-                radNormEnd > radLowEnd
-                  ? zoneArcGen({ startAngle: radLowEnd, endAngle: radNormEnd }) || ''
-                  : '';
-              const highBandPath =
-                ARC_END_RAD > radNormEnd
-                  ? zoneArcGen({ startAngle: radNormEnd, endAngle: ARC_END_RAD }) || ''
-                  : '';
+          const critBandPath =
+            radCritEnd > ARC_START_RAD
+              ? zoneArcGen({ startAngle: ARC_START_RAD, endAngle: radCritEnd }) || ''
+              : '';
+          const lowBandPath =
+            radLowEnd > radCritEnd
+              ? zoneArcGen({ startAngle: radCritEnd, endAngle: radLowEnd }) || ''
+              : '';
+          const normBandPath =
+            radNormEnd > radLowEnd
+              ? zoneArcGen({ startAngle: radLowEnd, endAngle: radNormEnd }) || ''
+              : '';
+          const highBandPath =
+            ARC_END_RAD > radNormEnd
+              ? zoneArcGen({ startAngle: radNormEnd, endAngle: ARC_END_RAD }) || ''
+              : '';
 
-              const isLiveValue = activeValue !== null && port.status === 'Up';
-              const valueRad = isLiveValue ? angleScale(activeValue) : ARC_START_RAD;
-              const activeFillPath =
-                isLiveValue && valueRad > ARC_START_RAD
-                  ? activeArcGen({ startAngle: ARC_START_RAD, endAngle: valueRad }) || ''
-                  : '';
+          const isLiveValue = activeValue !== null && port.status === 'Up';
+          const valueRad = isLiveValue ? angleScale(activeValue) : ARC_START_RAD;
+          const activeFillPath =
+            isLiveValue && valueRad > ARC_START_RAD
+              ? activeArcGen({ startAngle: ARC_START_RAD, endAngle: valueRad }) || ''
+              : '';
 
-              // D3 radial needle endpoint (0 rad points straight up in d3.arc coordinate system)
-              const needleLen = 47;
-              const needleX = Math.sin(valueRad) * needleLen;
-              const needleY = -Math.cos(valueRad) * needleLen;
+          // D3 radial needle endpoint (0 rad points straight up in d3.arc coordinate system)
+          const needleLen = 47;
+          const needleX = Math.sin(valueRad) * needleLen;
+          const needleY = -Math.cos(valueRad) * needleLen;
 
-              return (
-                <button
-                  key={port.id}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => onSelectPortId(isSelected ? 'ALL' : port.id)}
-                  className={`text-left rounded-xl bg-[#09061A] border p-4 flex flex-col justify-between gap-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
-                    isSelected
-                      ? 'border-cyan-400/90 ring-1 ring-cyan-400/30 bg-[#120D35]'
-                      : `${assessment.borderClass} hover:border-[#493BA8]`
-                  }`}
-                >
-                  {/* Top Port Header */}
-                  <div className="flex items-center justify-between gap-2 w-full">
-                    <div className="min-w-0">
-                      <div className="font-mono text-xs font-semibold text-white truncate">
-                        {port.id}{' '}
-                        <span className="font-normal text-[#8B83B8]">· {port.speed}</span>
-                      </div>
-                      <div className="text-[11px] text-[#9E97C8] truncate">{port.slotPort}</div>
+          return (
+            <div key={port.id} className="flex flex-col gap-1.5 min-w-0">
+              {onSaveAlias && <PortAliasBar port={port} onSaveAlias={onSaveAlias} />}
+              <div
+                role="button"
+                tabIndex={0}
+                aria-pressed={isSelected}
+                onClick={() => onSelectPortId(isSelected ? 'ALL' : port.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectPortId(isSelected ? 'ALL' : port.id);
+                  }
+                }}
+                className={`text-left rounded-xl bg-[#09061A] border p-4 flex flex-col justify-between gap-2 flex-1 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+                  isSelected
+                    ? 'border-cyan-400/90 ring-1 ring-cyan-400/30 bg-[#120D35]'
+                    : `${assessment.borderClass} hover:border-[#493BA8]`
+                }`}
+              >
+                {/* Top Port Header */}
+                <div className="flex items-center justify-between gap-2 w-full">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-mono text-xs font-semibold text-white truncate">
+                        {port.id}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold uppercase tracking-wide shrink-0 border ${
+                          isUplink
+                            ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35'
+                            : 'bg-violet-500/15 text-violet-200 border-violet-400/35'
+                        }`}
+                      >
+                        {isUplink ? 'Uplink' : 'Access'}
+                      </span>
                     </div>
+                    <div className="text-[11px] text-[#9E97C8] truncate mt-0.5">
+                      {port.alias ? (
+                        <span className="text-cyan-300 font-medium">{port.alias} · </span>
+                      ) : null}
+                      {port.slotPort} · {port.speed}
+                    </div>
+                  </div>
                     <span
                       className={`inline-flex items-center gap-1 text-[11px] font-mono font-semibold shrink-0 ${assessment.textClass}`}
                     >
@@ -585,6 +702,20 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
                     </svg>
                   </div>
 
+                  {/* 30-Minute RX & TX Optical Power Sparkline */}
+                  <RxPowerSparkline
+                    portId={port.id}
+                    isUp={port.status === 'Up'}
+                    series={rx30mByPortId[port.id] ?? []}
+                    fallbackRxDbm={rxDbm ?? fallbackRxByPortId[port.id] ?? null}
+                    fallbackTxDbm={txDbm ?? port.txPowerDbm ?? null}
+                    minRxThresholdDbm={minRxNormal}
+                    minTxThresholdDbm={port.group === 'PON' ? 1.5 : -8.5}
+                    compact
+                    label="30m RX / TX"
+                    isLive={isStreaming}
+                  />
+
                   {/* Footer Cross-Channel & Threshold Summary */}
                   <div className="pt-2 border-t border-[#1D1646] flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#9E97C8] w-full">
                     <span>
@@ -592,18 +723,107 @@ export const OpticalPowerMeter: React.FC<OpticalPowerMeterProps> = ({
                         ? `Tx: ${txDbm !== null ? `${txDbm > 0 ? '+' : ''}${txDbm.toFixed(1)}` : '--'} dBm`
                         : `Rx: ${rxDbm !== null ? `${rxDbm.toFixed(1)}` : '--'} dBm`}
                     </span>
-                    <span>
-                      {channel === 'rx'
-                        ? `Min ${minRxNormal} dBm`
-                        : 'Min +1.5 dBm'}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span>
+                        {channel === 'rx'
+                          ? `Min ${minRxNormal} dBm`
+                          : 'Min +1.5 dBm'}
+                      </span>
+                      {onDiagnosticsPort && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDiagnosticsPort(port.id);
+                          }}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#18224D] hover:bg-[#233270] text-emerald-200 border border-emerald-500/40 text-[10px] font-sans font-semibold cursor-pointer transition-colors"
+                        >
+                          <Stethoscope className="w-2.5 h-2.5" />
+                          <span>Diagnostics</span>
+                        </button>
+                      )}
+                      {onExpandPort && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onExpandPort(port.id);
+                          }}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#1F184D] hover:bg-[#2C2366] text-cyan-200 border border-[#3E3394] text-[10px] font-sans font-semibold cursor-pointer transition-colors"
+                        >
+                          <Maximize2 className="w-2.5 h-2.5" />
+                          <span>Expand</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </button>
-              );
-            }
-          )}
-        </div>
-      )}
+                </div>
+              </div>
+            );
+        };
+
+        if (visibleGauges.length === 0) {
+          return (
+            <div className="rounded-xl bg-[#0D0926] border border-[#2C2366] p-6 text-center text-xs text-[#9E97C8]">
+              {!showUplinkRole && !showAccessRole
+                ? 'Both Uplink and Access categories are unchecked. Enable at least one role checkbox to display optical gauges.'
+                : 'নির্বাচিত ফিল্টারে কোনো SFP পোর্ট নেই।'}
+            </div>
+          );
+        }
+
+        if (groupByRole) {
+          return (
+            <div className="space-y-4">
+              {showUplinkRole && uplinkGauges.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1 border-b border-[#251E58] pb-2">
+                    <div className="flex items-center gap-2">
+                      <Network className="w-4 h-4 text-cyan-400" />
+                      <h3 className="text-xs sm:text-sm font-semibold text-white">
+                        Uplink Role Optical Gauges
+                      </h3>
+                      <span className="text-[11px] font-mono text-cyan-300">
+                        {uplinkGauges.length} ports
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-mono text-[#9E97C8]">GE_SFP · XGE</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                    {uplinkGauges.map(renderGaugeCard)}
+                  </div>
+                </div>
+              )}
+
+              {showAccessRole && accessGauges.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1 border-b border-[#251E58] pb-2">
+                    <div className="flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-violet-400" />
+                      <h3 className="text-xs sm:text-sm font-semibold text-white">
+                        Access Role Optical Gauges (PON)
+                      </h3>
+                      <span className="text-[11px] font-mono text-violet-300">
+                        {accessGauges.length} ports
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-mono text-[#9E97C8]">PON1–PON4</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                    {accessGauges.map(renderGaugeCard)}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        }
+
+        return (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            {visibleGauges.map(renderGaugeCard)}
+          </div>
+        );
+      })()}
     </section>
   );
 };

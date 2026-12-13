@@ -34,6 +34,11 @@ export const INITIAL_SYSTEM_INFO: OltSystemInfo = {
   fanState: 'Work',
   fanRpm: [4820, 4790],
   psuVoltages: [12.04, 12.01],
+  batteryVoltageV: 13.64,
+  upsVoltageV: 48.2,
+  batteryChargePct: 98,
+  batteryState: 'Float',
+  upsInputState: 'AC Normal',
 };
 
 // 4-Port OLT (PON1 - PON4) + 4 Copper GE + 4 SFP Uplink + MGMT + CONSOLE
@@ -62,6 +67,16 @@ export const INITIAL_PORTS: OltPort[] = [
     crcErrors: 0,
     dropErrors: 0,
     measuredCableLengthMeters: 1420,
+    sfpInventory: {
+      serialNumber: 'CDTP210601P1A',
+      model: 'FD-EPON-OLT-PX20++',
+      vendor: 'C-DATA Optoelectronics',
+      partNumber: 'CDT-EP-PX20-C2',
+      formFactor: 'SFP OLT · SC/UPC Simplex',
+      wavelengthNm: 'Tx 1490nm / Rx 1310nm',
+      lastCalibrationDate: '2026-09-18',
+      calibrationStatus: 'Factory DDM',
+    },
   },
   {
     id: 'PON2',
@@ -87,6 +102,16 @@ export const INITIAL_PORTS: OltPort[] = [
     crcErrors: 1,
     dropErrors: 0,
     measuredCableLengthMeters: 1860,
+    sfpInventory: {
+      serialNumber: 'CDTP210601P2B',
+      model: 'FD-EPON-OLT-PX20++',
+      vendor: 'C-DATA Optoelectronics',
+      partNumber: 'CDT-EP-PX20-C2',
+      formFactor: 'SFP OLT · SC/UPC Simplex',
+      wavelengthNm: 'Tx 1490nm / Rx 1310nm',
+      lastCalibrationDate: '2026-09-18',
+      calibrationStatus: 'Factory DDM',
+    },
   },
   {
     id: 'PON3',
@@ -112,6 +137,16 @@ export const INITIAL_PORTS: OltPort[] = [
     crcErrors: 0,
     dropErrors: 0,
     measuredCableLengthMeters: 1240,
+    sfpInventory: {
+      serialNumber: 'CDTP210601P3C',
+      model: 'FD-EPON-OLT-PX20++',
+      vendor: 'C-DATA Optoelectronics',
+      partNumber: 'CDT-EP-PX20-C2',
+      formFactor: 'SFP OLT · SC/UPC Simplex',
+      wavelengthNm: 'Tx 1490nm / Rx 1310nm',
+      lastCalibrationDate: '2026-09-18',
+      calibrationStatus: 'Factory DDM',
+    },
   },
   {
     id: 'PON4',
@@ -137,6 +172,16 @@ export const INITIAL_PORTS: OltPort[] = [
     crcErrors: 2,
     dropErrors: 1,
     measuredCableLengthMeters: 2150,
+    sfpInventory: {
+      serialNumber: 'CDTP210601P4D',
+      model: 'FD-EPON-OLT-PX20++',
+      vendor: 'C-DATA Optoelectronics',
+      partNumber: 'CDT-EP-PX20-C2',
+      formFactor: 'SFP OLT · SC/UPC Simplex',
+      wavelengthNm: 'Tx 1490nm / Rx 1310nm',
+      lastCalibrationDate: '2026-09-18',
+      calibrationStatus: 'Factory DDM',
+    },
   },
 
   // Copper GE 1 - 4
@@ -193,6 +238,16 @@ export const INITIAL_PORTS: OltPort[] = [
     crcErrors: 0,
     dropErrors: 0,
     measuredCableLengthMeters: null,
+    sfpInventory: {
+      serialNumber: 'FNS2108G5S101',
+      model: 'FTLX1475D3BCL-CD',
+      vendor: 'Finisar / Coherent',
+      partNumber: 'SFP-GE-LX20-SM1310',
+      formFactor: 'SFP · LC Duplex',
+      wavelengthNm: '1310nm Single-Mode',
+      lastCalibrationDate: '2026-08-25',
+      calibrationStatus: 'Verified',
+    },
   },
   {
     id: 'GE_SFP_2',
@@ -207,7 +262,7 @@ export const INITIAL_PORTS: OltPort[] = [
     pvid: 100,
     description: 'Core MikroTik CCR Uplink',
     txPowerDbm: -3.15,
-    rxPowerDbm: -4.82,
+    rxPowerDbm: -3.68,
     temperatureC: 39.4,
     voltageV: 3.3,
     biasMa: 16.8,
@@ -218,6 +273,16 @@ export const INITIAL_PORTS: OltPort[] = [
     crcErrors: 0,
     dropErrors: 2,
     measuredCableLengthMeters: 18,
+    sfpInventory: {
+      serialNumber: 'HSN2109G6U204',
+      model: 'LTF1305-BH+ (1.25G LR)',
+      vendor: 'Hisense Broadband',
+      partNumber: 'SFP-GE-LR10-1310',
+      formFactor: 'SFP · LC Duplex',
+      wavelengthNm: '1310nm Single-Mode',
+      lastCalibrationDate: '2026-10-04',
+      calibrationStatus: 'Factory DDM',
+    },
   },
   {
     id: 'GE_SFP_3',
@@ -243,6 +308,16 @@ export const INITIAL_PORTS: OltPort[] = [
     crcErrors: 0,
     dropErrors: 0,
     measuredCableLengthMeters: null,
+    sfpInventory: {
+      serialNumber: 'CDTU000341017',
+      model: 'SFP-GE-LX20-SM1310',
+      vendor: 'C-DATA / Finisar',
+      partNumber: 'FTLX1475D3BCL-CD',
+      formFactor: 'SFP · LC Duplex',
+      wavelengthNm: '1310nm Single-Mode',
+      lastCalibrationDate: '2026-06-01',
+      calibrationStatus: 'Verified',
+    },
   },
   {
     id: 'GE_SFP_4',
@@ -268,6 +343,16 @@ export const INITIAL_PORTS: OltPort[] = [
     crcErrors: 0,
     dropErrors: 0,
     measuredCableLengthMeters: null,
+    sfpInventory: {
+      serialNumber: 'CDTU000341018',
+      model: 'SFP-GE-LX20-SM1310',
+      vendor: 'C-DATA / Finisar',
+      partNumber: 'FTLX1475D3BCL-CD',
+      formFactor: 'SFP · LC Duplex',
+      wavelengthNm: '1310nm Single-Mode',
+      lastCalibrationDate: '2026-06-01',
+      calibrationStatus: 'Verified',
+    },
   },
 
   // MGMT & CONSOLE

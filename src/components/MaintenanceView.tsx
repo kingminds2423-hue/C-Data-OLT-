@@ -67,6 +67,7 @@ interface MaintenanceViewProps {
   onToggleWarmRebootSchedule?: (id: string) => void;
   onDeleteWarmRebootSchedule?: (id: string) => void;
   onRunWarmRebootNow?: (ponPortId: 'PON1' | 'PON2' | 'PON3' | 'PON4') => void;
+  readOnly?: boolean;
 }
 
 export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
@@ -87,6 +88,7 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
   onToggleWarmRebootSchedule,
   onDeleteWarmRebootSchedule,
   onRunWarmRebootNow,
+  readOnly = false,
 }) => {
   const [hostnameInput, setHostnameInput] = useState(systemInfo.hostname);
   const [portalUrlInput, setPortalUrlInput] = useState(oltPortalUrl);
@@ -350,146 +352,148 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
           </span>
         </div>
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!onAddWarmRebootSchedule) return;
-            const newSchedule: WarmRebootSchedule = {
-              id: `sched_${Date.now()}`,
-              ponPortId: schedPonPort,
-              windowTime: schedWindowTime || '03:30',
-              recurrence: schedRecurrence,
-              weekdays:
-                schedRecurrence === 'daily'
-                  ? [0, 1, 2, 3, 4, 5, 6]
-                  : schedRecurrence === 'weekly'
-                  ? [schedWeekdays[0] ?? 5]
-                  : schedWeekdays.length > 0
-                  ? schedWeekdays
-                  : [0, 3],
-              onlyIfStuckSessions: schedOnlyStuck,
-              enabled: true,
-              note: schedNote.trim() || undefined,
-            };
-            onAddWarmRebootSchedule(newSchedule);
-          }}
-          className="rounded-xl bg-[#110C2E] border border-[#2C2366] p-4 space-y-3 text-xs"
-        >
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
-            <div>
-              <label className="block text-[#9E97C8] mb-1">Target PON Port</label>
-              <select
-                value={schedPonPort}
-                onChange={(e) =>
-                  setSchedPonPort(e.target.value as 'PON1' | 'PON2' | 'PON3' | 'PON4')
-                }
-                className="w-full rounded-lg bg-[#181242] border border-[#342B75] px-3 py-2 font-mono text-white"
-              >
-                {(['PON1', 'PON2', 'PON3', 'PON4'] as const).map((p) => (
-                  <option key={p} value={p}>
-                    {p} (GPON/EPON)
-                  </option>
-                ))}
-              </select>
-            </div>
+        {!readOnly && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!onAddWarmRebootSchedule) return;
+              const newSchedule: WarmRebootSchedule = {
+                id: `sched_${Date.now()}`,
+                ponPortId: schedPonPort,
+                windowTime: schedWindowTime || '03:30',
+                recurrence: schedRecurrence,
+                weekdays:
+                  schedRecurrence === 'daily'
+                    ? [0, 1, 2, 3, 4, 5, 6]
+                    : schedRecurrence === 'weekly'
+                    ? [schedWeekdays[0] ?? 5]
+                    : schedWeekdays.length > 0
+                    ? schedWeekdays
+                    : [0, 3],
+                onlyIfStuckSessions: schedOnlyStuck,
+                enabled: true,
+                note: schedNote.trim() || undefined,
+              };
+              onAddWarmRebootSchedule(newSchedule);
+            }}
+            className="rounded-xl bg-[#110C2E] border border-[#2C2366] p-4 space-y-3 text-xs"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+              <div>
+                <label className="block text-[#9E97C8] mb-1">Target PON Port</label>
+                <select
+                  value={schedPonPort}
+                  onChange={(e) =>
+                    setSchedPonPort(e.target.value as 'PON1' | 'PON2' | 'PON3' | 'PON4')
+                  }
+                  className="w-full rounded-lg bg-[#181242] border border-[#342B75] px-3 py-2 font-mono text-white"
+                >
+                  {(['PON1', 'PON2', 'PON3', 'PON4'] as const).map((p) => (
+                    <option key={p} value={p}>
+                      {p} (GPON/EPON)
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <div>
-              <label className="block text-[#9E97C8] mb-1">Off-Peak Time Window (24h)</label>
-              <div className="relative">
-                <Clock className="w-3.5 h-3.5 text-cyan-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <div>
+                <label className="block text-[#9E97C8] mb-1">Off-Peak Time Window (24h)</label>
+                <div className="relative">
+                  <Clock className="w-3.5 h-3.5 text-cyan-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="time"
+                    required
+                    value={schedWindowTime}
+                    onChange={(e) => setSchedWindowTime(e.target.value)}
+                    className="w-full rounded-lg bg-[#181242] border border-[#342B75] pl-8 pr-3 py-2 font-mono text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[#9E97C8] mb-1">Recurrence</label>
+                <select
+                  value={schedRecurrence}
+                  onChange={(e) =>
+                    setSchedRecurrence(e.target.value as 'daily' | 'weekly' | 'custom')
+                  }
+                  className="w-full rounded-lg bg-[#181242] border border-[#342B75] px-3 py-2 text-white"
+                >
+                  <option value="daily">Daily (Every Night)</option>
+                  <option value="weekly">Weekly (Selected Day)</option>
+                  <option value="custom">Custom Days</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[#9E97C8] mb-1">Schedule Note</label>
                 <input
-                  type="time"
-                  required
-                  value={schedWindowTime}
-                  onChange={(e) => setSchedWindowTime(e.target.value)}
-                  className="w-full rounded-lg bg-[#181242] border border-[#342B75] pl-8 pr-3 py-2 font-mono text-white"
+                  type="text"
+                  maxLength={180}
+                  value={schedNote}
+                  onChange={(e) => setSchedNote(e.target.value)}
+                  placeholder="Reason / maintenance note"
+                  className="w-full rounded-lg bg-[#181242] border border-[#342B75] px-3 py-2 text-white"
                 />
               </div>
-            </div>
 
-            <div>
-              <label className="block text-[#9E97C8] mb-1">Recurrence</label>
-              <select
-                value={schedRecurrence}
-                onChange={(e) =>
-                  setSchedRecurrence(e.target.value as 'daily' | 'weekly' | 'custom')
-                }
-                className="w-full rounded-lg bg-[#181242] border border-[#342B75] px-3 py-2 text-white"
+              <button
+                type="submit"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer h-[36px]"
               >
-                <option value="daily">Daily (Every Night)</option>
-                <option value="weekly">Weekly (Selected Day)</option>
-                <option value="custom">Custom Days</option>
-              </select>
+                <Plus className="w-4 h-4" />
+                <span>Add Warm Reboot</span>
+              </button>
             </div>
 
-            <div>
-              <label className="block text-[#9E97C8] mb-1">Schedule Note</label>
-              <input
-                type="text"
-                maxLength={180}
-                value={schedNote}
-                onChange={(e) => setSchedNote(e.target.value)}
-                placeholder="Reason / maintenance note"
-                className="w-full rounded-lg bg-[#181242] border border-[#342B75] px-3 py-2 text-white"
-              />
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              {schedRecurrence !== 'daily' && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[#9E97C8] mr-1">Days:</span>
+                  {(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const).map((dayLabel, idx) => {
+                    const active = schedWeekdays.includes(idx);
+                    return (
+                      <button
+                        key={dayLabel}
+                        type="button"
+                        onClick={() => {
+                          if (schedRecurrence === 'weekly') {
+                            setSchedWeekdays([idx]);
+                          } else {
+                            setSchedWeekdays((prev) =>
+                              prev.includes(idx)
+                                ? prev.length > 1
+                                  ? prev.filter((d) => d !== idx)
+                                  : prev
+                                : [...prev, idx].sort()
+                            );
+                          }
+                        }}
+                        className={`px-2 py-1 rounded font-mono text-[11px] border cursor-pointer ${
+                          active
+                            ? 'bg-cyan-600 border-cyan-400 text-white font-semibold'
+                            : 'bg-[#181242] border-[#342B75] text-[#9E97C8] hover:text-white'
+                        }`}
+                      >
+                        {dayLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <label className="inline-flex items-center gap-2 text-[#C4BEE8] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={schedOnlyStuck}
+                  onChange={(e) => setSchedOnlyStuck(e.target.checked)}
+                  className="accent-cyan-400"
+                />
+                <span>Only trigger warm reboot when stuck/stale ONU sessions are detected</span>
+              </label>
             </div>
-
-            <button
-              type="submit"
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer h-[36px]"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Warm Reboot</span>
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-            {schedRecurrence !== 'daily' && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[#9E97C8] mr-1">Days:</span>
-                {(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const).map((dayLabel, idx) => {
-                  const active = schedWeekdays.includes(idx);
-                  return (
-                    <button
-                      key={dayLabel}
-                      type="button"
-                      onClick={() => {
-                        if (schedRecurrence === 'weekly') {
-                          setSchedWeekdays([idx]);
-                        } else {
-                          setSchedWeekdays((prev) =>
-                            prev.includes(idx)
-                              ? prev.length > 1
-                                ? prev.filter((d) => d !== idx)
-                                : prev
-                              : [...prev, idx].sort()
-                          );
-                        }
-                      }}
-                      className={`px-2 py-1 rounded font-mono text-[11px] border cursor-pointer ${
-                        active
-                          ? 'bg-cyan-600 border-cyan-400 text-white font-semibold'
-                          : 'bg-[#181242] border-[#342B75] text-[#9E97C8] hover:text-white'
-                      }`}
-                    >
-                      {dayLabel}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            <label className="inline-flex items-center gap-2 text-[#C4BEE8] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={schedOnlyStuck}
-                onChange={(e) => setSchedOnlyStuck(e.target.checked)}
-                className="accent-cyan-400"
-              />
-              <span>Only trigger warm reboot when stuck/stale ONU sessions are detected</span>
-            </label>
-          </div>
-        </form>
+          </form>
+        )}
 
         {/* Scheduled Warm Reboot List */}
         {warmRebootSchedules.length === 0 ? (
@@ -538,8 +542,11 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => onToggleWarmRebootSchedule?.(sched.id)}
-                      className={`px-2.5 py-1 rounded-full font-mono text-[10.5px] font-semibold border cursor-pointer shrink-0 ${
+                      disabled={readOnly}
+                      onClick={() => !readOnly && onToggleWarmRebootSchedule?.(sched.id)}
+                      className={`px-2.5 py-1 rounded-full font-mono text-[10.5px] font-semibold border shrink-0 ${
+                        readOnly ? 'cursor-default opacity-80' : 'cursor-pointer'
+                      } ${
                         sched.enabled
                           ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
                           : 'bg-slate-700/40 border-slate-500/40 text-slate-300'
@@ -549,28 +556,30 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#251E58]">
-                    {onRunWarmRebootNow && (
-                      <button
-                        type="button"
-                        onClick={() => onRunWarmRebootNow(sched.ponPortId)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-semibold cursor-pointer"
-                      >
-                        <Play className="w-3 h-3" />
-                        <span>Run Warm Reboot Now</span>
-                      </button>
-                    )}
-                    {onDeleteWarmRebootSchedule && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteWarmRebootSchedule(sched.id)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>Remove</span>
-                      </button>
-                    )}
-                  </div>
+                  {!readOnly && (
+                    <div className="flex items-center justify-end gap-2 pt-1 border-t border-[#251E58]">
+                      {onRunWarmRebootNow && (
+                        <button
+                          type="button"
+                          onClick={() => onRunWarmRebootNow(sched.ponPortId)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 font-semibold cursor-pointer"
+                        >
+                          <Play className="w-3 h-3" />
+                          <span>Run Warm Reboot Now</span>
+                        </button>
+                      )}
+                      {onDeleteWarmRebootSchedule && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteWarmRebootSchedule(sched.id)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Remove</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -631,26 +640,28 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
             </div>
           </div>
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              onUpdateHostname(hostnameInput.trim() || systemInfo.hostname);
-            }}
-            className="flex items-center gap-2 pt-1 text-xs"
-          >
-            <input
-              type="text"
-              value={hostnameInput}
-              onChange={(e) => setHostnameInput(e.target.value)}
-              className="flex-1 rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 font-mono text-white"
-            />
-            <button
-              type="submit"
-              className="px-3.5 py-2 rounded-lg bg-[#272063] hover:bg-[#342B80] text-white font-medium cursor-pointer"
+          {!readOnly && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onUpdateHostname(hostnameInput.trim() || systemInfo.hostname);
+              }}
+              className="flex items-center gap-2 pt-1 text-xs"
             >
-              Update Hostname
-            </button>
-          </form>
+              <input
+                type="text"
+                value={hostnameInput}
+                onChange={(e) => setHostnameInput(e.target.value)}
+                className="flex-1 rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 font-mono text-white"
+              />
+              <button
+                type="submit"
+                className="px-3.5 py-2 rounded-lg bg-[#272063] hover:bg-[#342B80] text-white font-medium cursor-pointer"
+              >
+                Update Hostname
+              </button>
+            </form>
+          )}
 
           {/* Direct OLT Web Login Link Config */}
           <div className="pt-2 border-t border-[#2A2260] space-y-2 text-xs">
@@ -666,38 +677,40 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
                 <ExternalLink className="w-3 h-3" />
               </a>
             </div>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                onUpdateOltPortalUrl(portalUrlInput.trim() || oltPortalUrl);
-              }}
-              className="flex items-center gap-2"
-            >
-              <input
-                type="url"
-                value={portalUrlInput}
-                onChange={(e) => setPortalUrlInput(e.target.value)}
-                className="flex-1 rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 font-mono text-white"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(portalUrlInput);
-                  setCopiedUrl(true);
-                  setTimeout(() => setCopiedUrl(false), 1500);
+            {!readOnly && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onUpdateOltPortalUrl(portalUrlInput.trim() || oltPortalUrl);
                 }}
-                title="Copy OLT URL"
-                className="px-2.5 py-2 rounded-lg bg-[#110C2E] border border-[#342B75] text-slate-300 hover:text-white cursor-pointer"
+                className="flex items-center gap-2"
               >
-                <Copy className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="submit"
-                className="px-3.5 py-2 rounded-lg bg-emerald-600/80 hover:bg-emerald-500 text-white font-medium cursor-pointer whitespace-nowrap"
-              >
-                {copiedUrl ? 'Copied' : 'Save URL'}
-              </button>
-            </form>
+                <input
+                  type="url"
+                  value={portalUrlInput}
+                  onChange={(e) => setPortalUrlInput(e.target.value)}
+                  className="flex-1 rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 font-mono text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(portalUrlInput);
+                    setCopiedUrl(true);
+                    setTimeout(() => setCopiedUrl(false), 1500);
+                  }}
+                  title="Copy OLT URL"
+                  className="px-2.5 py-2 rounded-lg bg-[#110C2E] border border-[#342B75] text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="submit"
+                  className="px-3.5 py-2 rounded-lg bg-emerald-600/80 hover:bg-emerald-500 text-white font-medium cursor-pointer whitespace-nowrap"
+                >
+                  {copiedUrl ? 'Copied' : 'Save URL'}
+                </button>
+              </form>
+            )}
           </div>
         </div>
 
@@ -706,17 +719,19 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
           <h2 className="text-sm font-semibold text-white">System Operations & Backup</h2>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-            <button
-              type="button"
-              onClick={onSaveConfig}
-              className="flex items-center gap-3 rounded-lg bg-[#110C2E] hover:bg-[#1E1752] border border-[#2E2569] p-3.5 text-left transition-colors cursor-pointer"
-            >
-              <Save className="w-4 h-4 text-emerald-400 shrink-0" />
-              <div>
-                <div className="font-semibold text-white">Save Running Config</div>
-                <div className="text-[#9E97C8] mt-0.5">Write configuration to NVRAM flash</div>
-              </div>
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={onSaveConfig}
+                className="flex items-center gap-3 rounded-lg bg-[#110C2E] hover:bg-[#1E1752] border border-[#2E2569] p-3.5 text-left transition-colors cursor-pointer"
+              >
+                <Save className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div>
+                  <div className="font-semibold text-white">Save Running Config</div>
+                  <div className="text-[#9E97C8] mt-0.5">Write configuration to NVRAM flash</div>
+                </div>
+              </button>
+            )}
 
             <button
               type="button"
@@ -748,17 +763,19 @@ export const MaintenanceView: React.FC<MaintenanceViewProps> = ({
               </div>
             </button>
 
-            <button
-              type="button"
-              onClick={onOpenRebootModal}
-              className="flex items-center gap-3 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/35 p-3.5 text-left transition-colors cursor-pointer"
-            >
-              <RefreshCw className="w-4 h-4 text-rose-400 shrink-0" />
-              <div>
-                <div className="font-semibold text-rose-300">Reboot OLT Chassis</div>
-                <div className="text-rose-200/70 mt-0.5">Warm restart system board</div>
-              </div>
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={onOpenRebootModal}
+                className="flex items-center gap-3 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/35 p-3.5 text-left transition-colors cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4 text-rose-400 shrink-0" />
+                <div>
+                  <div className="font-semibold text-rose-300">Reboot OLT Chassis</div>
+                  <div className="text-rose-200/70 mt-0.5">Warm restart system board</div>
+                </div>
+              </button>
+            )}
 
             <button
               type="button"
@@ -953,13 +970,19 @@ const MaintenanceSyslogTable: React.FC<{
     }));
   };
 
+  const [syslogDisplayLimit, setSyslogDisplayLimit] = useState(50);
+
+  const displayedFilteredLogs = useMemo(() => {
+    return filteredLogs.slice(0, syslogDisplayLimit);
+  }, [filteredLogs, syslogDisplayLimit]);
+
   return (
     <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-5 space-y-3.5">
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold text-white">System Event Log (Syslog)</h2>
           <p className="text-[11px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
-            Showing {filteredLogs.length} of {combinedSyslogs.length} events
+            Showing {displayedFilteredLogs.length} of {filteredLogs.length} filtered ({combinedSyslogs.length} total)
             {pwaLogs.length > 0 ? ` (${pwaLogs.length} PWA lifecycle)` : ''}
           </p>
         </div>
@@ -978,7 +1001,10 @@ const MaintenanceSyslogTable: React.FC<{
                   key={level}
                   type="button"
                   aria-pressed={isVisible}
-                  onClick={() => toggleSeverity(level)}
+                  onClick={() => {
+                    toggleSeverity(level);
+                    setSyslogDisplayLimit(50);
+                  }}
                   title={
                     isVisible
                       ? `Hide ${level} logs`
@@ -1010,14 +1036,20 @@ const MaintenanceSyslogTable: React.FC<{
               type="text"
               aria-label="Search system log message content"
               value={logSearch}
-              onChange={(e) => setLogSearch(e.target.value)}
+              onChange={(e) => {
+                setLogSearch(e.target.value);
+                setSyslogDisplayLimit(50);
+              }}
               placeholder="Search log message content..."
               className="w-56 sm:w-64 rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-7 py-1.5 text-white placeholder:text-[#7870A6] focus:outline-none focus:border-cyan-400"
             />
             {logSearch && (
               <button
                 type="button"
-                onClick={() => setLogSearch('')}
+                onClick={() => {
+                  setLogSearch('');
+                  setSyslogDisplayLimit(50);
+                }}
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-[#9E97C8] hover:text-white cursor-pointer"
                 title="Clear search"
                 aria-label="Clear log search"
@@ -1029,7 +1061,10 @@ const MaintenanceSyslogTable: React.FC<{
 
           <select
             value={logModuleFilter}
-            onChange={(e) => setLogModuleFilter(e.target.value)}
+            onChange={(e) => {
+              setLogModuleFilter(e.target.value);
+              setSyslogDisplayLimit(50);
+            }}
             aria-label="Filter by module"
             className="rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white font-mono focus:outline-none focus:border-cyan-400"
           >
@@ -1048,6 +1083,7 @@ const MaintenanceSyslogTable: React.FC<{
                 setLogSearch('');
                 setLogModuleFilter('ALL');
                 setVisibleSeverities(DEFAULT_SEVERITY_VISIBILITY);
+                setSyslogDisplayLimit(50);
               }}
               className="px-2.5 py-1.5 rounded-lg bg-[#251E5D] hover:bg-[#31287A] text-cyan-200 border border-[#3E3394] font-medium cursor-pointer whitespace-nowrap"
             >
@@ -1091,14 +1127,14 @@ const MaintenanceSyslogTable: React.FC<{
             </tr>
           </thead>
           <tbody className="divide-y divide-[#251E58]">
-            {filteredLogs.length === 0 ? (
+            {displayedFilteredLogs.length === 0 ? (
               <tr>
                 <td colSpan={4} className="py-6 text-center text-[#9E97C8]">
                   No system log entries match the active search/filter criteria.
                 </td>
               </tr>
             ) : (
-              filteredLogs.map((log) => (
+              displayedFilteredLogs.map((log) => (
                 <tr key={log.id} className="hover:bg-white/[0.02]">
                   <td className="py-2 pr-3 font-mono text-[#9E97C8] whitespace-nowrap tabular-nums">
                     {log.timestamp}
@@ -1126,6 +1162,21 @@ const MaintenanceSyslogTable: React.FC<{
           </tbody>
         </table>
       </div>
+
+      {filteredLogs.length > syslogDisplayLimit && (
+        <div className="pt-2 flex items-center justify-between text-xs text-[#9E97C8]">
+          <span className="font-mono tabular-nums">
+            Showing {displayedFilteredLogs.length} of {filteredLogs.length} logs
+          </span>
+          <button
+            type="button"
+            onClick={() => setSyslogDisplayLimit((prev) => prev + 50)}
+            className="px-3 py-1.5 rounded-lg bg-[#251E5D] hover:bg-[#31287A] border border-[#3E3394] text-cyan-200 font-semibold cursor-pointer"
+          >
+            Load More (+50)
+          </button>
+        </div>
+      )}
     </div>
   );
 };

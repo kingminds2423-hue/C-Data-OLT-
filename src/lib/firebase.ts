@@ -8,10 +8,14 @@ import {
   memoryLocalCache,
   persistentLocalCache,
   persistentMultipleTabManager,
+  setLogLevel,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+
+// Firestore-এর সাধারণ connection warning লগ হাইড করে শুধু real error দেখান
+setLogLevel('error');
 
 function hasValidFirebaseConfig(): boolean {
   return Boolean(
@@ -24,12 +28,13 @@ function hasValidFirebaseConfig(): boolean {
   );
 }
 
+// মোবাইল নেটওয়ার্ক বা প্রক্সিতে WebChannelConnection transport errored কমাতে Long Polling ব্যবহার
 function createFirestoreInstance() {
   try {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        experimentalForceLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -41,7 +46,7 @@ function createFirestoreInstance() {
       return initializeFirestore(
         app,
         {
-          experimentalAutoDetectLongPolling: true,
+          experimentalForceLongPolling: true,
           localCache: memoryLocalCache(),
         },
         firebaseConfig.firestoreDatabaseId
@@ -56,6 +61,7 @@ export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+export default app;
 
 export function formatFirebaseAuthError(error: unknown): string {
   const code =

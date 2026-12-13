@@ -21,6 +21,7 @@ import {
   Tooltip,
 } from 'recharts';
 import { DbaProfile, OltPort, OnuDevice, VlanEntry } from '../types/olt';
+import { BulkVlanUtility } from './BulkVlanUtility';
 
 const VLAN_PIE_COLORS = [
   '#22D3EE',
@@ -79,6 +80,7 @@ interface ConfigurationViewProps {
   onBatchMigrateVlan?: (onuIds: string[], targetVlanId: number) => void;
   onNavigateToOnuConfig?: (onuId: string) => void;
   onNotify: (msg: string) => void;
+  readOnly?: boolean;
 }
 
 export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
@@ -93,8 +95,9 @@ export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
   onBatchMigrateVlan,
   onNavigateToOnuConfig,
   onNotify,
+  readOnly = false,
 }) => {
-  const [subTab, setSubTab] = useState<'vlan' | 'dba' | 'l2'>('vlan');
+  const [subTab, setSubTab] = useState<'vlan' | 'bulk-vlan' | 'dba' | 'l2'>('vlan');
 
   // New VLAN state
   const [newVlanId, setNewVlanId] = useState(400);
@@ -302,6 +305,7 @@ export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
           {(
             [
               { id: 'vlan', label: 'VLAN & Port Matrix' },
+              { id: 'bulk-vlan', label: 'Bulk VLAN by PON' },
               { id: 'dba', label: 'DBA Bandwidth Profiles' },
               { id: 'l2', label: 'Layer 2 (IGMP / RSTP)' },
             ] as const
@@ -325,57 +329,63 @@ export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
       {subTab === 'vlan' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Create VLAN Form */}
-          <form
-            onSubmit={handleAddVlan}
-            className="lg:col-span-4 rounded-xl bg-[#181242] border border-[#2C2366] p-5 space-y-3 h-fit"
-          >
-            <h3 className="text-sm font-semibold text-white">Create VLAN</h3>
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="block text-[#9E97C8] mb-1">VLAN ID (1–4094)</label>
-                <input
-                  type="number"
-                  min={2}
-                  max={4094}
-                  required
-                  value={newVlanId}
-                  onChange={(e) => setNewVlanId(Number(e.target.value))}
-                  className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 font-mono text-white"
-                />
+          {!readOnly && (
+            <form
+              onSubmit={handleAddVlan}
+              className="lg:col-span-4 rounded-xl bg-[#181242] border border-[#2C2366] p-5 space-y-3 h-fit"
+            >
+              <h3 className="text-sm font-semibold text-white">Create VLAN</h3>
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label className="block text-[#9E97C8] mb-1">VLAN ID (1–4094)</label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={4094}
+                    required
+                    value={newVlanId}
+                    onChange={(e) => setNewVlanId(Number(e.target.value))}
+                    className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#9E97C8] mb-1">VLAN Name</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. PPPoE-PON2"
+                    value={newVlanName}
+                    onChange={(e) => setNewVlanName(e.target.value)}
+                    className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#9E97C8] mb-1">Description</label>
+                  <input
+                    type="text"
+                    placeholder="Service description"
+                    value={newVlanDesc}
+                    onChange={(e) => setNewVlanDesc(e.target.value)}
+                    className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add VLAN</span>
+                </button>
               </div>
-              <div>
-                <label className="block text-[#9E97C8] mb-1">VLAN Name</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. PPPoE-PON2"
-                  value={newVlanName}
-                  onChange={(e) => setNewVlanName(e.target.value)}
-                  className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-[#9E97C8] mb-1">Description</label>
-                <input
-                  type="text"
-                  placeholder="Service description"
-                  value={newVlanDesc}
-                  onChange={(e) => setNewVlanDesc(e.target.value)}
-                  className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-2 text-white"
-                />
-              </div>
-              <button
-                type="submit"
-                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add VLAN</span>
-              </button>
-            </div>
-          </form>
+            </form>
+          )}
 
           {/* VLAN Membership Matrix */}
-          <div className="lg:col-span-8 rounded-xl bg-[#181242] border border-[#2C2366] p-5 overflow-x-auto">
+          <div
+            className={`${
+              readOnly ? 'lg:col-span-12' : 'lg:col-span-8'
+            } rounded-xl bg-[#181242] border border-[#2C2366] p-5 overflow-x-auto`}
+          >
             <h3 className="text-sm font-semibold text-white mb-3">
               VLAN Port Tagging Matrix (Click port cell to cycle: Untag → Tag → None)
             </h3>
@@ -407,11 +417,14 @@ export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
                             <button
                               key={p.id}
                               type="button"
-                              onClick={() => onToggleVlanPort(v.id, p.id)}
+                              disabled={readOnly}
+                              onClick={() => !readOnly && onToggleVlanPort(v.id, p.id)}
                               title={`${p.label}: ${
                                 isTagged ? 'Tagged' : isUntagged ? 'Untagged' : 'Not Member'
                               }`}
-                              className={`px-1.5 py-0.5 rounded font-mono text-[10px] border cursor-pointer transition-colors ${
+                              className={`px-1.5 py-0.5 rounded font-mono text-[10px] border transition-colors ${
+                                readOnly ? 'cursor-default opacity-80' : 'cursor-pointer'
+                              } ${
                                 isTagged
                                   ? 'bg-violet-500/25 border-violet-400 text-violet-200'
                                   : isUntagged
@@ -427,7 +440,7 @@ export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
                       </div>
                     </td>
                     <td className="py-3 text-right">
-                      {v.id !== 1 ? (
+                      {!readOnly && v.id !== 1 ? (
                         <button
                           type="button"
                           onClick={() => onDeleteVlan(v.id)}
@@ -437,7 +450,9 @@ export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       ) : (
-                        <span className="text-[11px] text-[#7870A6]">System</span>
+                        <span className="text-[11px] text-[#7870A6]">
+                          {readOnly ? 'Read-Only' : 'System'}
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -573,6 +588,14 @@ export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSubTab('bulk-vlan')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-400/40 text-cyan-200 transition-colors cursor-pointer"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5" />
+                  <span>Bulk by PON</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -819,6 +842,17 @@ export const ConfigurationView: React.FC<ConfigurationViewProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {subTab === 'bulk-vlan' && (
+        <BulkVlanUtility
+          ports={ports}
+          vlans={vlans}
+          onus={onus}
+          onCreateVlan={onCreateVlan}
+          onBatchMigrateVlan={onBatchMigrateVlan}
+          onNotify={onNotify}
+        />
       )}
 
       {subTab === 'dba' && (

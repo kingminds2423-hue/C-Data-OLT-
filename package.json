@@ -13,7 +13,7 @@
     "sync:worker": "node scripts/sync-worker.js"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
+    "@google/genai": "^3.7.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/d3": "^7.4.3",
     "@vis.gl/react-google-maps": "^1.10.2",

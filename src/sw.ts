@@ -37,7 +37,7 @@ const SHELL_CACHE = 'olt-sync-shell-v5';
 const ASSET_CACHE = 'olt-sync-assets-v5';
 const FONT_CACHE = 'olt-sync-fonts-v1';
 const RECOVER_CONNECTION_TAG = 'recover-connection';
-const FALLBACK_SW_VERSION = '2026.11.28-v12';
+const FALLBACK_SW_VERSION = '2026.12.05-v15';
 const NAV_NETWORK_TIMEOUT_MS = 1200;
 const ASSET_NETWORK_TIMEOUT_MS = 1500;
 const updateChannelPorts = new Set<MessagePort>();
@@ -77,12 +77,19 @@ const SW_VERSION = computeSwVersion();
 
 function isCloudRunSplashHtml(html: string): boolean {
   if (!html) return false;
-  return (
-    html.includes('Please wait while your application starts') ||
-    html.includes('issue during the build process') ||
-    html.includes('__oltAutoRecoveryBootstrap') ||
-    html.includes('__oltContainerWakeShell')
-  );
+  if (html.includes('__oltContainerWakeShell') || html.includes('__oltAutoRecoveryBootstrap')) {
+    return true;
+  }
+  const hasRealAppShell =
+    (html.includes('id="root"') || html.includes("id='root'")) &&
+    (html.includes('/src/main.tsx') || html.includes('/assets/')) &&
+    html.includes('id="olt-boot-shell"');
+  if (hasRealAppShell) {
+    return false;
+  }
+  const splashA = 'Please wait while your ' + 'application starts';
+  const splashB = 'issue during the ' + 'build process';
+  return html.includes(splashA) || html.includes(splashB);
 }
 
 /**
@@ -190,18 +197,20 @@ function buildContainerWakingResponse(): Response {
     (function(){try{var t=localStorage.getItem('olt_ui_theme_v1');var m=t==='light'?'light':'dark';document.documentElement.setAttribute('data-theme',m);}catch(e){}})();
   </script>
   <style>
-    :root{--bg:#0C0926;--fg:#f1f5f9;--sub:#94a3b8;--card:#161040;--bdr:#302770}
-    html[data-theme="light"]{--bg:#F4F7FC;--fg:#0F172A;--sub:#475569;--card:#ffffff;--bdr:#cbd5e1}
+    :root{--bg:#0C0926;--fg:#f1f5f9;--sub:#94a3b8;--card:#161040;--bdr:#302770;--warnbg:rgba(245,158,11,.12);--warnbdr:rgba(251,191,36,.45);--warnfg:#fde68a}
+    html[data-theme="light"]{--bg:#F4F7FC;--fg:#0F172A;--sub:#475569;--card:#ffffff;--bdr:#cbd5e1;--warnbg:rgba(245,158,11,.1);--warnbdr:rgba(217,119,6,.45);--warnfg:#92400e}
     html,body{margin:0;padding:0;min-height:100vh;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center}
-    .card{max-width:360px;width:calc(100% - 32px);padding:28px 22px;text-align:center;border-radius:18px;background:var(--card);border:1px solid var(--bdr);box-shadow:0 18px 45px rgba(0,0,0,.22)}
-    .spin{width:38px;height:38px;border-radius:9999px;border:3px solid rgba(56,189,248,.22);border-top-color:#0ea5e9;animation:s .85s linear infinite;margin:0 auto 14px}
+    .card{max-width:380px;width:calc(100% - 32px);padding:26px 20px;text-align:center;border-radius:18px;background:var(--card);border:1px solid var(--bdr);box-shadow:0 18px 45px rgba(0,0,0,.22)}
+    .spin{width:36px;height:36px;border-radius:9999px;border:3px solid rgba(56,189,248,.22);border-top-color:#0ea5e9;animation:s .85s linear infinite;margin:0 auto 14px}
     @keyframes s{to{transform:rotate(360deg)}}
     h2{margin:0 0 8px;font-size:16px;font-weight:700;color:var(--fg)}
-    p{margin:0 0 14px;font-size:12.5px;line-height:1.55;color:var(--sub)}
-    .meta{font-family:monospace;font-size:11px;color:#38bdf8;margin-bottom:16px;min-height:16px}
-    .row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
-    button{border:none;border-radius:10px;padding:10px 16px;font-size:12px;font-weight:600;cursor:pointer}
+    p{margin:0 0 12px;font-size:12.5px;line-height:1.55;color:var(--sub)}
+    .warn{display:none;text-align:left;background:var(--warnbg);border:1px solid var(--warnbdr);color:var(--warnfg);border-radius:12px;padding:10px 12px;font-size:11.5px;line-height:1.5;margin:10px 0 14px}
+    .meta{font-family:monospace;font-size:11px;color:#38bdf8;margin-bottom:14px;min-height:16px}
+    .row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+    button,a.btn{display:inline-flex;align-items:center;justify-content:center;text-decoration:none;border:none;border-radius:10px;padding:10px 14px;font-size:12px;font-weight:600;cursor:pointer}
     .primary{background:#2563eb;color:#fff}
+    .emerald{background:#059669;color:#fff}
     .ghost{background:transparent;color:var(--fg);border:1px solid var(--bdr)}
   </style>
 </head>
@@ -209,10 +218,15 @@ function buildContainerWakingResponse(): Response {
   <!-- __oltContainerWakeShell -->
   <div class="card">
     <div class="spin"></div>
-    <h2>সার্ভার স্লিপ মোড থেকে চালু হচ্ছে...</h2>
-    <p>কিছুক্ষণ বিরতির পর সার্ভার আবার সক্রিয় হচ্ছে। চালু হওয়ার সাথে সাথেই স্বয়ংক্রিয়ভাবে ড্যাশবোর্ড খুলে যাবে।</p>
+    <h2 id="wake-title">সার্ভার স্লিপ মোড থেকে চালু হচ্ছে...</h2>
+    <p id="wake-desc">কিছুক্ষণ বিরতির পর সার্ভার আবার সক্রিয় হচ্ছে। চালু হওয়ার সাথে সাথেই স্বয়ংক্রিয়ভাবে ড্যাশবোর্ড খুলে যাবে।</p>
+    <div id="dev-host-notice" class="warn">
+      <strong>কেন Google AI Studio না খুললে এটি চলে না?</strong><br />
+      আপনি অস্থায়ী Dev Preview (<span style="font-family:monospace">ais-dev</span>) লিংক থেকে অ্যাপটি ইনস্টল করেছেন। AI Studio বন্ধ থাকলে <span style="font-family:monospace">ais-dev</span> সার্ভার ঘুমিয়ে পড়ে। স্থায়ীভাবে চালাতে AI Studio-তে <strong>Share / Publish</strong> করে <strong>Published App (ais-pre)</strong> লিংক থেকে Chrome-এ ইনস্টল করুন।
+    </div>
     <div id="status" class="meta">Waking application server...</div>
     <div class="row">
+      <a id="open-published-btn" href="https://ais-pre-t4povhqa45dibisqbvp3db-73308058930.asia-northeast1.run.app/" class="btn emerald" style="display:none">Open Published App</a>
       <button type="button" class="primary" onclick="window.__wakeCheckNow && window.__wakeCheckNow()">Check Now</button>
       <button type="button" class="ghost" onclick="window.__resetAppCache && window.__resetAppCache()">Reset Cache</button>
     </div>
@@ -220,42 +234,168 @@ function buildContainerWakingResponse(): Response {
   <script>
     (function () {
       var statusEl = document.getElementById('status');
+      var devNoticeEl = document.getElementById('dev-host-notice');
+      var pubBtnEl = document.getElementById('open-published-btn');
+      var isDevHost = window.location.hostname.indexOf('ais-dev-') === 0;
+      var isEmbedded = (function () {
+        try {
+          return window.self !== window.top;
+        } catch (e) {
+          return true;
+        }
+      })();
+      if (isDevHost && !isEmbedded) {
+        if (devNoticeEl) devNoticeEl.style.display = 'block';
+        if (pubBtnEl) {
+          pubBtnEl.href = window.location.origin.replace('://ais-dev-', '://ais-pre-') + '/';
+          pubBtnEl.style.display = 'inline-flex';
+        }
+      }
+      if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistration) {
+        navigator.serviceWorker.getRegistration().then(function (r) {
+          if (r && r.update) r.update().catch(function () {});
+        }).catch(function () {});
+      }
       var attempts = 0;
       var navigating = false;
+      var probing = false;
+      var pollTimer = null;
       function goHome() {
         if (navigating) return;
         navigating = true;
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
         if (statusEl) statusEl.textContent = 'Server ready! Opening app...';
-        window.location.replace(window.location.pathname + window.location.search);
+        try {
+          var u = new URL(window.location.href);
+          u.searchParams.set('__woke', String(Date.now()));
+          window.location.replace(u.toString());
+        } catch (e) {
+          window.location.replace(window.location.href);
+        }
       }
-      function probe() {
+      function canAutoRedirectNow() {
+        try {
+          var raw = sessionStorage.getItem('olt_wake_redir_state_v2');
+          var parsed = raw ? JSON.parse(raw) : null;
+          var count = parsed && typeof parsed.count === 'number' ? parsed.count : 0;
+          var lastAt = parsed && typeof parsed.lastAt === 'number' ? parsed.lastAt : 0;
+          if (Date.now() - lastAt < 8000 || count >= 3) return false;
+          sessionStorage.setItem('olt_wake_redir_state_v2', JSON.stringify({ count: count + 1, lastAt: Date.now() }));
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+      function clearRedirectState() {
+        try {
+          sessionStorage.removeItem('olt_wake_redir_state_v2');
+          sessionStorage.removeItem('olt_wake_auth_redir_v1');
+        } catch (e) {}
+      }
+      function fetchWithAbort(url, opts, timeoutMs) {
+        var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        var tid = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, timeoutMs || 8000) : null;
+        var merged = Object.assign({}, opts || {}, ctrl ? { signal: ctrl.signal } : {});
+        return fetch(url, merged).finally(function () {
+          if (tid !== null) clearTimeout(tid);
+        });
+      }
+      function checkHtmlReady(path) {
+        return fetchWithAbort(path + '?__wake=' + Date.now(), {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          redirect: 'follow'
+        }, 8000).then(function (hr) {
+          if (hr && hr.type === 'opaqueredirect') {
+            return { redirectNeeded: true, ready: false };
+          }
+          if (!hr || !hr.ok) return { redirectNeeded: false, ready: false };
+          return hr.text().then(function (txt) {
+            var splashA = 'Please wait while your ' + 'application starts';
+            var splashB = 'issue during the ' + 'build process';
+            var hasWakeShell = txt && txt.indexOf('__oltContainerWakeShell') !== -1;
+            var hasRootShell = Boolean(
+              txt &&
+              (txt.indexOf('id="root"') !== -1 || txt.indexOf("id='root'") !== -1) &&
+              (txt.indexOf('/src/main.tsx') !== -1 || txt.indexOf('/assets/') !== -1)
+            );
+            var ok = Boolean(
+              !hasWakeShell &&
+              hasRootShell &&
+              (txt.indexOf('id="olt-boot-shell"') !== -1 ||
+                (txt.indexOf(splashA) === -1 && txt.indexOf(splashB) === -1))
+            );
+            return { redirectNeeded: false, ready: ok };
+          });
+        });
+      }
+      function scheduleNextProbe() {
         if (navigating) return;
+        if (pollTimer !== null) clearTimeout(pollTimer);
+        pollTimer = setTimeout(function () { probe(false); }, attempts < 10 ? 1500 : 3200);
+      }
+      function probe(manual) {
+        if (navigating || (probing && !manual)) return;
+        probing = true;
         attempts += 1;
-        if (statusEl) statusEl.textContent = 'Checking server (' + attempts + ')...';
-        fetch('/health?__wake=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' })
+        if (statusEl) {
+          statusEl.textContent =
+            attempts > 8
+              ? 'Checking server (' + attempts + ') — Reset Cache চাপতে পারেন'
+              : 'Checking server (' + attempts + ')...';
+        }
+        fetchWithAbort('/health?__wake=' + Date.now(), {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          redirect: 'follow'
+        }, 6000)
           .then(function (r) {
+            if (r && r.type === 'opaqueredirect') {
+              if (canAutoRedirectNow()) {
+                goHome();
+                return null;
+              }
+              return checkHtmlReady('/index.html');
+            }
             var ct = ((r && r.headers && r.headers.get('content-type')) || '').toLowerCase();
-            if (!r || !r.ok || ct.indexOf('application/json') === -1) throw new Error('waking');
-            return fetch('/index.html?__wake=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' });
+            if (!r || !r.ok || ct.indexOf('application/json') === -1) {
+              // Proxy may still return HTML or 5xx while waking; double check /index.html once health settles
+              throw new Error('waking');
+            }
+            if (statusEl) {
+              statusEl.textContent = 'Server online, loading dashboard (' + attempts + ')...';
+            }
+            return checkHtmlReady('/index.html').then(function (res) {
+              if (res.ready || res.redirectNeeded) return res;
+              return checkHtmlReady('/');
+            });
           })
-          .then(function (hr) {
-            if (!hr || !hr.ok) throw new Error('html');
-            return hr.text();
-          })
-          .then(function (txt) {
-            if (txt && txt.indexOf('id="root"') !== -1 && txt.indexOf('Please wait while your application starts') === -1) {
+          .then(function (res) {
+            probing = false;
+            if (!res) return;
+            if (res.ready) {
+              clearRedirectState();
               goHome();
               return;
             }
-            setTimeout(probe, 1200);
+            if (res.redirectNeeded && canAutoRedirectNow()) {
+              goHome();
+              return;
+            }
+            scheduleNextProbe();
           })
           .catch(function () {
-            setTimeout(probe, attempts < 10 ? 1200 : 2000);
+            probing = false;
+            scheduleNextProbe();
           });
       }
-      window.__wakeCheckNow = probe;
+      window.__wakeCheckNow = function () { probe(true); };
       window.__resetAppCache = function () {
         if (statusEl) statusEl.textContent = 'Clearing cache & resetting Service Worker...';
+        clearRedirectState();
         var tasks = [];
         if ('caches' in window && caches.keys) {
           tasks.push(caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); }));
@@ -265,8 +405,8 @@ function buildContainerWakingResponse(): Response {
         }
         Promise.allSettled(tasks).then(goHome);
       };
-      window.addEventListener('online', probe);
-      setTimeout(probe, 400);
+      window.addEventListener('online', function () { probe(true); });
+      pollTimer = setTimeout(function () { probe(false); }, 350);
     })();
   </script>
 </body>
@@ -560,10 +700,16 @@ async function notifyUpdateChannels(payload: Record<string, unknown>): Promise<v
   }
 }
 
+async function warmBootShellFast(): Promise<void> {
+  const coreUrls = Array.from(new Set(CORE_SHELL_URLS));
+  await Promise.allSettled(coreUrls.map((u) => cacheSafeUrl(u)));
+}
+
 sw.addEventListener('install', (event: any) => {
   event.waitUntil(
     (async () => {
-      await warmCoreShellCache();
+      // Warm only the critical boot shell during install so SW activates immediately (<1s)
+      await warmBootShellFast();
       await sw.skipWaiting();
     })()
   );
@@ -575,7 +721,7 @@ sw.addEventListener('activate', (event: any) => {
       // Rescue any existing healthy shell first so we NEVER lose offline bootability
       let healthyShell = await findHealthyCachedShell();
       if (!healthyShell) {
-        await warmCoreShellCache();
+        await warmBootShellFast();
         healthyShell = await findHealthyCachedShell();
       }
       const keys = await caches.keys();
@@ -605,6 +751,8 @@ sw.addEventListener('activate', (event: any) => {
         version: SW_VERSION,
         timestamp: Date.now(),
       });
+      // Background-warm all remaining modules & assets without blocking activation
+      void warmCoreShellCache();
     })()
   );
 });
@@ -820,7 +968,13 @@ async function revalidateShellInBackground(
 async function fetchHealthyShellWithRetry(timeoutMs: number): Promise<Response | null> {
   const tryOnce = async (): Promise<Response | null> => {
     try {
-      const res = await fetchWithTimeout('/index.html', timeoutMs);
+      const res = await fetchWithTimeout(
+        new Request('/index.html?__sw_live=' + Date.now(), {
+          cache: 'no-store',
+          credentials: 'same-origin',
+        }),
+        timeoutMs
+      );
       if (await isHealthyAppHtml(res)) {
         return res;
       }
@@ -849,41 +1003,67 @@ async function handleNavigationRequest(event: any): Promise<Response> {
     return cachedShell;
   }
 
-  // If cachedShell exists (even if secondary chunks are still warming), try a quick 1.2s network check;
-  // on timeout/sleep, boot cachedShell cleanly instead of showing a Cloud Run splash page.
+  // If cachedShell exists (even if secondary chunks are still warming), try a quick 900ms network check;
+  // on timeout/sleep/redirect, boot cachedShell cleanly instead of showing a Cloud Run splash page.
   if (cachedShell) {
-    const fresh = await fetchHealthyShellWithRetry(NAV_NETWORK_TIMEOUT_MS);
-    if (fresh) {
-      const assetsReady = await warmAssetsFromHtmlResponse(fresh.clone());
-      if (assetsReady) {
-        await cache.put('/index.html', fresh.clone());
-        await cache.put('/', fresh.clone());
-        return fresh;
+    try {
+      const fresh = await fetchWithTimeout('/index.html?__sw_live=' + Date.now(), 900);
+      if (await isHealthyAppHtml(fresh)) {
+        const assetsReady = await warmAssetsFromHtmlResponse(fresh.clone());
+        if (assetsReady) {
+          await cache.put('/index.html', fresh.clone());
+          await cache.put('/', fresh.clone());
+          return fresh;
+        }
       }
+    } catch {
+      // Container asleep or offline — boot cached shell immediately
     }
     event.waitUntil(revalidateShellInBackground(cache, cachedShell));
     return cachedShell;
   }
 
   // No cached shell yet: pass the browser navigation request through to network.
-  // If Cloud Run returns its dead container-starting splash page, replace it with our auto-polling wake screen!
+  // Allow HTTP redirects (opaqueredirect / 3xx) to pass straight through so AI Studio / proxy auth cookies settle!
+  // On 5xx or Cloud Run cold-start splash HTML, try fetching live /index.html directly before showing the waking shell.
   try {
     const netRes = await fetch(event.request);
+    if (netRes.type === 'opaqueredirect' || (netRes.status >= 300 && netRes.status < 400)) {
+      return netRes;
+    }
     if (await isHealthyAppHtml(netRes)) {
       await cache.put('/index.html', netRes.clone());
       await cache.put('/', netRes.clone());
       event.waitUntil(warmAssetsFromHtmlResponse(netRes.clone()));
       return netRes;
     }
+
     const ct = (netRes.headers.get('content-type') || '').toLowerCase();
-    if (ct.includes('text/html')) {
-      const bodyText = await netRes.clone().text().catch(() => '');
-      if (isCloudRunSplashHtml(bodyText)) {
-        return buildContainerWakingResponse();
+    const isSplash =
+      netRes.status < 500 &&
+      ct.includes('text/html') &&
+      isCloudRunSplashHtml(await netRes.clone().text().catch(() => ''));
+
+    if (netRes.status >= 500 || isSplash) {
+      const recovered = await fetchHealthyShellWithRetry(4500);
+      if (recovered) {
+        await cache.put('/index.html', recovered.clone());
+        await cache.put('/', recovered.clone());
+        event.waitUntil(warmAssetsFromHtmlResponse(recovered.clone()));
+        return recovered;
       }
+      return buildContainerWakingResponse();
     }
+
     return netRes;
   } catch {
+    const recovered = await fetchHealthyShellWithRetry(3500);
+    if (recovered) {
+      await cache.put('/index.html', recovered.clone());
+      await cache.put('/', recovered.clone());
+      event.waitUntil(warmAssetsFromHtmlResponse(recovered.clone()));
+      return recovered;
+    }
     void registerRecoverConnectionSync();
     return buildOfflineFallbackResponse();
   }

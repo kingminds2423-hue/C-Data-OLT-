@@ -328,6 +328,61 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidCompanyProfile(data) {
+      return data.keys().hasAll([
+        'companyName', 'directorName', 'address', 'mobile', 'gmail',
+        'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'companyName', 'directorName', 'logoDataUrl', 'address', 'mobile',
+        'gmail', 'ownerUid', 'updatedBy', 'createdAt', 'updatedAt'
+      ])
+      && data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 120
+      && data.directorName is string && data.directorName.size() >= 1 && data.directorName.size() <= 80
+      && (!data.keys().hasAny(['logoDataUrl']) || (data.logoDataUrl is string && data.logoDataUrl.size() <= 180000))
+      && data.address is string && data.address.size() <= 200
+      && data.mobile is string && data.mobile.size() <= 40
+      && data.gmail is string && data.gmail.size() <= 120
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && (!data.keys().hasAny(['updatedBy']) || (data.updatedBy is string && data.updatedBy.size() <= 80))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTeamAccessProfile(data) {
+      return data.keys().hasAll([
+        'profileId', 'fullName', 'username', 'role', 'active',
+        'canEditPortals', 'allowedPortalsJson', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'profileId', 'fullName', 'username', 'role', 'designationBn',
+        'phone', 'gmail', 'areaZone', 'sharePercent', 'avatarDataUrl',
+        'active', 'canViewFinancials', 'canSearchDetails', 'canEditPortals',
+        'allowedPortalsJson', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.profileId is string && data.profileId.size() >= 1 && data.profileId.size() <= 128
+      && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 80
+      && data.username is string && data.username.size() >= 1 && data.username.size() <= 64
+      && data.role is string && data.role in ['admin', 'staff', 'share_partner'] && data.role.size() <= 24
+      && (!data.keys().hasAny(['designationBn']) || (data.designationBn is string && data.designationBn.size() <= 80))
+      && (!data.keys().hasAny(['phone']) || (data.phone is string && data.phone.size() <= 32))
+      && (!data.keys().hasAny(['gmail']) || (data.gmail is string && data.gmail.size() <= 120))
+      && (!data.keys().hasAny(['areaZone']) || (data.areaZone is string && data.areaZone.size() <= 80))
+      && (!data.keys().hasAny(['sharePercent']) || (data.sharePercent is number && data.sharePercent >= 0 && data.sharePercent <= 100))
+      && (!data.keys().hasAny(['avatarDataUrl']) || (data.avatarDataUrl is string && data.avatarDataUrl.size() <= 180000))
+      && data.active is bool
+      && (!data.keys().hasAny(['canViewFinancials']) || data.canViewFinancials is bool)
+      && (!data.keys().hasAny(['canSearchDetails']) || data.canSearchDetails is bool)
+      && data.canEditPortals is bool
+      && data.canEditPortals == (data.role == 'admin')
+      && data.allowedPortalsJson is string && data.allowedPortalsJson.size() >= 2 && data.allowedPortalsJson.size() <= 1000
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -451,8 +506,12 @@ service cloud.firestore {
           (
             existing().ownerUid == request.auth.uid
             && existing().acknowledged == false
-            && incoming().acknowledged == true
-            && incoming().diff(existing()).affectedKeys().hasOnly(['acknowledged', 'updatedAt'])
+            && (
+              (incoming().acknowledged == true && incoming().diff(existing()).affectedKeys().hasOnly(['acknowledged', 'updatedAt'])) ||
+              (incoming().acknowledged == false && incoming().diff(existing()).affectedKeys().hasOnly([
+                'previousRxDbm', 'currentRxDbm', 'dropDbm', 'severity', 'losReason', 'detectedAt', 'updatedAt'
+              ]))
+            )
           )
         );
       allow delete: if isVerified() && isValidId(alertId) && (existing().ownerUid == request.auth.uid || isAdmin());
@@ -654,6 +713,65 @@ service cloud.firestore {
           )
         );
       allow delete: if isVerified() && isValidId(chunkId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 13. Company Profile Settings (Owner or Admin Only)
+    match /company_settings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(settingId)
+        && isValidCompanyProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(settingId)
+        && isValidCompanyProfile(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'companyName', 'directorName', 'logoDataUrl', 'address',
+              'mobile', 'gmail', 'updatedBy', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(settingId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 14. Admin-Managed Team & Share Partner Access Profiles
+    match /team_profiles/{profileId} {
+      allow get: if isSignedIn() && isValidId(profileId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(profileId)
+        && isValidTeamAccessProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(profileId)
+        && isValidTeamAccessProfile(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().profileId == existing().profileId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'username', 'role', 'designationBn', 'phone',
+              'gmail', 'areaZone', 'sharePercent', 'avatarDataUrl', 'active',
+              'canViewFinancials', 'canSearchDetails', 'canEditPortals',
+              'allowedPortalsJson', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(profileId) && (existing().ownerUid == request.auth.uid || isAdmin());
     }
   }
 }

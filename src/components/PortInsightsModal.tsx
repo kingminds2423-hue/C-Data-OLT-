@@ -32,8 +32,11 @@ import {
 import { OltPort, PonBandwidthSample } from '../types/olt';
 import {
   analyzeUplinkPort,
+  buildDefaultUplinkTgHops,
   isUplinkPort,
   loadUplinkConfigs,
+  saveUplinkConfig,
+  UplinkCustomConfig,
   UplinkProbeState,
 } from '../utils/uplinkTelemetry';
 
@@ -70,8 +73,11 @@ interface PortInsightsModalProps {
   ponHistory: PonBandwidthSample[];
   oltPortalUrl: string;
   initialPortId?: string | null;
+  autoSyncIntervalSec?: number;
   onClose: () => void;
   onUpdatePort?: (portId: string, patch: Partial<OltPort>) => void;
+  onSyncPorts?: (updates: Array<Partial<OltPort> & { id: string }>) => void;
+  readOnly?: boolean;
 }
 
 function formatClock(d: Date): string {
@@ -86,8 +92,11 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
   ponHistory,
   oltPortalUrl,
   initialPortId,
+  autoSyncIntervalSec = 30,
   onClose,
   onUpdatePort,
+  onSyncPorts,
+  readOnly = false,
 }) => {
   const baseUplinkPorts = useMemo(
     () =>
@@ -116,9 +125,16 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
   const [apiError, setApiError] = useState<string | null>(null);
   const [apiPayload, setApiPayload] = useState<UplinkApiInsightsResponse | null>(null);
   const [pingTargetInput, setPingTargetInput] = useState<string>('');
+  const [autoSync, setAutoSync] = useState<boolean>(true);
   const [livePolledSeries, setLivePolledSeries] = useState<
     Record<string, Array<{ time: string; downMbps: number; upMbps: number; totalMbps: number }>>
   >({});
+
+  // Inline Main Company -> OLT Length / Company TX / TG editor
+  const [configOpen, setConfigOpen] = useState<boolean>(false);
+  const [draftLengthM, setDraftLengthM] = useState<string>('');
+  const [draftCompanyTx, setDraftCompanyTx] = useState<string>('');
+  const [draftPeerName, setDraftPeerName] = useState<string>('');
 
   // Sync initialPortId changes if reopened on a different port
   useEffect(() => {
@@ -127,7 +143,19 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
     }
   }, [initialPortId, baseUplinkPorts]);
 
-  const customConfigs = useMemo(() => loadUplinkConfigs(), []);
+  const [customConfigs, setCustomConfigs] = useState<Record<string, UplinkCustomConfig>>(() =>
+    loadUplinkConfigs()
+  );
+
+  useEffect(() => {
+    const refresh = () => setCustomConfigs(loadUplinkConfigs());
+    window.addEventListener('olt-uplink-config-updated', refresh);
+    window.addEventListener('storage', refresh);
+    return () => {
+      window.removeEventListener('olt-uplink-config-updated', refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
 
   const fetchOltUplinkInsights = useCallback(
     async (overridePingTarget?: string) => {
@@ -149,6 +177,15 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
           return;
         }
         setApiPayload(json);
+
+        if (
+          onSyncPorts &&
+          Array.isArray(json.uplinkPorts) &&
+          json.uplinkPorts.length > 0 &&
+          (json.source === 'live-olt-cgi' || json.source === 'live-olt-snmp')
+        ) {
+          onSyncPorts(json.uplinkPorts);
+        }
 
         // Merge any fresh OLT port counters into modal live throughput series
         const clock = formatClock(new Date());
@@ -180,23 +217,37 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
         setApiLoading(false);
       }
     },
-    [oltPortalUrl, pingTargetInput, baseUplinkPorts]
+    [oltPortalUrl, pingTargetInput, baseUplinkPorts, onSyncPorts]
   );
 
   useEffect(() => {
     void fetchOltUplinkInsights();
   }, [fetchOltUplinkInsights]);
 
+  useEffect(() => {
+    if (!autoSync) return;
+    const ms = Math.max(15, Math.min(120, autoSyncIntervalSec || 30)) * 1000;
+    const id = setInterval(() => {
+      void fetchOltUplinkInsights();
+    }, ms);
+    return () => clearInterval(id);
+  }, [autoSync, autoSyncIntervalSec, fetchOltUplinkInsights]);
+
   // Merge OLT API response ports over local state ports
   const mergedUplinkPorts = useMemo<OltPort[]>(() => {
     const apiMap = new Map<string, Partial<OltPort>>();
     if (apiPayload?.uplinkPorts) {
       for (const up of apiPayload.uplinkPorts) {
-        if (up.id) apiMap.set(up.id, up);
+        if (up.id) apiMap.set(String(up.id).trim().toUpperCase(), up);
+        if (up.label) apiMap.set(String(up.label).trim().toUpperCase(), up);
+        if (up.slotPort) apiMap.set(String(up.slotPort).trim().toUpperCase(), up);
       }
     }
     return baseUplinkPorts.map((localPort) => {
-      const remote = apiMap.get(localPort.id);
+      const remote =
+        apiMap.get(localPort.id.toUpperCase()) ||
+        apiMap.get(localPort.label.toUpperCase()) ||
+        apiMap.get(localPort.slotPort.toUpperCase());
       if (!remote) return localPort;
       return {
         ...localPort,
@@ -215,14 +266,36 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
           remote.temperatureC !== undefined && remote.temperatureC !== null
             ? remote.temperatureC
             : localPort.temperatureC,
+        voltageV:
+          remote.voltageV !== undefined && remote.voltageV !== null
+            ? remote.voltageV
+            : localPort.voltageV,
+        biasMa:
+          remote.biasMa !== undefined && remote.biasMa !== null
+            ? remote.biasMa
+            : localPort.biasMa,
+        measuredCableLengthMeters:
+          typeof remote.measuredCableLengthMeters === 'number' &&
+          Number.isFinite(remote.measuredCableLengthMeters) &&
+          remote.measuredCableLengthMeters > 0
+            ? remote.measuredCableLengthMeters
+            : localPort.measuredCableLengthMeters,
         rxMbps:
-          typeof remote.rxMbps === 'number' && remote.rxMbps > 0
+          typeof remote.rxMbps === 'number'
             ? remote.rxMbps
             : localPort.rxMbps,
         txMbps:
-          typeof remote.txMbps === 'number' && remote.txMbps > 0
+          typeof remote.txMbps === 'number'
             ? remote.txMbps
             : localPort.txMbps,
+        packetsRx:
+          typeof remote.packetsRx === 'number' ? remote.packetsRx : localPort.packetsRx,
+        packetsTx:
+          typeof remote.packetsTx === 'number' ? remote.packetsTx : localPort.packetsTx,
+        crcErrors:
+          typeof remote.crcErrors === 'number' ? remote.crcErrors : localPort.crcErrors,
+        dropErrors:
+          typeof remote.dropErrors === 'number' ? remote.dropErrors : localPort.dropErrors,
       };
     });
   }, [baseUplinkPorts, apiPayload]);
@@ -231,7 +304,11 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
     if (!apiPayload) return null;
     return {
       reachable: apiPayload.pingDiagnostics.reachable,
-      latencyMs: apiPayload.pingDiagnostics.avgMs ?? 0,
+      latencyMs: apiPayload.pingDiagnostics.avgMs,
+      minMs: apiPayload.pingDiagnostics.minMs,
+      maxMs: apiPayload.pingDiagnostics.maxMs,
+      jitterMs: apiPayload.pingDiagnostics.jitterMs,
+      packetLossPct: apiPayload.pingDiagnostics.packetLossPct,
       checkedAt: apiPayload.fetchedAt,
     };
   }, [apiPayload]);
@@ -260,12 +337,16 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
 
     const histPoints = ponHistory.slice(-24).map((sample) => {
       const sfpPt = sample.perSfp?.[port.id];
-      const down = isUp
-        ? Number((sfpPt?.downMbps ?? activeSummary.downloadMbps).toFixed(1))
-        : 0;
-      const up = isUp
-        ? Number((sfpPt?.upMbps ?? activeSummary.uploadMbps).toFixed(1))
-        : 0;
+      const down = !isUp
+        ? 0
+        : sfpPt?.downMbps !== undefined
+        ? Number(sfpPt.downMbps.toFixed(1))
+        : activeSummary.downloadMbps;
+      const up = !isUp
+        ? 0
+        : sfpPt?.upMbps !== undefined
+        ? Number(sfpPt.upMbps.toFixed(1))
+        : activeSummary.uploadMbps;
       return {
         time: sample.time,
         downMbps: down,
@@ -315,18 +396,23 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
 
   const pingChartData = useMemo(() => {
     const samples = apiPayload?.pingDiagnostics?.samples || [];
-    if (samples.length === 0) {
-      return [1, 2, 3, 4].map((seq) => ({
-        seq: `#${seq}`,
-        latencyMs: activeSummary?.pingMs ?? 0,
-        ok: Boolean(activeSummary?.isUp),
+    if (samples.length > 0) {
+      return samples.map((s) => ({
+        seq: `#${s.seq}`,
+        latencyMs: s.ok && s.latencyMs !== null ? s.latencyMs : 0,
+        ok: s.ok,
       }));
     }
-    return samples.map((s) => ({
-      seq: `#${s.seq}`,
-      latencyMs: s.ok && s.latencyMs !== null ? s.latencyMs : 0,
-      ok: s.ok,
-    }));
+    if (activeSummary?.pingMs !== null && activeSummary?.pingMs !== undefined) {
+      return [
+        {
+          seq: '#1',
+          latencyMs: activeSummary.pingMs,
+          ok: Boolean(activeSummary.isUp),
+        },
+      ];
+    }
+    return [];
   }, [apiPayload, activeSummary]);
 
   const opticalStatusInfo = useMemo(() => {
@@ -402,6 +488,17 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
+                onClick={() => setAutoSync((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                  autoSync
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                    : 'bg-[#0D0926] border-[#2C2366] text-[#9E97C8]'
+                }`}
+              >
+                {autoSync ? 'Auto-Sync ON' : 'Auto-Sync OFF'}
+              </button>
+              <button
+                type="button"
                 onClick={() => void fetchOltUplinkInsights()}
                 disabled={apiLoading}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer disabled:opacity-60"
@@ -461,6 +558,141 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
             </div>
           )}
 
+          {/* Fiber-Cut & Attenuation Fault Meter Localization Banner */}
+          <div
+            className={`rounded-xl border px-4 py-3 flex flex-wrap items-start justify-between gap-3 ${
+              activeSummary.faultLocalization.severity === 'critical'
+                ? 'bg-rose-500/12 border-rose-500/50 text-rose-100'
+                : activeSummary.faultLocalization.severity === 'warning'
+                ? 'bg-amber-500/12 border-amber-500/45 text-amber-100'
+                : activeSummary.faultLocalization.severity === 'unconfigured'
+                ? 'bg-cyan-500/10 border-cyan-500/35 text-cyan-100'
+                : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-100'
+            }`}
+          >
+            <div className="space-y-1 min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                {activeSummary.faultLocalization.hasFault ? (
+                  <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
+                )}
+                <span className="text-xs sm:text-sm font-semibold">
+                  {activeSummary.faultLocalization.title}
+                </span>
+                {activeSummary.faultLocalization.estimatedFaultMeter !== null && (
+                  <span className="px-2 py-0.5 rounded bg-black/35 border border-white/15 font-mono text-[11px] font-bold">
+                    Company থেকে ~{activeSummary.faultLocalization.estimatedFaultMeter}m (OLT থেকে ~{activeSummary.faultLocalization.distanceFromOltM}m)
+                  </span>
+                )}
+              </div>
+              <p className="text-xs opacity-90 leading-relaxed">
+                {activeSummary.faultLocalization.detail}
+              </p>
+            </div>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => {
+                  const cfg = customConfigs[port.id];
+                  setDraftLengthM(activeSummary.lengthMeters > 0 ? String(activeSummary.lengthMeters) : '');
+                  setDraftCompanyTx(
+                    cfg?.companyTxDbm !== undefined ? String(cfg.companyTxDbm) : ''
+                  );
+                  setDraftPeerName(cfg?.peerName ?? activeSummary.peerName);
+                  setConfigOpen((v) => !v);
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#09061A]/80 hover:bg-[#140E38] border border-cyan-400/45 text-cyan-200 cursor-pointer shrink-0"
+              >
+                {configOpen ? 'Close Length Setup' : 'Set Cable Length (m) & Company TX'}
+              </button>
+            )}
+          </div>
+
+          {!readOnly && configOpen && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (readOnly) return;
+                const lenVal = Math.max(0, Math.round(Number(draftLengthM) || 0));
+                const parsedTx = draftCompanyTx.trim() !== '' ? Number(draftCompanyTx) : undefined;
+                const peer = draftPeerName.trim() || 'Main Company SFP';
+                const existingCfg = customConfigs[port.id];
+                const hops =
+                  lenVal > 0
+                    ? existingCfg?.tgHops && existingCfg.tgHops.length > 0
+                      ? existingCfg.tgHops
+                      : buildDefaultUplinkTgHops(port, lenVal, peer)
+                    : undefined;
+                saveUplinkConfig(port.id, {
+                  ...existingCfg,
+                  peerName: peer,
+                  cableLengthMeters: lenVal > 0 ? lenVal : undefined,
+                  companyTxDbm:
+                    parsedTx !== undefined && Number.isFinite(parsedTx) ? parsedTx : undefined,
+                  tgHops: lenVal > 0 ? hops : undefined,
+                });
+                onUpdatePort?.(port.id, {
+                  measuredCableLengthMeters: lenVal > 0 ? lenVal : null,
+                  description: peer,
+                });
+                setConfigOpen(false);
+              }}
+              className="rounded-xl bg-[#09061A] border border-cyan-500/45 p-4 grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs items-end"
+            >
+              <div>
+                <label className="block text-[#9E97C8] mb-1">Main Company / Peer Name</label>
+                <input
+                  type="text"
+                  value={draftPeerName}
+                  onChange={(e) => setDraftPeerName(e.target.value)}
+                  placeholder="Main Company SFP"
+                  className="w-full rounded-lg bg-[#140E38] border border-[#342B75] px-2.5 py-1.5 text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[#9E97C8] mb-1">Total Cable Length (meters)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={draftLengthM}
+                  onChange={(e) => setDraftLengthM(e.target.value)}
+                  placeholder="e.g. 1200"
+                  className="w-full rounded-lg bg-[#140E38] border border-[#342B75] px-2.5 py-1.5 font-mono text-cyan-200"
+                />
+              </div>
+              <div>
+                <label className="block text-[#9E97C8] mb-1">Company SFP TX (dBm, opt.)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min={-15}
+                  max={15}
+                  value={draftCompanyTx}
+                  onChange={(e) => setDraftCompanyTx(e.target.value)}
+                  placeholder="e.g. +2.5"
+                  className="w-full rounded-lg bg-[#140E38] border border-[#342B75] px-2.5 py-1.5 font-mono text-emerald-200"
+                />
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer"
+                >
+                  Save Length
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfigOpen(false)}
+                  className="px-3 py-1.5 rounded-lg bg-[#140E38] border border-[#2C2366] text-[#9E97C8] hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+
           {/* 4-Card Top Telemetry Overview */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {/* 1. Throughput Card */}
@@ -512,7 +744,7 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
                   {apiPayload?.pingDiagnostics?.jitterMs !== null &&
                   apiPayload?.pingDiagnostics?.jitterMs !== undefined
                     ? `${apiPayload.pingDiagnostics.jitterMs}ms`
-                    : '0.2ms'}
+                    : '--'}
                 </span>
               </div>
             </div>
@@ -552,7 +784,7 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
                 <Ruler className="w-3.5 h-3.5 text-cyan-400" />
               </div>
               <div className="font-mono tabular-nums text-xl font-bold text-white">
-                {activeSummary.lengthMeters > 0 ? `${activeSummary.lengthMeters} m` : '0 m'}
+                {activeSummary.lengthMeters > 0 ? `${activeSummary.lengthMeters} m` : 'Not Set'}
               </div>
               <div className="flex items-center justify-between text-[11px] font-mono tabular-nums pt-1 border-t border-[#1D1646] text-[#9E97C8]">
                 <span className={activeSummary.faultSpanCount > 0 ? 'text-rose-300' : 'text-emerald-300'}>
@@ -585,7 +817,7 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
                 </div>
               </div>
 
-              <div className="h-[220px] w-full">
+              <div className="h-[190px] w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart
                     data={throughputSeries}
@@ -643,6 +875,30 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
+
+              {/* Downstream vs Upstream Ratio Mini-Bar Breakdown */}
+              <div className="pt-2 border-t border-[#1D1646] space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                  <span className="text-emerald-300">
+                    Downstream: {activeSummary.downloadMbps.toFixed(1)} Mbps ({Math.round((activeSummary.downloadMbps / Math.max(0.1, activeSummary.totalMbps)) * 100)}%)
+                  </span>
+                  <span className="text-amber-300">
+                    Upstream: {activeSummary.uploadMbps.toFixed(1)} Mbps ({Math.round((activeSummary.uploadMbps / Math.max(0.1, activeSummary.totalMbps)) * 100)}%)
+                  </span>
+                </div>
+                <div className="h-2.5 rounded-full bg-[#110C2E] overflow-hidden flex border border-[#271E56]">
+                  <div
+                    className="h-full bg-emerald-400 transition-all duration-300"
+                    style={{ width: `${Math.max(4, Math.min(96, (activeSummary.downloadMbps / Math.max(0.1, activeSummary.totalMbps)) * 100))}%` }}
+                    title={`Download Ratio: ${Math.round((activeSummary.downloadMbps / Math.max(0.1, activeSummary.totalMbps)) * 100)}%`}
+                  />
+                  <div
+                    className="h-full bg-amber-400 transition-all duration-300"
+                    style={{ width: `${Math.max(4, Math.min(96, (activeSummary.uploadMbps / Math.max(0.1, activeSummary.totalMbps)) * 100))}%` }}
+                    title={`Upload Ratio: ${Math.round((activeSummary.uploadMbps / Math.max(0.1, activeSummary.totalMbps)) * 100)}%`}
+                  />
+                </div>
+              </div>
             </div>
 
             {/* Detailed Ping Diagnostics (5 cols) */}
@@ -690,40 +946,48 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
 
                 {/* Probe RTT Bar Chart */}
                 <div className="h-[118px] w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={pingChartData} margin={{ top: 6, right: 6, left: -12, bottom: 0 }}>
-                      <CartesianGrid strokeDasharray="2 3" stroke="#1E1747" vertical={false} />
-                      <XAxis
-                        dataKey="seq"
-                        tick={{ fill: '#9E97C8', fontSize: 10, fontFamily: 'monospace' }}
-                        stroke="#2B2264"
-                      />
-                      <YAxis
-                        tick={{ fill: '#9E97C8', fontSize: 10, fontFamily: 'monospace' }}
-                        stroke="#2B2264"
-                        unit="ms"
-                        width={46}
-                      />
-                      <Tooltip
-                        contentStyle={{
-                          backgroundColor: '#0D0926',
-                          borderColor: '#3B3085',
-                          borderRadius: '6px',
-                          fontSize: '11px',
-                          fontFamily: 'monospace',
-                        }}
-                      />
-                      <ReferenceLine y={20} stroke="#F59E0B" strokeDasharray="3 3" />
-                      <Bar dataKey="latencyMs" name="RTT (ms)" radius={[4, 4, 0, 0]} barSize={26}>
-                        {pingChartData.map((entry, idx) => (
-                          <Cell
-                            key={idx}
-                            fill={!entry.ok ? '#F43F5E' : entry.latencyMs > 20 ? '#F59E0B' : '#10B981'}
-                          />
-                        ))}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
+                  {pingChartData.length > 0 ? (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={pingChartData} margin={{ top: 6, right: 6, left: -12, bottom: 0 }}>
+                        <CartesianGrid strokeDasharray="2 3" stroke="#1E1747" vertical={false} />
+                        <XAxis
+                          dataKey="seq"
+                          tick={{ fill: '#9E97C8', fontSize: 10, fontFamily: 'monospace' }}
+                          stroke="#2B2264"
+                        />
+                        <YAxis
+                          tick={{ fill: '#9E97C8', fontSize: 10, fontFamily: 'monospace' }}
+                          stroke="#2B2264"
+                          unit="ms"
+                          width={46}
+                        />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: '#0D0926',
+                            borderColor: '#3B3085',
+                            borderRadius: '6px',
+                            fontSize: '11px',
+                            fontFamily: 'monospace',
+                          }}
+                        />
+                        <ReferenceLine y={20} stroke="#F59E0B" strokeDasharray="3 3" />
+                        <Bar dataKey="latencyMs" name="RTT (ms)" radius={[4, 4, 0, 0]} barSize={26}>
+                          {pingChartData.map((entry, idx) => (
+                            <Cell
+                              key={idx}
+                              fill={!entry.ok ? '#F43F5E' : entry.latencyMs > 20 ? '#F59E0B' : '#10B981'}
+                            />
+                          ))}
+                        </Bar>
+                      </BarChart>
+                    </ResponsiveContainer>
+                  ) : (
+                    <div className="h-full flex items-center justify-center rounded-lg border border-dashed border-[#241C55] text-xs font-mono text-[#8B83B8] text-center px-3">
+                      {apiLoading
+                        ? 'Running 4x ICMP/HTTP probe...'
+                        : 'Cloud server cannot directly reach this private OLT IP — enter a public Gateway IP above to test.'}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -768,7 +1032,7 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
                     {apiPayload?.pingDiagnostics?.jitterMs !== null &&
                     apiPayload?.pingDiagnostics?.jitterMs !== undefined
                       ? `${apiPayload.pingDiagnostics.jitterMs}ms`
-                      : '0.2ms'}
+                      : '--'}
                   </div>
                 </div>
               </div>

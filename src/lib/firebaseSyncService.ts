@@ -27,13 +27,16 @@ import {
   isFirestoreQuotaError,
   OperationType,
 } from './firebase';
+import { cancelActiveSync } from './safeSync';
 import {
+  CompanyProfileSettings,
   CustomerProfile,
   FiberHealthAlert,
   FieldStaffMember,
   FieldWorkOrder,
   OnuDevice,
   SpeedTestResult,
+  TeamMemberProfile,
   WarmRebootSchedule,
 } from '../types/olt';
 import {
@@ -41,6 +44,7 @@ import {
   MergedOltBillingRowDto,
   OltBillingSyncMeta,
 } from '../utils/oltBillingClient';
+import { sanitizeTeamMemberProfile } from '../utils/orgProfileStore';
 
 const FIRESTORE_QUOTA_PAUSE_KEY = 'olt_firestore_quota_paused_until_v1';
 const SNAPSHOT_MIN_INTERVAL_MS = 5 * 60 * 1000; // Max 1 automatic workspace snapshot write per 5 min
@@ -215,10 +219,12 @@ export async function loginStaffWithEmail(email: string, password: string): Prom
 }
 
 export async function logoutStaff(): Promise<void> {
+  cancelActiveSync();
   await signOut(auth);
 }
 
 export async function signOutFirebaseOperator(): Promise<void> {
+  cancelActiveSync();
   await signOut(auth);
 }
 
@@ -278,6 +284,7 @@ export async function syncCustomersToFirestore(
   const path = 'synced_customers';
   let written = 0;
 
+  const uidSuffix = sanitizeId(user.uid, 'op').slice(0, 14);
   try {
     // Check existing docs owned by this user so createdAt stays immutable on updates
     const existingSnap = await getDocs(
@@ -290,7 +297,8 @@ export async function syncCustomersToFirestore(
       const chunk = subset.slice(i, i + 200);
       const batch = writeBatch(db);
       for (const c of chunk) {
-        const docId = sanitizeId(c.customerCode || c.id, 'cust');
+        const basePart = sanitizeId(c.customerCode || c.id, 'cust').slice(0, 96);
+        const docId = sanitizeId(`${basePart}_${uidSuffix}`, 'cust');
         const macKey = (c.routerMac || '').toUpperCase().replace(/[^A-F0-9]/g, '');
         const liveOlt = (c.linkedOnuId ? onuById.get(c.linkedOnuId) : undefined) || onuByMac.get(macKey);
 
@@ -343,7 +351,9 @@ export async function saveWarmRebootScheduleToFirestore(
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || isFirestoreWritePaused()) return;
-  const docId = sanitizeId(schedule.id, 'sched');
+  const uidSuffix = sanitizeId(user.uid, 'op').slice(0, 14);
+  const baseDocId = sanitizeId(schedule.id, 'sched').slice(0, 96);
+  const docId = sanitizeId(`${baseDocId}_${uidSuffix}`, 'sched');
   const path = `warm_reboot_schedules/${docId}`;
   try {
     const ref = doc(db, 'warm_reboot_schedules', docId);
@@ -371,48 +381,133 @@ export async function saveWarmRebootScheduleToFirestore(
   }
 }
 
+const fiberAlertSyncCache = new Map<string, string>();
+const fiberAlertInFlight = new Map<string, Promise<void>>();
+
 export async function saveFiberHealthAlertToFirestore(
   alert: FiberHealthAlert
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || isFirestoreWritePaused()) return;
-  const docId = sanitizeId(alert.id, 'fha');
+  const uidSuffix = sanitizeId(user.uid, 'op').slice(0, 14);
+  const baseDocId = sanitizeId(alert.id, 'fha').slice(0, 96);
+  const docId = sanitizeId(`${baseDocId}_${uidSuffix}`, 'fha');
   const path = `fiber_health_alerts/${docId}`;
-  try {
-    const ref = doc(db, 'fiber_health_alerts', docId);
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await setDoc(
-        ref,
-        {
-          acknowledged: Boolean(alert.acknowledged),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-    } else {
-      await setDoc(ref, {
-        onuId: clip(alert.onuId, 128, 'onu-0'),
-        onuName: clip(alert.onuName, 160, 'ONU'),
-        onuMac: clip(alert.onuMac, 32, '00:00:00:00:00:00'),
-        ponPort: clip(alert.ponPortId, 24, 'PON1'),
-        previousRxDbm: Math.max(-60, Math.min(20, alert.previousRxDbm)),
-        currentRxDbm: Math.max(-60, Math.min(20, alert.currentRxDbm)),
-        dropDbm: Math.max(0, Math.min(80, alert.dropDbm)),
-        distanceMeters: Math.max(0, Math.min(100000, Math.round(alert.distanceMeters))),
-        severity: alert.severity === 'warning' ? 'warning' : 'critical',
-        acknowledged: Boolean(alert.acknowledged),
-        losReason: clip(alert.reason, 160, 'Rx Drop > 3 dBm'),
-        detectedAt: clip(alert.detectedAt, 64),
-        ownerUid: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    if (tripQuotaCircuitBreaker(error)) return;
-    handleFirestoreError(error, OperationType.WRITE, path);
+
+  const prevRx = Number.isFinite(alert.previousRxDbm)
+    ? Math.max(-60, Math.min(20, alert.previousRxDbm))
+    : -35;
+  const currRx = Number.isFinite(alert.currentRxDbm)
+    ? Math.max(-60, Math.min(20, alert.currentRxDbm))
+    : -35;
+  const dropVal = Number.isFinite(alert.dropDbm)
+    ? Math.max(0, Math.min(80, alert.dropDbm))
+    : 0;
+  const distVal = Number.isFinite(alert.distanceMeters)
+    ? Math.max(0, Math.min(100000, Math.round(alert.distanceMeters)))
+    : 0;
+  const severity = alert.severity === 'warning' ? 'warning' : 'critical';
+  const losReason = clip(alert.reason, 160, 'Rx Drop > 3 dBm');
+  const detectedAt = clip(alert.detectedAt, 64);
+  const ack = Boolean(alert.acknowledged);
+  const digest = `${ack}|${prevRx}|${currRx}|${dropVal}|${severity}|${losReason}`;
+
+  if (fiberAlertSyncCache.get(docId) === digest) return;
+
+  const priorFlight = fiberAlertInFlight.get(docId);
+  if (priorFlight) {
+    await priorFlight.catch(() => undefined);
+    if (fiberAlertSyncCache.get(docId) === digest) return;
   }
+
+  const run = (async () => {
+    try {
+      const ref = doc(db, 'fiber_health_alerts', docId);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        const existingData = snap.data() as Record<string, unknown> | undefined;
+        const alreadyAcked = Boolean(existingData?.acknowledged);
+        // Terminal lock: once acknowledged in Firestore, non-admin updates are disallowed and unnecessary
+        if (alreadyAcked) {
+          fiberAlertSyncCache.set(docId, digest);
+          return;
+        }
+        if (ack) {
+          await setDoc(
+            ref,
+            {
+              acknowledged: true,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+          fiberAlertSyncCache.set(docId, digest);
+          return;
+        }
+        const unchanged =
+          existingData?.previousRxDbm === prevRx &&
+          existingData?.currentRxDbm === currRx &&
+          existingData?.dropDbm === dropVal &&
+          existingData?.severity === severity &&
+          existingData?.losReason === losReason;
+        if (unchanged) {
+          fiberAlertSyncCache.set(docId, digest);
+          return;
+        }
+        await setDoc(
+          ref,
+          {
+            previousRxDbm: prevRx,
+            currentRxDbm: currRx,
+            dropDbm: dropVal,
+            severity,
+            losReason,
+            detectedAt,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+        fiberAlertSyncCache.set(docId, digest);
+      } else {
+        await setDoc(ref, {
+          onuId: clip(alert.onuId, 128, 'onu-0'),
+          onuName: clip(alert.onuName, 160, 'ONU'),
+          onuMac: clip(alert.onuMac, 32, '00:00:00:00:00:00'),
+          ponPort: clip(alert.ponPortId, 24, 'PON1'),
+          previousRxDbm: prevRx,
+          currentRxDbm: currRx,
+          dropDbm: dropVal,
+          distanceMeters: distVal,
+          severity,
+          acknowledged: false,
+          losReason,
+          detectedAt,
+          ownerUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        if (ack) {
+          await setDoc(
+            ref,
+            {
+              acknowledged: true,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+        fiberAlertSyncCache.set(docId, digest);
+      }
+    } catch (error) {
+      if (tripQuotaCircuitBreaker(error)) return;
+      handleFirestoreError(error, OperationType.WRITE, path);
+    } finally {
+      fiberAlertInFlight.delete(docId);
+    }
+  })();
+
+  fiberAlertInFlight.set(docId, run);
+  await run;
 }
 
 export async function saveSpeedTestResultToFirestore(
@@ -420,28 +515,51 @@ export async function saveSpeedTestResultToFirestore(
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || isFirestoreWritePaused()) return;
-  const docId = sanitizeId(result.id, 'spd');
+  const uidSuffix = sanitizeId(user.uid, 'op').slice(0, 14);
+  const baseDocId = sanitizeId(result.id, 'spd').slice(0, 96);
+  const docId = sanitizeId(`${baseDocId}_${uidSuffix}`, 'spd');
   const path = `speed_test_results/${docId}`;
   try {
-    await setDoc(doc(db, 'speed_test_results', docId), {
+    const ref = doc(db, 'speed_test_results', docId);
+    const snap = await getDoc(ref);
+    const payload = {
       customerId: clip(result.customerId, 128, 'cust'),
       customerName: clip(result.customerName, 160, 'Customer'),
       customerCode: clip(result.customerCode, 64, ''),
       ponPort: clip(result.ponPortId, 24, 'N/A'),
       mac: clip(result.mac, 32, 'N/A'),
-      pingMs: Math.max(0, Math.min(10000, result.pingMs)),
-      jitterMs: Math.max(0, Math.min(5000, result.jitterMs)),
-      packetLossPct: Math.max(0, Math.min(100, result.packetLossPct)),
-      downloadMbps: Math.max(0, Math.min(100000, result.downloadMbps)),
-      uploadMbps: Math.max(0, Math.min(100000, result.uploadMbps)),
-      rxPowerDbm: Math.max(-60, Math.min(20, result.rxPowerDbm)),
-      txPowerDbm: Math.max(-60, Math.min(20, result.txPowerDbm)),
-      lengthMeters: Math.max(0, Math.min(100000, Math.round(result.lengthMeters))),
+      pingMs: Number.isFinite(result.pingMs) ? Math.max(0, Math.min(10000, result.pingMs)) : 0,
+      jitterMs: Number.isFinite(result.jitterMs) ? Math.max(0, Math.min(5000, result.jitterMs)) : 0,
+      packetLossPct: Number.isFinite(result.packetLossPct) ? Math.max(0, Math.min(100, result.packetLossPct)) : 0,
+      downloadMbps: Number.isFinite(result.downloadMbps) ? Math.max(0, Math.min(100000, result.downloadMbps)) : 0,
+      uploadMbps: Number.isFinite(result.uploadMbps) ? Math.max(0, Math.min(100000, result.uploadMbps)) : 0,
+      rxPowerDbm: Number.isFinite(result.rxPowerDbm) ? Math.max(-60, Math.min(20, result.rxPowerDbm)) : -35,
+      txPowerDbm: Number.isFinite(result.txPowerDbm) ? Math.max(-60, Math.min(20, result.txPowerDbm)) : 0,
+      lengthMeters: Number.isFinite(result.lengthMeters) ? Math.max(0, Math.min(100000, Math.round(result.lengthMeters))) : 0,
       losStatus: clip(result.losStatus, 40, 'Online'),
       ownerUid: user.uid,
-      createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (snap.exists()) {
+      await setDoc(
+        ref,
+        {
+          pingMs: payload.pingMs,
+          jitterMs: payload.jitterMs,
+          packetLossPct: payload.packetLossPct,
+          downloadMbps: payload.downloadMbps,
+          uploadMbps: payload.uploadMbps,
+          losStatus: payload.losStatus,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
   } catch (error) {
     tripQuotaCircuitBreaker(error);
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -1659,8 +1777,11 @@ export async function fetchWorkspaceRecoveryChunksFromFirestore(): Promise<Fires
 
 export async function saveWorkspaceSnapshotClientToFirestore(
   snapshot: Record<string, unknown>,
-  options?: { force?: boolean }
+  options?: { force?: boolean; signal?: AbortSignal }
 ): Promise<{ saved: boolean; updatedAtMs: number; quotaPaused?: boolean }> {
+  if (options?.signal?.aborted) {
+    return { saved: false, updatedAtMs: 0 };
+  }
   const user = auth.currentUser;
   if (!user || !user.emailVerified) {
     return { saved: false, updatedAtMs: 0 };
@@ -1810,5 +1931,168 @@ export async function loadWorkspaceSnapshotClientFromFirestore(): Promise<{
   }
 }
 
+export async function saveCompanyProfileToFirestore(
+  settings: CompanyProfileSettings
+): Promise<{ saved: boolean; quotaPaused?: boolean }> {
+  const user = auth.currentUser;
+  if (!user || isFirestoreWritePaused()) {
+    return { saved: false, quotaPaused: isFirestoreWritePaused() };
+  }
+  const path = `company_settings/${user.uid}`;
+  try {
+    const ref = doc(db, 'company_settings', user.uid);
+    const existingSnap = await getDoc(ref);
+    const payload = {
+      companyName: String(settings.companyName || 'DIP BHOLA NETWORK').slice(0, 120),
+      directorName: String(settings.directorName || 'Zahidul Islam').slice(0, 80),
+      logoDataUrl: String(settings.logoDataUrl || '').slice(0, 180000),
+      address: String(settings.address || '').slice(0, 200),
+      mobile: String(settings.mobile || '').slice(0, 40),
+      gmail: String(settings.gmail || '').slice(0, 120),
+      updatedBy: String(settings.updatedBy || user.email || 'Admin').slice(0, 80),
+      ownerUid: user.uid,
+      updatedAt: serverTimestamp(),
+    };
+    if (existingSnap.exists()) {
+      await setDoc(ref, payload, { merge: true });
+    } else {
+      await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
+    }
+    return { saved: true };
+  } catch (error) {
+    if (tripQuotaCircuitBreaker(error)) {
+      return { saved: false, quotaPaused: true };
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
 
+export async function loadCompanyProfileFromFirestore(): Promise<CompanyProfileSettings | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  const path = `company_settings/${user.uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'company_settings', user.uid));
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    return {
+      companyName: String(d.companyName || 'DIP BHOLA NETWORK'),
+      directorName: String(d.directorName || 'Zahidul Islam'),
+      logoDataUrl: String(d.logoDataUrl || ''),
+      address: String(d.address || ''),
+      mobile: String(d.mobile || ''),
+      gmail: String(d.gmail || ''),
+      updatedAt: new Date().toISOString(),
+      updatedBy: String(d.updatedBy || 'Admin'),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
 
+export async function saveTeamProfilesToFirestore(
+  profiles: TeamMemberProfile[]
+): Promise<{ saved: number; quotaPaused?: boolean }> {
+  const user = auth.currentUser;
+  if (!user || isFirestoreWritePaused()) {
+    return { saved: 0, quotaPaused: isFirestoreWritePaused() };
+  }
+  const colPath = 'team_profiles';
+  let saved = 0;
+  try {
+    const existingSnap = await getDocs(
+      query(collection(db, colPath), where('ownerUid', '==', user.uid))
+    );
+    const existingIds = new Set<string>();
+    existingSnap.forEach((d) => existingIds.add(d.id));
+
+    const batch = writeBatch(db);
+    for (const p of profiles.slice(0, 40)) {
+      const safeId = sanitizeId(`${user.uid}_${p.id}`, 'profile');
+      const ref = doc(db, colPath, safeId);
+      const isAdmin = p.role === 'admin';
+      const payload = {
+        profileId: p.id.slice(0, 128),
+        fullName: p.fullName.slice(0, 80),
+        username: p.username.slice(0, 64),
+        role: p.role,
+        designationBn: p.designationBn.slice(0, 80),
+        phone: (p.phone || '').slice(0, 32),
+        gmail: (p.gmail || '').slice(0, 120),
+        areaZone: (p.areaZone || '').slice(0, 80),
+        ...(typeof p.sharePercent === 'number' ? { sharePercent: p.sharePercent } : {}),
+        avatarDataUrl: (p.avatarDataUrl || '').slice(0, 180000),
+        active: Boolean(p.active),
+        canViewFinancials: Boolean(p.canViewFinancials),
+        canSearchDetails: Boolean(p.canSearchDetails),
+        canEditPortals: isAdmin,
+        allowedPortalsJson: JSON.stringify(p.allowedPortals).slice(0, 1000),
+        ownerUid: user.uid,
+        updatedAt: serverTimestamp(),
+      };
+      if (existingIds.has(safeId)) {
+        batch.set(ref, payload, { merge: true });
+      } else {
+        batch.set(ref, { ...payload, createdAt: serverTimestamp() });
+      }
+      saved += 1;
+    }
+    await batch.commit();
+    return { saved };
+  } catch (error) {
+    if (tripQuotaCircuitBreaker(error)) {
+      return { saved, quotaPaused: true };
+    }
+    handleFirestoreError(error, OperationType.WRITE, colPath);
+  }
+}
+
+export async function loadTeamProfilesFromFirestore(): Promise<TeamMemberProfile[]> {
+  const user = auth.currentUser;
+  if (!user) return [];
+  const colPath = 'team_profiles';
+  try {
+    const snap = await getDocs(
+      query(collection(db, colPath), where('ownerUid', '==', user.uid))
+    );
+    const list: TeamMemberProfile[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() as Record<string, unknown>;
+      let parsedPortals: Partial<TeamMemberProfile['allowedPortals']> = {};
+      if (typeof d.allowedPortalsJson === 'string' && d.allowedPortalsJson.trim()) {
+        try {
+          const parsed = JSON.parse(d.allowedPortalsJson) as unknown;
+          if (parsed && typeof parsed === 'object') {
+            parsedPortals = parsed as Partial<TeamMemberProfile['allowedPortals']>;
+          }
+        } catch {
+          // ignore invalid JSON
+        }
+      }
+      list.push(
+        sanitizeTeamMemberProfile({
+          id: typeof d.profileId === 'string' && d.profileId ? d.profileId : docSnap.id,
+          fullName: typeof d.fullName === 'string' ? d.fullName : '',
+          username: typeof d.username === 'string' ? d.username : '',
+          role:
+            d.role === 'admin' || d.role === 'share_partner' || d.role === 'staff'
+              ? d.role
+              : 'staff',
+          designationBn: typeof d.designationBn === 'string' ? d.designationBn : undefined,
+          phone: typeof d.phone === 'string' ? d.phone : '',
+          gmail: typeof d.gmail === 'string' ? d.gmail : '',
+          areaZone: typeof d.areaZone === 'string' ? d.areaZone : 'Bhola Sadar',
+          sharePercent: typeof d.sharePercent === 'number' ? d.sharePercent : undefined,
+          avatarDataUrl: typeof d.avatarDataUrl === 'string' ? d.avatarDataUrl : '',
+          active: d.active !== false,
+          canViewFinancials: Boolean(d.canViewFinancials),
+          canSearchDetails: d.canSearchDetails !== false,
+          allowedPortals: parsedPortals as TeamMemberProfile['allowedPortals'],
+        })
+      );
+    });
+    return list;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, colPath);
+  }
+}

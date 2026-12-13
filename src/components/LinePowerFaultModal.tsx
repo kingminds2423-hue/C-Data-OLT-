@@ -41,8 +41,10 @@ interface LinePowerFaultModalProps {
   primaryCustomerUrl?: string;
   onClose: () => void;
   onOpenFullAudit: (onuId: string) => void;
+  onOpenCustomerFiberMap?: (onuId: string) => void;
   onUpdateOnu?: (onuId: string, patch: Partial<OnuDevice>) => void;
   onDispatchToFieldStaff?: (onu: OnuDevice, customer?: CustomerProfile | null) => void;
+  readOnly?: boolean;
 }
 
 export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
@@ -52,8 +54,10 @@ export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
   primaryCustomerUrl = 'https://admin.bhola.net/index3.jsp',
   onClose,
   onOpenFullAudit,
+  onOpenCustomerFiberMap,
   onUpdateOnu,
   onDispatchToFieldStaff,
+  readOnly = false,
 }) => {
   const [tjCountInput, setTjCountInput] = useState<number>(Math.max(1, onu.tjCount || 2));
   const [splitterInput, setSplitterInput] = useState<string>(onu.splitterRatio || '1:8');
@@ -97,7 +101,7 @@ export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
   }, [analysis.opticalGraphPoints, autoUpdateGraph, liveJitterTick]);
 
   const handleSaveTopologyToOnu = () => {
-    if (!onUpdateOnu) return;
+    if (readOnly || !onUpdateOnu) return;
     onUpdateOnu(onu.id, {
       tjCount: Math.max(1, Math.min(24, tjCountInput)),
       splitterRatio: splitterInput,
@@ -487,19 +491,21 @@ export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
                     type="number"
                     min={1}
                     max={24}
+                    disabled={readOnly}
                     value={tjCountInput}
                     onChange={(e) =>
                       setTjCountInput(Math.max(1, Math.min(24, Number(e.target.value) || 1)))
                     }
-                    className="w-12 bg-transparent font-mono font-semibold text-cyan-300 text-center focus:outline-none"
+                    className="w-12 bg-transparent font-mono font-semibold text-cyan-300 text-center focus:outline-none disabled:opacity-70"
                   />
                 </label>
                 <label className="inline-flex items-center gap-1.5 rounded-lg bg-[#181242] border border-[#342B75] px-2.5 py-1 text-[#C4BEE8]">
                   <span>Splitter:</span>
                   <select
+                    disabled={readOnly}
                     value={splitterInput}
                     onChange={(e) => setSplitterInput(e.target.value)}
-                    className="bg-transparent font-mono font-semibold text-violet-300 focus:outline-none"
+                    className="bg-transparent font-mono font-semibold text-violet-300 focus:outline-none disabled:opacity-70"
                   >
                     <option value="None" className="bg-[#181242]">None (0 dB)</option>
                     <option value="1:2" className="bg-[#181242]">1:2 (-3.5 dB)</option>
@@ -510,7 +516,7 @@ export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
                     <option value="1:64" className="bg-[#181242]">1:64 (-20.5 dB)</option>
                   </select>
                 </label>
-                {onUpdateOnu && (
+                {!readOnly && onUpdateOnu && (
                   <button
                     type="button"
                     onClick={handleSaveTopologyToOnu}
@@ -781,7 +787,7 @@ export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
                 pingMs: analysis.pingLatencyMs,
               }}
             />
-            {onDispatchToFieldStaff && (
+            {!readOnly && onDispatchToFieldStaff && (
               <button
                 type="button"
                 onClick={() => {
@@ -810,6 +816,19 @@ export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
             >
               Close
             </button>
+            {onOpenCustomerFiberMap && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenCustomerFiberMap(onu.id);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white cursor-pointer"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>Google Map & TJ Live Graph</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

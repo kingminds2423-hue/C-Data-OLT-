@@ -6,17 +6,19 @@ import {
   CheckCircle2,
   Flame,
   Gauge,
+  Layers,
+  Maximize2,
+  Network,
   Radio,
+  Stethoscope,
   Thermometer,
   Zap,
 } from 'lucide-react';
 import {
   Area,
-  AreaChart,
   CartesianGrid,
   ComposedChart,
   Line,
-  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -24,6 +26,9 @@ import {
 } from 'recharts';
 import { OltPort, PonBandwidthSample, PonThresholdConfig } from '../types/olt';
 import { getEffectivePonThreshold } from '../utils/ponThresholds';
+import { isUplinkPort } from '../utils/uplinkTelemetry';
+import { RxPowerSparkline } from './RxPowerSparkline';
+import { PortAliasBar } from './PortAliasBar';
 
 export interface SfpBoardSummaryItem {
   port: OltPort;
@@ -36,6 +41,12 @@ export interface SfpBoardSummaryItem {
   losCount: number;
   portOnusCount: number;
   maxLengthM: number;
+  trunkLengthM?: number;
+  avgLengthM?: number;
+  sfpTxDbm?: number | null;
+  oltRxDbm?: number | null;
+  txIsEstimated?: boolean;
+  roadExitDbm?: number | null;
   maxSingleTjLossDb: number;
   faultSpanCount: number;
   avgPingMs: number | null;
@@ -49,7 +60,13 @@ interface SfpDigitalDisplayBoardProps {
   thresholds: PonThresholdConfig;
   selectedPortId: string;
   onSelectPortId: (portId: string) => void;
+  onExpandPort?: (portId: string) => void;
+  onDiagnosticsPort?: (portId: string) => void;
+  onSaveAlias?: (portId: string, alias: string) => void;
   isStreaming: boolean;
+  groupByRole?: boolean;
+  showUplinkRole?: boolean;
+  showAccessRole?: boolean;
 }
 
 type GroupFilter = 'ALL' | 'PON' | 'UPLINK' | 'UP' | 'ALERTS';
@@ -98,7 +115,13 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
   thresholds,
   selectedPortId,
   onSelectPortId,
+  onExpandPort,
+  onDiagnosticsPort,
+  onSaveAlias,
   isStreaming,
+  groupByRole = true,
+  showUplinkRole = true,
+  showAccessRole = true,
 }) => {
   const [groupFilter, setGroupFilter] = useState<GroupFilter>('ALL');
   const [sortMode, setSortMode] = useState<SortMode>('port');
@@ -156,8 +179,8 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
             perPon[s.port.id] = { downMbps: down, upMbps: up, totalMbps: total };
           }
           perSfp[s.port.id] = {
-            txPowerDbm: s.port.txPowerDbm,
-            rxPowerDbm: s.port.rxPowerDbm,
+            txPowerDbm: s.port.txPowerDbm ?? s.sfpTxDbm ?? null,
+            rxPowerDbm: s.port.rxPowerDbm ?? s.oltRxDbm ?? null,
             temperatureC: s.port.temperatureC,
             downMbps: down,
             upMbps: up,
@@ -196,6 +219,8 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
     return sfpSummaries.map((s) => {
       const { port } = s;
       const isUp = port.status === 'Up';
+      const fallbackRxDbm = port.rxPowerDbm ?? s.oltRxDbm ?? null;
+      const fallbackTxDbm = port.txPowerDbm ?? s.sfpTxDbm ?? null;
 
       const series: PortStreamPoint[] =
         effectiveHistory.length > 0
@@ -221,11 +246,11 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
                 downMbps: Number(downMbps.toFixed(1)),
                 upMbps: Number(upMbps.toFixed(1)),
                 rxPowerDbm: isUp
-                  ? sfpPt?.rxPowerDbm ?? port.rxPowerDbm
-                  : port.rxPowerDbm,
+                  ? sfpPt?.rxPowerDbm ?? fallbackRxDbm
+                  : fallbackRxDbm,
                 txPowerDbm: isUp
-                  ? sfpPt?.txPowerDbm ?? port.txPowerDbm
-                  : port.txPowerDbm,
+                  ? sfpPt?.txPowerDbm ?? fallbackTxDbm
+                  : fallbackTxDbm,
                 temperatureC: sfpPt?.temperatureC ?? port.temperatureC,
               };
             })
@@ -235,8 +260,8 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
                 totalMbps: isUp ? s.totalMbps : 0,
                 downMbps: isUp ? s.downloadMbps : 0,
                 upMbps: isUp ? s.uploadMbps : 0,
-                rxPowerDbm: port.rxPowerDbm,
-                txPowerDbm: port.txPowerDbm,
+                rxPowerDbm: fallbackRxDbm,
+                txPowerDbm: fallbackTxDbm,
                 temperatureC: port.temperatureC,
               },
             ];
@@ -245,8 +270,8 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
         sparkHistory.length > 0
           ? sparkHistory.map((sample) => {
               const sfpPt = sample.perSfp?.[port.id];
-              const rx = isUp ? sfpPt?.rxPowerDbm ?? port.rxPowerDbm : null;
-              const tx = isUp ? sfpPt?.txPowerDbm ?? port.txPowerDbm : null;
+              const rx = isUp ? sfpPt?.rxPowerDbm ?? fallbackRxDbm : null;
+              const tx = isUp ? sfpPt?.txPowerDbm ?? fallbackTxDbm : null;
               return {
                 time: sample.time,
                 rxPowerDbm: rx !== null && Number.isFinite(rx) ? Number(rx.toFixed(2)) : null,
@@ -256,8 +281,8 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
           : [
               {
                 time: lastRefreshLabel,
-                rxPowerDbm: isUp ? port.rxPowerDbm : null,
-                txPowerDbm: isUp ? port.txPowerDbm : null,
+                rxPowerDbm: isUp ? fallbackRxDbm : null,
+                txPowerDbm: isUp ? fallbackTxDbm : null,
               },
             ];
 
@@ -289,6 +314,8 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
 
       return {
         ...s,
+        fallbackRxDbm,
+        fallbackTxDbm,
         series,
         optical30mSeries,
         minRx30m,
@@ -308,8 +335,10 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
 
   const boardTotals = useMemo(() => {
     const upCount = enrichedTiles.filter((t) => t.port.status === 'Up').length;
-    const totalDl = enrichedTiles.reduce((a, t) => a + t.latest.downMbps, 0);
-    const totalUl = enrichedTiles.reduce((a, t) => a + t.latest.upMbps, 0);
+    const ponTiles = enrichedTiles.filter((t) => t.port.group === 'PON');
+    const bwSource = ponTiles.length > 0 ? ponTiles : enrichedTiles;
+    const totalDl = bwSource.reduce((a, t) => a + t.latest.downMbps, 0);
+    const totalUl = bwSource.reduce((a, t) => a + t.latest.upMbps, 0);
     const totalBw = totalDl + totalUl;
     const temps = enrichedTiles
       .map((t) => t.latest.temperatureC)
@@ -329,8 +358,11 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
 
   const displayedTiles = useMemo(() => {
     const filtered = enrichedTiles.filter((t) => {
+      const isUplink = isUplinkPort(t.port);
+      if (isUplink && !showUplinkRole) return false;
+      if (!isUplink && !showAccessRole) return false;
       if (groupFilter === 'PON') return t.port.group === 'PON';
-      if (groupFilter === 'UPLINK') return t.port.group === 'GE_SFP' || t.port.group === 'XGE';
+      if (groupFilter === 'UPLINK') return isUplink;
       if (groupFilter === 'UP') return t.port.status === 'Up';
       if (groupFilter === 'ALERTS') return t.anyAlert;
       return true;
@@ -350,7 +382,17 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
       );
     }
     return filtered;
-  }, [enrichedTiles, groupFilter, sortMode]);
+  }, [enrichedTiles, showUplinkRole, showAccessRole, groupFilter, sortMode]);
+
+  const uplinkGroupedTiles = useMemo(
+    () => displayedTiles.filter((t) => isUplinkPort(t.port)),
+    [displayedTiles]
+  );
+
+  const accessGroupedTiles = useMemo(
+    () => displayedTiles.filter((t) => !isUplinkPort(t.port)),
+    [displayedTiles]
+  );
 
   const aggTotalDisp = formatBw(boardTotals.totalBw);
 
@@ -474,84 +516,121 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
       </div>
 
       {/* Recharts Streaming Digital Display Grid (Single Elevation) */}
-      {displayedTiles.length === 0 ? (
-        <div className="rounded-xl bg-[#0D0926] border border-[#2C2366] p-8 text-center text-xs text-[#9E97C8]">
-          নির্বাচিত ফিল্টারে কোনো SFP পোর্ট পাওয়া যায়নি।
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
-          {displayedTiles.map((tile) => {
-            const { port, series, latest, utilPct, rxLow, rxCrit, tempHigh, tempWarm } = tile;
-            const isSelected = selectedPortId === port.id;
-            const isUp = port.status === 'Up';
-            const totDisp = formatBw(latest.totalMbps);
-            const gradId = `sfp-bw-${port.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+      {(() => {
+        const renderTileCard = (tile: (typeof displayedTiles)[number]) => {
+          const { port, series, latest, utilPct, rxLow, rxCrit, tempHigh, tempWarm } = tile;
+          const isSelected = selectedPortId === port.id;
+          const isUp = port.status === 'Up';
+          const isUplink = isUplinkPort(port);
+          const totDisp = formatBw(latest.totalMbps);
+          const gradId = `sfp-bw-${port.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
-            const opticalColor = !isUp
-              ? 'text-slate-400'
-              : rxCrit
-              ? 'text-rose-300'
-              : rxLow
-              ? 'text-amber-300'
-              : 'text-emerald-300';
+          const opticalColor = !isUp
+            ? 'text-slate-400'
+            : rxCrit
+            ? 'text-rose-300'
+            : rxLow
+            ? 'text-amber-300'
+            : 'text-emerald-300';
 
-            const opticalLabel = !isUp
-              ? 'No Signal'
-              : rxCrit
-              ? 'Crit Low'
-              : rxLow
-              ? 'Low Rx'
-              : 'Normal';
+          const opticalLabel = !isUp
+            ? 'No Signal'
+            : rxCrit
+            ? 'Crit Low'
+            : rxLow
+            ? 'Low Rx'
+            : 'Normal';
 
-            const tempColor = tempHigh
-              ? 'text-rose-300'
-              : tempWarm
-              ? 'text-amber-300'
-              : 'text-cyan-200';
+          const tempColor = tempHigh
+            ? 'text-rose-300'
+            : tempWarm
+            ? 'text-amber-300'
+            : 'text-cyan-200';
 
-            const tempLabel = tempHigh ? 'High Temp' : tempWarm ? 'Warm' : 'Nominal';
+          const tempLabel = tempHigh ? 'High Temp' : tempWarm ? 'Warm' : 'Nominal';
 
-            const tileBorder = isSelected
-              ? 'border-cyan-400/90 ring-1 ring-cyan-400/30 bg-[#120D35]'
-              : !isUp || rxCrit || tempHigh
-              ? 'border-rose-500/50 hover:border-rose-400/75 bg-[#09061A]'
-              : rxLow || tempWarm
-              ? 'border-amber-500/45 hover:border-amber-400/70 bg-[#09061A]'
-              : 'border-[#2C2366] hover:border-[#493BA8] bg-[#09061A]';
+          const tileBorder = isSelected
+            ? 'border-cyan-400/90 ring-1 ring-cyan-400/30 bg-[#120D35]'
+            : !isUp || rxCrit || tempHigh
+            ? 'border-rose-500/50 hover:border-rose-400/75 bg-[#09061A]'
+            : rxLow || tempWarm
+            ? 'border-amber-500/45 hover:border-amber-400/70 bg-[#09061A]'
+            : 'border-[#2C2366] hover:border-[#493BA8] bg-[#09061A]';
 
-            return (
+          return (
+            <div key={port.id} className="flex flex-col gap-1.5 min-w-0">
+              {onSaveAlias && <PortAliasBar port={port} onSaveAlias={onSaveAlias} />}
               <article
-                key={port.id}
-                className={`rounded-xl border p-4 flex flex-col justify-between gap-3 transition-colors ${tileBorder}`}
+                className={`rounded-xl border p-4 flex flex-col justify-between gap-3 transition-colors flex-1 ${tileBorder}`}
               >
-                {/* Row 1: Port Identity & Explicit Link Status (Clickable Focus Button) */}
-                <button
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => onSelectPortId(isSelected ? 'ALL' : port.id)}
-                  className="flex items-start justify-between gap-2 w-full text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 rounded"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono text-sm font-bold text-white tracking-tight truncate">
-                      {port.id}
+                {/* Row 1: Port Identity, Role Tag, Link Status & Action Buttons */}
+                <div className="flex items-start justify-between gap-2 w-full">
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => onSelectPortId(isSelected ? 'ALL' : port.id)}
+                    className="min-w-0 flex-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 rounded"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-mono text-sm font-bold text-white tracking-tight truncate">
+                        {port.id}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-semibold uppercase tracking-wide shrink-0 border ${
+                          isUplink
+                            ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35'
+                            : 'bg-violet-500/15 text-violet-200 border-violet-400/35'
+                        }`}
+                      >
+                        {isUplink ? 'Uplink' : 'Access'}
+                      </span>
                     </div>
+                    {port.alias && (
+                      <div className="font-sans text-[11px] font-medium text-cyan-300 truncate mt-0.5">
+                        {port.alias}
+                      </div>
+                    )}
                     <div className="text-[11px] font-mono text-[#9E97C8] truncate">
                       {port.slotPort} · {port.speed}
                     </div>
+                  </button>
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    <div
+                      className={`inline-flex items-center gap-1 text-[11px] font-mono font-semibold ${
+                        isUp ? 'text-emerald-300' : 'text-rose-300'
+                      }`}
+                    >
+                      {isUp ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <Radio className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isUp ? 'LINK UP' : port.status.toUpperCase()}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-1">
+                      {onDiagnosticsPort && (
+                        <button
+                          type="button"
+                          onClick={() => onDiagnosticsPort(port.id)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#18224D] hover:bg-[#233270] text-emerald-200 border border-emerald-500/40 text-[10.5px] font-semibold cursor-pointer transition-colors"
+                        >
+                          <Stethoscope className="w-2.5 h-2.5" />
+                          <span>Diagnostics</span>
+                        </button>
+                      )}
+                      {onExpandPort && (
+                        <button
+                          type="button"
+                          onClick={() => onExpandPort(port.id)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#1F184D] hover:bg-[#2C2366] text-cyan-200 border border-[#3E3394] text-[10.5px] font-semibold cursor-pointer transition-colors"
+                        >
+                          <Maximize2 className="w-2.5 h-2.5" />
+                          <span>Expand</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div
-                    className={`inline-flex items-center gap-1 text-[11px] font-mono font-semibold shrink-0 ${
-                      isUp ? 'text-emerald-300' : 'text-rose-300'
-                    }`}
-                  >
-                    {isUp ? (
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                    ) : (
-                      <Radio className="w-3.5 h-3.5" />
-                    )}
-                    <span>{isUp ? 'LINK UP' : port.status.toUpperCase()}</span>
-                  </div>
-                </button>
+                </div>
 
                 {/* Row 2: Live Digital Total Bandwidth (DL / UL) Readout */}
                 <div className="border-t border-[#1D1646] pt-2.5 space-y-1.5 w-full">
@@ -754,7 +833,7 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
                   <div className="grid grid-cols-2 gap-3 w-full">
                     <div className="space-y-0.5 pr-2 border-r border-[#1D1646]">
                       <div className="flex items-center justify-between text-[10px] font-mono text-[#9E97C8]">
-                        <span>Optical Power</span>
+                        <span>Rx (রিসিভ) / রোডে বের</span>
                         <Zap className="w-3 h-3 text-emerald-400" />
                       </div>
                       <div className={`font-mono tabular-nums text-sm font-bold ${opticalColor}`}>
@@ -762,17 +841,39 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
                           ? `${latest.rxPowerDbm.toFixed(1)} dBm`
                           : '--'}
                       </div>
-                      <div className="font-mono tabular-nums text-[10.5px] text-[#8B83B8] flex items-center justify-between gap-1">
-                        <span>
-                          Tx{' '}
-                          <span className="text-slate-200">
-                            {latest.txPowerDbm !== null && isUp
-                              ? `${latest.txPowerDbm > 0 ? '+' : ''}${latest.txPowerDbm.toFixed(1)}`
-                              : '--'}
-                          </span>
-                        </span>
-                        <span className={opticalColor}>{opticalLabel}</span>
-                      </div>
+                      {(() => {
+                        const roadOut =
+                          tile.roadExitDbm !== undefined && tile.roadExitDbm !== null
+                            ? tile.roadExitDbm
+                            : isUp && latest.txPowerDbm !== null
+                            ? Number((latest.txPowerDbm - 0.5).toFixed(2))
+                            : null;
+                        return (
+                          <div className="font-mono tabular-nums text-[10px] text-[#8B83B8] space-y-0.5">
+                            <div className="flex items-center justify-between gap-1">
+                              <span>
+                                Tx{' '}
+                                <span className="text-slate-200">
+                                  {latest.txPowerDbm !== null && isUp
+                                    ? `${latest.txPowerDbm > 0 ? '+' : ''}${latest.txPowerDbm.toFixed(1)}${
+                                        tile.txIsEstimated ? ' (Est)' : ''
+                                      }`
+                                    : '--'}
+                                </span>
+                              </span>
+                              <span className={opticalColor}>{opticalLabel}</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-1 text-cyan-300">
+                              <span>রোড Out:</span>
+                              <span className="font-semibold">
+                                {roadOut !== null && isUp
+                                  ? `${roadOut > 0 ? '+' : ''}${roadOut.toFixed(2)} dBm`
+                                  : '--'}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="space-y-0.5 pl-1">
@@ -796,114 +897,18 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
                     </div>
                   </div>
 
-                  {/* Last 30m Optical Power Sparkline for this Specific Port */}
-                  {(() => {
-                    const sparkId = `sfp-opt30-${port.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
-                    const sparkColor = !isUp
-                      ? '#64748B'
-                      : rxCrit
-                      ? '#F43F5E'
-                      : rxLow
-                      ? '#F59E0B'
-                      : '#10B981';
-                    const hasSparkData =
-                      isUp &&
-                      tile.minRx30m !== null &&
-                      tile.maxRx30m !== null &&
-                      tile.optical30mSeries.length > 0;
-                    const showThresholdLine =
-                      hasSparkData &&
-                      tile.minRx30m !== null &&
-                      tile.minRx30m <= tile.eff.minRxDbm + 1.5;
-
-                    return (
-                      <div className="pt-2 border-t border-[#1D1646] space-y-1 w-full">
-                        <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-[#8B83B8]">
-                          <span>30m Optical Trend</span>
-                          {hasSparkData ? (
-                            <span className="text-[#C4BEE8]">
-                              {tile.minRx30m!.toFixed(1)}..{tile.maxRx30m!.toFixed(1)} dBm
-                              {tile.deltaRx30m !== null && (
-                                <span
-                                  className={
-                                    tile.deltaRx30m < -0.3
-                                      ? ' text-amber-300'
-                                      : tile.deltaRx30m > 0.3
-                                      ? ' text-emerald-300'
-                                      : ' text-[#8B83B8]'
-                                  }
-                                >
-                                  {' '}
-                                  ({tile.deltaRx30m >= 0 ? '+' : ''}
-                                  {tile.deltaRx30m.toFixed(2)})
-                                </span>
-                              )}
-                            </span>
-                          ) : (
-                            <span className="text-slate-500">No Signal</span>
-                          )}
-                        </div>
-                        <div className="h-[44px] w-full min-w-0">
-                          {hasSparkData ? (
-                            <ResponsiveContainer width="100%" height="100%">
-                              <AreaChart
-                                data={tile.optical30mSeries}
-                                margin={{ top: 3, right: 2, left: 2, bottom: 1 }}
-                              >
-                                <defs>
-                                  <linearGradient id={sparkId} x1="0" y1="0" x2="0" y2="1">
-                                    <stop offset="5%" stopColor={sparkColor} stopOpacity={0.35} />
-                                    <stop offset="95%" stopColor={sparkColor} stopOpacity={0.02} />
-                                  </linearGradient>
-                                </defs>
-                                <XAxis dataKey="time" hide />
-                                <YAxis
-                                  domain={['dataMin - 0.5', 'dataMax + 0.5']}
-                                  hide
-                                />
-                                {showThresholdLine && (
-                                  <ReferenceLine
-                                    y={tile.eff.minRxDbm}
-                                    stroke="#F59E0B"
-                                    strokeDasharray="2 2"
-                                    strokeOpacity={0.55}
-                                  />
-                                )}
-                                <Tooltip
-                                  contentStyle={{
-                                    backgroundColor: '#0D0926',
-                                    borderColor: '#3B3085',
-                                    borderRadius: '6px',
-                                    fontSize: '10px',
-                                    fontFamily: 'monospace',
-                                    padding: '4px 7px',
-                                  }}
-                                  formatter={(val: unknown) =>
-                                    typeof val === 'number' ? [`${val.toFixed(2)} dBm`, 'Rx'] : ['--', 'Rx']
-                                  }
-                                  labelStyle={{ color: '#9E97C8', marginBottom: 1 }}
-                                />
-                                <Area
-                                  type="monotone"
-                                  dataKey="rxPowerDbm"
-                                  stroke={sparkColor}
-                                  strokeWidth={1.6}
-                                  fill={`url(#${sparkId})`}
-                                  dot={false}
-                                  connectNulls
-                                  isAnimationActive={false}
-                                />
-                              </AreaChart>
-                            </ResponsiveContainer>
-                          ) : (
-                            <div className="h-full flex items-center justify-center text-[10px] font-mono text-slate-500 border-b border-dashed border-[#241C55]">
-                              Link Down / Rx Unavailable (30m)
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })()}
+                  {/* Last 30m RX & TX Optical Power Sparkline */}
+                  <RxPowerSparkline
+                    portId={port.id}
+                    isUp={isUp}
+                    series={tile.optical30mSeries}
+                    fallbackRxDbm={tile.fallbackRxDbm}
+                    fallbackTxDbm={tile.fallbackTxDbm}
+                    minRxThresholdDbm={tile.eff.minRxDbm}
+                    minTxThresholdDbm={port.group === 'PON' ? 1.5 : -8.5}
+                    label="30m RX / TX"
+                    isLive={isStreaming}
+                  />
                 </div>
 
                 {/* Row 5: Ping, Length, LOS & TG-TG Fault Footer */}
@@ -944,18 +949,92 @@ export const SfpDigitalDisplayBoard: React.FC<SfpDigitalDisplayBoardProps> = ({
                     <span className="inline-flex items-center gap-1 text-cyan-200">
                       <Activity className="w-3 h-3 text-cyan-400" />
                       <span>
-                        {tile.maxLengthM > 0
-                          ? `${tile.maxLengthM.toLocaleString()}m`
-                          : '0m'}
+                        {tile.trunkLengthM && tile.trunkLengthM > 0
+                          ? `Trunk ${tile.trunkLengthM.toLocaleString()}m`
+                          : tile.maxLengthM > 0
+                          ? `Max ${tile.maxLengthM.toLocaleString()}m`
+                          : 'Len --'}
+                        {tile.avgLengthM && tile.avgLengthM > 0 && tile.avgLengthM !== tile.maxLengthM
+                          ? ` · Avg ${tile.avgLengthM}m`
+                          : ''}
                       </span>
                     </span>
                   </div>
-                </div>
-              </article>
+                  </div>
+                </article>
+              </div>
             );
-          })}
-        </div>
-      )}
+        };
+
+        if (displayedTiles.length === 0) {
+          return (
+            <div className="rounded-xl bg-[#0D0926] border border-[#2C2366] p-8 text-center text-xs text-[#9E97C8]">
+              {!showUplinkRole && !showAccessRole
+                ? 'Both Uplink and Access role categories are hidden. Enable at least one category checkbox above to view SFP cards.'
+                : 'নির্বাচিত ফিল্টারে কোনো SFP পোর্ট পাওয়া যায়নি।'}
+            </div>
+          );
+        }
+
+        if (groupByRole) {
+          return (
+            <div className="space-y-4">
+              {showUplinkRole && uplinkGroupedTiles.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1 border-b border-[#251E58] pb-2">
+                    <div className="flex items-center gap-2">
+                      <Network className="w-4 h-4 text-cyan-400" />
+                      <h3 className="text-xs sm:text-sm font-semibold text-white tracking-tight">
+                        Uplink Role SFPs
+                      </h3>
+                      <span className="text-[11px] font-mono text-cyan-300">
+                        Core / Trunk ({uplinkGroupedTiles.filter((t) => t.port.status === 'Up').length}/
+                        {uplinkGroupedTiles.length} Up)
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-mono text-[#9E97C8]">
+                      GE_SFP · XGE
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+                    {uplinkGroupedTiles.map(renderTileCard)}
+                  </div>
+                </div>
+              )}
+
+              {showAccessRole && accessGroupedTiles.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1 border-b border-[#251E58] pb-2">
+                    <div className="flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-violet-400" />
+                      <h3 className="text-xs sm:text-sm font-semibold text-white tracking-tight">
+                        Access Role SFPs (PON)
+                      </h3>
+                      <span className="text-[11px] font-mono text-violet-300">
+                        Subscriber Distribution (
+                        {accessGroupedTiles.filter((t) => t.port.status === 'Up').length}/
+                        {accessGroupedTiles.length} Up)
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-mono text-[#9E97C8]">
+                      PON1–PON4
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+                    {accessGroupedTiles.map(renderTileCard)}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        }
+
+        return (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3.5">
+            {displayedTiles.map(renderTileCard)}
+          </div>
+        );
+      })()}
     </section>
   );
 };

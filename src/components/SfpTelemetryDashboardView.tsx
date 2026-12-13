@@ -1,13 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Bell,
+  BellOff,
   CheckCircle2,
   Edit3,
   Eye,
   Gauge,
+  Layers,
+  Maximize2,
   Network,
   Pause,
   Play,
@@ -17,6 +21,7 @@ import {
   Ruler,
   Save,
   Search,
+  Stethoscope,
   Thermometer,
   Trash2,
   X,
@@ -38,12 +43,22 @@ import {
 } from 'recharts';
 import {
   OltPort,
+  OltSystemInfo,
   OnuDevice,
   PonBandwidthSample,
   PonThresholdConfig,
 } from '../types/olt';
 import { analyzeLineOpticalPath, LineOpticalAnalysis } from '../utils/opticalPath';
-import { evaluatePonPort } from '../utils/ponThresholds';
+import { evaluatePonPort, getEffectivePonThreshold } from '../utils/ponThresholds';
+import { computePortRoadAndReceiveMetrics } from '../utils/ponSfpRoadTelemetry';
+import {
+  getBrowserNotificationPermission,
+  loadSfpPushConfig,
+  requestBrowserNotificationPermission,
+  saveSfpPushConfig,
+  sendBrowserPushNotification,
+  SfpPushNotificationConfig,
+} from '../utils/sfpNotifications';
 import {
   analyzeUplinkPort,
   buildDefaultUplinkTgHops,
@@ -59,19 +74,28 @@ import { SfpPortLiveTelemetryGraph } from './SfpPortLiveTelemetryGraph';
 import { OpticalPowerMeter } from './OpticalPowerMeter';
 import { SfpStreamingChart } from './SfpStreamingChart';
 import { SfpDigitalDisplayBoard } from './SfpDigitalDisplayBoard';
+import { RxPowerSparkline, RxSparklinePoint } from './RxPowerSparkline';
+import { SfpInventoryModal } from './SfpInventoryModal';
+import { SfpDiagnosticsModal } from './SfpDiagnosticsModal';
+import { PortAliasBar } from './PortAliasBar';
 
 interface SfpTelemetryDashboardViewProps {
+  systemInfo?: OltSystemInfo | null;
   ports: OltPort[];
   onus: OnuDevice[];
   ponHistory: PonBandwidthSample[];
   thresholds: PonThresholdConfig;
   livePolling: boolean;
+  isDemoMode?: boolean;
   oltPortalUrl?: string;
   onToggleLivePolling: () => void;
   onUpdatePort?: (portId: string, patch: Partial<OltPort>) => void;
   onInspectLine?: (onu: OnuDevice) => void;
   onOpenFiberAudit?: (onuId: string) => void;
   onOpenPortInsights?: (portId?: string) => void;
+  onOpenOpticalHealthDiagnostic?: (portId: string) => void;
+  onNotify?: (msg: string) => void;
+  readOnly?: boolean;
 }
 
 interface LiveSfpStreamPoint {
@@ -79,11 +103,11 @@ interface LiveSfpStreamPoint {
   totalMbps: number;
   downloadMbps: number;
   uploadMbps: number;
-  txPowerDbm: number;
-  rxPowerDbm: number;
-  worstOnuRxDbm: number;
+  txPowerDbm: number | null;
+  rxPowerDbm: number | null;
+  worstOnuRxDbm: number | null;
   avgTjLossDb: number;
-  avgPingMs: number;
+  avgPingMs: number | null;
   packetLossPct: number;
 }
 
@@ -106,17 +130,22 @@ function formatTimeLabel(d: Date): string {
 }
 
 export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps> = ({
+  systemInfo = null,
   ports,
   onus,
   ponHistory,
   thresholds,
   livePolling,
+  isDemoMode = false,
   oltPortalUrl,
   onToggleLivePolling,
   onUpdatePort,
   onInspectLine,
   onOpenFiberAudit,
   onOpenPortInsights,
+  onOpenOpticalHealthDiagnostic,
+  onNotify,
+  readOnly = false,
 }) => {
   const fiberSfpPorts = useMemo(
     () =>
@@ -133,6 +162,16 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
   const allUplinkPorts = useMemo(() => ports.filter((p) => isUplinkPort(p)), [ports]);
 
   const [selectedPortId, setSelectedPortId] = useState<string>('ALL');
+  const [groupByRole, setGroupByRole] = useState<boolean>(true);
+  const [showUplinkRole, setShowUplinkRole] = useState<boolean>(true);
+  const [showAccessRole, setShowAccessRole] = useState<boolean>(true);
+  const [pushConfig, setPushConfig] = useState<SfpPushNotificationConfig>(() => loadSfpPushConfig());
+  const [notifPermission, setNotifPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    getBrowserNotificationPermission()
+  );
+  const lastPushedAtRef = useRef<Record<string, number>>({});
+  const [expandedPortId, setExpandedPortId] = useState<string | null>(null);
+  const [diagnosticsPortId, setDiagnosticsPortId] = useState<string | null>(null);
   const [graphMode, setGraphMode] = useState<GraphMode>('bandwidth');
   const [streamPaused, setStreamPaused] = useState<boolean>(false);
   const [autoSystemEnabled, setAutoSystemEnabled] = useState<boolean>(true);
@@ -140,6 +179,64 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
   const [selectedOnuId, setSelectedOnuId] = useState<string>('');
   const [onuFilter, setOnuFilter] = useState<string>('');
   const [streamBuffer, setStreamBuffer] = useState<LiveSfpStreamPoint[]>([]);
+
+  useEffect(() => {
+    saveSfpPushConfig(pushConfig);
+  }, [pushConfig]);
+
+  const handleTogglePushEnabled = useCallback(
+    async (nextEnabled: boolean) => {
+      setPushConfig((prev) => ({ ...prev, enabled: nextEnabled }));
+      if (nextEnabled) {
+        const perm = await requestBrowserNotificationPermission();
+        setNotifPermission(perm);
+        onNotify?.(
+          perm === 'granted'
+            ? 'SFP automated push notifications enabled.'
+            : 'SFP automated alert notifications enabled (in-app toast active).'
+        );
+      } else {
+        onNotify?.('SFP automated push notifications disabled.');
+      }
+    },
+    [onNotify]
+  );
+
+  const handleRequestPushPermission = useCallback(async () => {
+    const perm = await requestBrowserNotificationPermission();
+    setNotifPermission(perm);
+    if (perm === 'granted') {
+      sendBrowserPushNotification(
+        'SFP Push Alerts Ready',
+        'Browser push notifications authorized for high-temperature and low-power events.',
+        'sfp-push-auth-ready'
+      );
+      onNotify?.('Browser push notification permission granted.');
+    } else if (perm === 'denied') {
+      onNotify?.('Browser push blocked; in-app alert banners will be used.');
+    }
+  }, [onNotify]);
+
+  const roleCounts = useMemo(() => {
+    const uplink = fiberSfpPorts.filter((p) => isUplinkPort(p));
+    const access = fiberSfpPorts.filter((p) => !isUplinkPort(p));
+    return {
+      uplinkTotal: uplink.length,
+      uplinkUp: uplink.filter((p) => p.status === 'Up').length,
+      accessTotal: access.length,
+      accessUp: access.filter((p) => p.status === 'Up').length,
+    };
+  }, [fiberSfpPorts]);
+
+  useEffect(() => {
+    if (selectedPortId === 'ALL') return;
+    const selectedPort = ports.find((p) => p.id === selectedPortId);
+    if (!selectedPort) return;
+    const isUplink = isUplinkPort(selectedPort);
+    if ((isUplink && !showUplinkRole) || (!isUplink && !showAccessRole)) {
+      setSelectedPortId('ALL');
+    }
+  }, [selectedPortId, ports, showUplinkRole, showAccessRole]);
 
   // Uplink live Ping Probe + editable Length & TG-to-TG config
   const [uplinkProbe, setUplinkProbe] = useState<UplinkProbeState | null>(null);
@@ -154,22 +251,58 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
   const [draftLengthM, setDraftLengthM] = useState<string>('');
   const [draftTgHops, setDraftTgHops] = useState<UplinkTgHopConfig[]>([]);
 
+  const handleSavePortAlias = useCallback(
+    (portId: string, alias: string) => {
+      const cleaned = alias.trim();
+      onUpdatePort?.(portId, { alias: cleaned || undefined });
+    },
+    [onUpdatePort]
+  );
+
+  useEffect(() => {
+    const syncConfigs = () => setUplinkConfigs(loadUplinkConfigs());
+    window.addEventListener('olt-uplink-config-updated', syncConfigs);
+    window.addEventListener('storage', syncConfigs);
+    return () => {
+      window.removeEventListener('olt-uplink-config-updated', syncConfigs);
+      window.removeEventListener('storage', syncConfigs);
+    };
+  }, []);
+
   const runUplinkPingProbe = useCallback(async () => {
     setPingChecking(true);
     try {
-      const targetUrl = (oltPortalUrl || '').trim() || 'http://103.158.206.4:6560';
-      const resp = await fetch(`/api/olt/probe?url=${encodeURIComponent(targetUrl)}`);
+      const params = new URLSearchParams();
+      if ((oltPortalUrl || '').trim()) {
+        params.set('url', (oltPortalUrl || '').trim());
+      }
+      const resp = await fetch(`/api/olt/uplink-insights?${params.toString()}`);
       const data = await resp.json();
-      setUplinkProbe({
-        reachable: Boolean(data.reachable),
-        latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : 0,
-        checkedAt: new Date().toLocaleTimeString(),
-        error: data.error,
-      });
+      const ping = data?.pingDiagnostics;
+      if (resp.ok && ping) {
+        setUplinkProbe({
+          reachable: Boolean(ping.reachable),
+          latencyMs: typeof ping.avgMs === 'number' ? ping.avgMs : null,
+          minMs: typeof ping.minMs === 'number' ? ping.minMs : null,
+          maxMs: typeof ping.maxMs === 'number' ? ping.maxMs : null,
+          jitterMs: typeof ping.jitterMs === 'number' ? ping.jitterMs : null,
+          packetLossPct:
+            typeof ping.packetLossPct === 'number' ? ping.packetLossPct : undefined,
+          checkedAt: new Date().toLocaleTimeString(),
+          error: ping.reachable ? undefined : ping.probeNote,
+        });
+      } else {
+        setUplinkProbe({
+          reachable: false,
+          latencyMs: null,
+          checkedAt: new Date().toLocaleTimeString(),
+          error: 'Probe unavailable',
+        });
+      }
     } catch {
       setUplinkProbe({
         reachable: false,
-        latencyMs: 0,
+        latencyMs: null,
         checkedAt: new Date().toLocaleTimeString(),
         error: 'Probe unavailable',
       });
@@ -203,7 +336,9 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
     setDraftTgHops(
       cfg?.tgHops && cfg.tgHops.length > 0
         ? cfg.tgHops.map((h) => ({ ...h }))
-        : buildDefaultUplinkTgHops(summary.port, summary.lengthMeters || 18, summary.peerName)
+        : summary.lengthMeters > 0
+        ? buildDefaultUplinkTgHops(summary.port, summary.lengthMeters, summary.peerName)
+        : []
     );
   };
 
@@ -225,14 +360,14 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
     const nextConfigs = saveUplinkConfig(editingUplinkId, {
       peerName: draftPeerName.trim() || undefined,
       targetIp: draftTargetIp.trim() || undefined,
-      cableLengthMeters: parsedLength,
-      tgHops: cleanHops.length > 0 ? cleanHops : undefined,
+      cableLengthMeters: parsedLength > 0 ? parsedLength : undefined,
+      tgHops: parsedLength > 0 && cleanHops.length > 0 ? cleanHops : undefined,
     });
     setUplinkConfigs(nextConfigs);
 
     if (onUpdatePort) {
       onUpdatePort(editingUplinkId, {
-        measuredCableLengthMeters: parsedLength,
+        measuredCableLengthMeters: parsedLength > 0 ? parsedLength : null,
         description: draftPeerName.trim() || undefined,
       });
     }
@@ -371,10 +506,19 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
           : 0
         : rxValues.filter((v) => v < -27).length;
 
+      const roadMetrics = computePortRoadAndReceiveMetrics(
+        port,
+        portOnus,
+        uplinkAnalysis,
+        uplinkProbe?.latencyMs ?? null
+      );
+
       return {
         port,
         portOnus,
         uplinkAnalysis,
+        roadMetrics,
+        trunkLengthM: roadMetrics.trunkLengthM,
         activeCount: uplinkAnalysis ? (uplinkAnalysis.isUp ? 1 : 0) : activeOnus.length,
         losCount: uplinkAnalysis
           ? uplinkAnalysis.faultSpanCount
@@ -395,7 +539,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         maxSingleTjLossDb: Number(maxSingleTjLossDb.toFixed(2)),
         faultSpanCount,
         worstSpanLabel,
-        avgPingMs,
+        avgPingMs: uplinkAnalysis ? uplinkAnalysis.pingMs : avgPingMs ?? roadMetrics.pingMs,
         maxPingMs,
         timeoutOnuCount,
         avgPacketLossPct,
@@ -409,7 +553,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         ),
       };
     });
-  }, [fiberSfpPorts, onus, thresholds, uplinkById]);
+  }, [fiberSfpPorts, onus, thresholds, uplinkById, uplinkProbe?.latencyMs]);
 
   const activeSummary = useMemo(() => {
     if (selectedPortId !== 'ALL') {
@@ -417,27 +561,24 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
       if (found) return found;
     }
 
-    // Aggregate across all fiber SFPs
+    // Aggregate across fiber SFPs without double-counting PON + Uplink customer traffic
     const upPorts = sfpSummaries.filter((s) => s.port.status === 'Up');
+    const ponSummaries = sfpSummaries.filter((s) => s.port.group === 'PON');
+    const bwSourceSummaries = ponSummaries.length > 0 ? ponSummaries : sfpSummaries;
+
     const downloadMbps = Number(
-      sfpSummaries.reduce((sum, s) => sum + s.downloadMbps, 0).toFixed(1)
+      bwSourceSummaries.reduce((sum, s) => sum + s.downloadMbps, 0).toFixed(1)
     );
     const uploadMbps = Number(
-      sfpSummaries.reduce((sum, s) => sum + s.uploadMbps, 0).toFixed(1)
+      bwSourceSummaries.reduce((sum, s) => sum + s.uploadMbps, 0).toFixed(1)
     );
     const totalMbps = Number((downloadMbps + uploadMbps).toFixed(1));
     const ratedMbps = Math.max(
       1000,
-      sfpSummaries.reduce((sum, s) => sum + s.ratedMbps, 0)
+      bwSourceSummaries.reduce((sum, s) => sum + s.ratedMbps, 0)
     );
     const utilizationPct = Math.min(100, Number(((totalMbps / ratedMbps) * 100).toFixed(1)));
 
-    const txList = upPorts
-      .map((s) => s.port.txPowerDbm)
-      .filter((v): v is number => v !== null && Number.isFinite(v));
-    const rxList = upPorts
-      .map((s) => s.port.rxPowerDbm)
-      .filter((v): v is number => v !== null && Number.isFinite(v));
     const tempList = upPorts
       .map((s) => s.port.temperatureC)
       .filter((v): v is number => v !== null && Number.isFinite(v));
@@ -445,14 +586,45 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
       .map((s) => s.port.biasMa)
       .filter((v): v is number => v !== null && Number.isFinite(v));
 
+    // Compute representative PON launch Tx / Road Exit & SFP Rx across active ports (never leave blank in ALL mode)
+    const txSourcePorts = (ponSummaries.some(
+      (s) => s.port.status === 'Up' && (s.port.txPowerDbm !== null || s.roadMetrics.sfpTxDbm !== null)
+    )
+      ? ponSummaries
+      : upPorts
+    )
+      .map((s) => s.port.txPowerDbm ?? s.roadMetrics.sfpTxDbm)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const rxSourcePorts = upPorts
+      .map((s) => s.port.rxPowerDbm ?? s.roadMetrics.oltRxDbm)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const roadExitList = (ponSummaries.some((s) => s.roadMetrics.roadExitDbm !== null)
+      ? ponSummaries
+      : upPorts
+    )
+      .map((s) => s.roadMetrics.roadExitDbm)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const roadFirstTjList = upPorts
+      .map((s) => s.roadMetrics.roadFirstTjDbm)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+
     const avgTx =
-      txList.length > 0
-        ? Number((txList.reduce((a, b) => a + b, 0) / txList.length).toFixed(2))
+      txSourcePorts.length > 0
+        ? Number((txSourcePorts.reduce((a, b) => a + b, 0) / txSourcePorts.length).toFixed(2))
         : null;
     const avgRx =
-      rxList.length > 0
-        ? Number((rxList.reduce((a, b) => a + b, 0) / rxList.length).toFixed(2))
+      rxSourcePorts.length > 0
+        ? Number((rxSourcePorts.reduce((a, b) => a + b, 0) / rxSourcePorts.length).toFixed(2))
         : null;
+    const avgRoadExit =
+      roadExitList.length > 0
+        ? Number((roadExitList.reduce((a, b) => a + b, 0) / roadExitList.length).toFixed(2))
+        : null;
+    const avgRoadFirstTj =
+      roadFirstTjList.length > 0
+        ? Number((roadFirstTjList.reduce((a, b) => a + b, 0) / roadFirstTjList.length).toFixed(2))
+        : null;
+
     const avgTemp =
       tempList.length > 0
         ? Number((tempList.reduce((a, b) => a + b, 0) / tempList.length).toFixed(1))
@@ -465,12 +637,19 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
     const allOnusLengths = onus
       .map((o) => Math.max(0, Math.round((o.distanceKm || 0) * 1000)))
       .filter((m) => m > 0);
-    const maxLengthM = allOnusLengths.length > 0 ? Math.max(...allOnusLengths) : 0;
+    const trunkLengths = upPorts
+      .map((s) => s.trunkLengthM)
+      .filter((m) => m > 0);
+    const maxTrunkLengthM = trunkLengths.length > 0 ? Math.max(...trunkLengths) : 0;
+    const maxLengthM = Math.max(
+      allOnusLengths.length > 0 ? Math.max(...allOnusLengths) : 0,
+      maxTrunkLengthM
+    );
     const avgLengthM =
       allOnusLengths.length > 0
         ? Math.round(allOnusLengths.reduce((a, b) => a + b, 0) / allOnusLengths.length)
-        : 0;
-    const minLengthM = allOnusLengths.length > 0 ? Math.min(...allOnusLengths) : 0;
+        : maxTrunkLengthM;
+    const minLengthM = allOnusLengths.length > 0 ? Math.min(...allOnusLengths) : maxTrunkLengthM;
 
     const onuRxAll = onus
       .map((o) => o.rxPowerDbm)
@@ -523,6 +702,13 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
           )
         : 0;
 
+    const aggRoadBudgetLoss =
+      avgRoadExit !== null && avgOnuRxDbm !== null
+        ? Number(Math.max(0, avgRoadExit - avgOnuRxDbm).toFixed(2))
+        : avgRoadExit !== null && avgRx !== null
+        ? Number(Math.max(0, avgRoadExit - avgRx).toFixed(2))
+        : null;
+
     return {
       port: {
         id: 'ALL',
@@ -541,14 +727,54 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         temperatureC: avgTemp,
         voltageV: 3.3,
         biasMa: avgBias,
-        rxMbps: uploadMbps,
-        txMbps: downloadMbps,
+        rxMbps: 0,
+        txMbps: 0,
         packetsRx: 0,
         packetsTx: 0,
         crcErrors: sfpSummaries.reduce((a, s) => a + s.port.crcErrors, 0),
         dropErrors: sfpSummaries.reduce((a, s) => a + s.port.dropErrors, 0),
       },
       portOnus: onus,
+      uplinkAnalysis: null,
+      trunkLengthM: maxTrunkLengthM,
+      roadMetrics: {
+        portId: 'ALL',
+        isPon: true,
+        isUplink: false,
+        isFiber: true,
+        isUp: upPorts.length > 0,
+        sfpTxDbm: avgTx,
+        sfpTxMw: avgTx !== null ? Number(Math.pow(10, avgTx / 10).toFixed(2)) : null,
+        txIsEstimated:
+          ponSummaries.some((s) => s.roadMetrics.txIsEstimated) &&
+          !ponSummaries.some((s) => s.port.txPowerDbm !== null),
+        odfPatchLossDb: 0.5,
+        roadExitDbm: avgRoadExit,
+        roadExitMw: avgRoadExit !== null ? Number(Math.pow(10, avgRoadExit / 10).toFixed(2)) : null,
+        roadFirstTjDbm: avgRoadFirstTj,
+        firstTjDistanceM: minLengthM > 0 ? Math.round(minLengthM * 0.65) : 0,
+        oltRxDbm: avgRx,
+        onuAvgRxDbm: avgOnuRxDbm,
+        onuWorstRxDbm: worstOnuRxDbm,
+        roadBudgetLossDb: aggRoadBudgetLoss,
+        trunkLengthM: maxTrunkLengthM,
+        maxOnuM: maxLengthM,
+        avgOnuM: avgLengthM,
+        minOnuM: minLengthM,
+        displayLengthM: maxLengthM,
+        pingMs: avgPingMs,
+        packetLossPct: avgPacketLossPct,
+        downloadMbps,
+        uploadMbps,
+        totalMbps,
+        ratedMbps,
+        utilizationPct,
+        stageSummaryBn: `সকল সচল SFP গড়: SFP Tx ${
+          avgTx !== null ? `${avgTx > 0 ? '+' : ''}${avgTx.toFixed(2)}` : '--'
+        } dBm → রোডে বের হয়েছে ${
+          avgRoadExit !== null ? `${avgRoadExit > 0 ? '+' : ''}${avgRoadExit.toFixed(2)}` : '--'
+        } dBm · OLT রিসিভ ${avgRx !== null ? avgRx.toFixed(2) : '--'} dBm`,
+      },
       activeCount: onus.filter((o) => o.status === 'Online' && o.active).length,
       losCount: onus.filter(
         (o) => o.status === 'LOS' || o.status === 'Offline' || o.status === 'Dying Gasp'
@@ -645,14 +871,17 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
 
   // Seed & sync live streaming points directly from ponTrafficHistory (3.5s telemetry updates)
   useEffect(() => {
+    const ponOnlyPorts = fiberSfpPorts.filter((p) => p.group === 'PON');
+    const bwPorts = ponOnlyPorts.length > 0 ? ponOnlyPorts : fiberSfpPorts;
+
     const seedPoints: LiveSfpStreamPoint[] = ponHistory.slice(-24).map((sample) => {
       let down = 0;
       let up = 0;
-      let txPowerDbm = activeSummary.port.txPowerDbm ?? 4.8;
-      let rxPowerDbm = activeSummary.port.rxPowerDbm ?? -18.5;
+      let txPowerDbm: number | null = activeSummary.port.txPowerDbm ?? activeSummary.roadMetrics.sfpTxDbm;
+      let rxPowerDbm: number | null = activeSummary.port.rxPowerDbm ?? activeSummary.roadMetrics.oltRxDbm;
 
       if (selectedPortId === 'ALL') {
-        for (const p of fiberSfpPorts) {
+        for (const p of bwPorts) {
           const ponPt = sample.perPon[p.id];
           const sfpPt = sample.perSfp?.[p.id];
           if (p.status === 'Up') {
@@ -666,18 +895,8 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
             up += p.upMbps;
           }
         }
-        const txVals = fiberSfpPorts
-          .map((p) => sample.perSfp?.[p.id]?.txPowerDbm ?? p.txPowerDbm)
-          .filter((v): v is number => v !== null && Number.isFinite(v));
-        const rxVals = fiberSfpPorts
-          .map((p) => sample.perSfp?.[p.id]?.rxPowerDbm ?? p.rxPowerDbm)
-          .filter((v): v is number => v !== null && Number.isFinite(v));
-        if (txVals.length > 0) {
-          txPowerDbm = Number((txVals.reduce((a, b) => a + b, 0) / txVals.length).toFixed(2));
-        }
-        if (rxVals.length > 0) {
-          rxPowerDbm = Number((rxVals.reduce((a, b) => a + b, 0) / rxVals.length).toFixed(2));
-        }
+        txPowerDbm = activeSummary.port.txPowerDbm ?? activeSummary.roadMetrics.sfpTxDbm;
+        rxPowerDbm = activeSummary.port.rxPowerDbm ?? activeSummary.roadMetrics.oltRxDbm;
       } else {
         const ponPt = sample.perPon[selectedPortId];
         const sfpPt = sample.perSfp?.[selectedPortId];
@@ -698,9 +917,9 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         uploadMbps: Number(up.toFixed(1)),
         txPowerDbm,
         rxPowerDbm,
-        worstOnuRxDbm: activeSummary.worstOnuRxDbm ?? -24.0,
+        worstOnuRxDbm: activeSummary.worstOnuRxDbm,
         avgTjLossDb: activeSummary.avgTjLossDb,
-        avgPingMs: activeSummary.avgPingMs ?? 4.2,
+        avgPingMs: activeSummary.avgPingMs,
         packetLossPct: activeSummary.avgPacketLossPct,
       };
     });
@@ -711,11 +930,11 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         totalMbps: activeSummary.totalMbps,
         downloadMbps: activeSummary.downloadMbps,
         uploadMbps: activeSummary.uploadMbps,
-        txPowerDbm: activeSummary.port.txPowerDbm ?? 4.8,
-        rxPowerDbm: activeSummary.port.rxPowerDbm ?? -18.5,
-        worstOnuRxDbm: activeSummary.worstOnuRxDbm ?? -24.0,
+        txPowerDbm: activeSummary.port.txPowerDbm ?? activeSummary.roadMetrics.sfpTxDbm,
+        rxPowerDbm: activeSummary.port.rxPowerDbm ?? activeSummary.roadMetrics.oltRxDbm,
+        worstOnuRxDbm: activeSummary.worstOnuRxDbm,
         avgTjLossDb: activeSummary.avgTjLossDb,
-        avgPingMs: activeSummary.avgPingMs ?? 4.2,
+        avgPingMs: activeSummary.avgPingMs,
         packetLossPct: activeSummary.avgPacketLossPct,
       });
     }
@@ -740,11 +959,11 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
     totalMbps: activeSummary.totalMbps,
     downloadMbps: activeSummary.downloadMbps,
     uploadMbps: activeSummary.uploadMbps,
-    txPowerDbm: activeSummary.port.txPowerDbm ?? 0,
-    rxPowerDbm: activeSummary.port.rxPowerDbm ?? 0,
-    worstOnuRxDbm: activeSummary.worstOnuRxDbm ?? 0,
+    txPowerDbm: activeSummary.port.txPowerDbm ?? activeSummary.roadMetrics.sfpTxDbm,
+    rxPowerDbm: activeSummary.port.rxPowerDbm ?? activeSummary.roadMetrics.oltRxDbm,
+    worstOnuRxDbm: activeSummary.worstOnuRxDbm,
     avgTjLossDb: activeSummary.avgTjLossDb,
-    avgPingMs: activeSummary.avgPingMs ?? 0,
+    avgPingMs: activeSummary.avgPingMs,
     packetLossPct: activeSummary.avgPacketLossPct,
   };
 
@@ -851,8 +1070,134 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
     return temps.length > 0 ? Math.max(...temps) : null;
   }, [sfpSummaries]);
 
+  const fallbackRxByPortId = useMemo(() => {
+    const map: Record<string, number | null> = {};
+    for (const s of sfpSummaries) {
+      map[s.port.id] = s.port.rxPowerDbm ?? s.roadMetrics.oltRxDbm ?? null;
+    }
+    return map;
+  }, [sfpSummaries]);
+
+  const fallbackTxByPortId = useMemo(() => {
+    const map: Record<string, number | null> = {};
+    for (const s of sfpSummaries) {
+      map[s.port.id] = s.port.txPowerDbm ?? s.roadMetrics.sfpTxDbm ?? null;
+    }
+    return map;
+  }, [sfpSummaries]);
+
+  const rx30mSeriesByPortId = useMemo(() => {
+    const map: Record<string, RxSparklinePoint[]> = {};
+    if (ponHistory.length === 0) return map;
+    const latestTs = ponHistory[ponHistory.length - 1]?.timestampMs ?? Date.now();
+    const cutoff = latestTs - 30 * 60 * 1000;
+    const within30m = ponHistory.filter((pt) => (pt.timestampMs ?? latestTs) >= cutoff);
+    const source = within30m.length > 0 ? within30m : ponHistory;
+    const maxPts = 48;
+    const step = source.length > maxPts ? (source.length - 1) / (maxPts - 1) : 1;
+    const sampled: PonBandwidthSample[] =
+      source.length <= maxPts
+        ? source
+        : Array.from({ length: maxPts }, (_, idx) => source[Math.round(idx * step)]);
+
+    for (const p of fiberSfpPorts) {
+      const fbRx = fallbackRxByPortId[p.id] ?? null;
+      const fbTx = fallbackTxByPortId[p.id] ?? null;
+      map[p.id] = sampled.map((sample) => ({
+        time: sample.time,
+        rxPowerDbm: p.status === 'Up' ? sample.perSfp?.[p.id]?.rxPowerDbm ?? fbRx : null,
+        txPowerDbm: p.status === 'Up' ? sample.perSfp?.[p.id]?.txPowerDbm ?? fbTx : null,
+      }));
+    }
+    return map;
+  }, [ponHistory, fiberSfpPorts, fallbackRxByPortId, fallbackTxByPortId]);
+
+  // Monitor live SFP telemetry for automated high-temperature & low-power push alerts
+  useEffect(() => {
+    if (!pushConfig.enabled || (!pushConfig.highTempEnabled && !pushConfig.lowPowerEnabled)) {
+      return;
+    }
+    const now = Date.now();
+    const cooldownMs = pushConfig.cooldownSec * 1000;
+
+    for (const s of sfpSummaries) {
+      const { port, roadMetrics } = s;
+      const portName = port.alias ? `${port.id} (${port.alias})` : port.id;
+
+      if (
+        pushConfig.highTempEnabled &&
+        port.temperatureC !== null &&
+        Number.isFinite(port.temperatureC) &&
+        port.temperatureC >= pushConfig.highTempThresholdC
+      ) {
+        const key = `${port.id}:high-temp`;
+        const last = lastPushedAtRef.current[key] ?? 0;
+        if (now - last >= cooldownMs) {
+          lastPushedAtRef.current[key] = now;
+          const title = `SFP High-Temperature Alert: ${portName}`;
+          const body = `Module temperature ${port.temperatureC.toFixed(1)}°C exceeded ${pushConfig.highTempThresholdC}°C threshold (${port.slotPort}).`;
+          sendBrowserPushNotification(title, body, key);
+          onNotify?.(`${title} — ${port.temperatureC.toFixed(1)}°C`);
+        }
+      }
+
+      if (pushConfig.lowPowerEnabled && port.status === 'Up') {
+        const eff = getEffectivePonThreshold(thresholds, port.id);
+        const rxVal = port.rxPowerDbm ?? roadMetrics.oltRxDbm;
+        const txVal = port.txPowerDbm ?? roadMetrics.sfpTxDbm;
+        const minTx = port.group === 'PON' ? 1.5 : -8.5;
+        const isLowRx = rxVal !== null && Number.isFinite(rxVal) && rxVal < eff.minRxDbm;
+        const isLowTx = txVal !== null && Number.isFinite(txVal) && txVal < minTx;
+
+        if (isLowRx || isLowTx) {
+          const key = `${port.id}:low-power`;
+          const last = lastPushedAtRef.current[key] ?? 0;
+          if (now - last >= cooldownMs) {
+            lastPushedAtRef.current[key] = now;
+            const reasons: string[] = [];
+            if (isLowRx && rxVal !== null) {
+              reasons.push(`Rx ${rxVal.toFixed(2)} dBm (< ${eff.minRxDbm} dBm)`);
+            }
+            if (isLowTx && txVal !== null) {
+              reasons.push(`Tx ${txVal > 0 ? '+' : ''}${txVal.toFixed(2)} dBm (< ${minTx} dBm)`);
+            }
+            const title = `SFP Low-Power Alert: ${portName}`;
+            const body = `${reasons.join(' · ')} on ${port.slotPort}.`;
+            sendBrowserPushNotification(title, body, key);
+            onNotify?.(`${title} — ${reasons.join(', ')}`);
+          }
+        }
+      }
+    }
+  }, [pushConfig, sfpSummaries, thresholds, onNotify]);
+
+  const handleSendTestPush = useCallback(() => {
+    const samplePort = sfpSummaries[0]?.port;
+    const portLabel = samplePort
+      ? samplePort.alias
+        ? `${samplePort.id} (${samplePort.alias})`
+        : samplePort.id
+      : 'PON1';
+    const enabledModes = [
+      pushConfig.highTempEnabled ? `High-Temp ≥ ${pushConfig.highTempThresholdC}°C` : null,
+      pushConfig.lowPowerEnabled ? `Low-Power < ${thresholds.defaultMinRxDbm} dBm` : null,
+    ]
+      .filter(Boolean)
+      .join(' & ');
+    const title = `SFP Alert Test: ${portLabel}`;
+    const body = enabledModes
+      ? `Monitoring active for ${enabledModes}.`
+      : 'Enable High-Temp or Low-Power alerts to trigger automated notifications.';
+    const sentNative = sendBrowserPushNotification(title, body, 'sfp-test-push');
+    onNotify?.(
+      sentNative
+        ? `Test push notification sent (${enabledModes || 'No triggers enabled'}).`
+        : `${title}: ${body}`
+    );
+  }, [sfpSummaries, pushConfig, thresholds.defaultMinRxDbm, onNotify]);
+
   return (
-    <div className="space-y-5">
+    <div id="sfp-telemetry" className="space-y-5">
       {/* Top Digital Display Board Header & Controls */}
       <div className="rounded-xl bg-[#140E38] border border-[#2C2366] px-4 py-3.5 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-0.5 min-w-0">
@@ -895,22 +1240,24 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
             >
               All SFPs
             </button>
-            {fiberSfpPorts.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setSelectedPortId(p.id)}
-                className={`px-2.5 py-1.5 rounded-md text-xs font-mono font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  selectedPortId === p.id
-                    ? 'bg-cyan-600 text-white'
-                    : p.status === 'Up'
-                    ? 'text-emerald-300 hover:bg-white/[0.05]'
-                    : 'text-slate-400 hover:bg-white/[0.05]'
-                }`}
-              >
-                {p.id}
-              </button>
-            ))}
+            {fiberSfpPorts
+              .filter((p) => (isUplinkPort(p) ? showUplinkRole : showAccessRole))
+              .map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setSelectedPortId(p.id)}
+                  className={`px-2.5 py-1.5 rounded-md text-xs font-mono font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    selectedPortId === p.id
+                      ? 'bg-cyan-600 text-white'
+                      : p.status === 'Up'
+                      ? 'text-emerald-300 hover:bg-white/[0.05]'
+                      : 'text-slate-400 hover:bg-white/[0.05]'
+                  }`}
+                >
+                  {p.id}
+                </button>
+              ))}
           </div>
 
           <button
@@ -930,6 +1277,24 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
               style={{ animationDuration: '5s' }}
             />
             <span>{autoSystemEnabled ? 'Auto System: ON' : 'Auto System: OFF'}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={pushConfig.enabled}
+            onClick={() => void handleTogglePushEnabled(!pushConfig.enabled)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+              pushConfig.enabled
+                ? 'bg-violet-600/25 border-violet-400/55 text-violet-100 hover:bg-violet-600/35'
+                : 'bg-[#0D0926] border-[#2C2366] text-[#9E97C8] hover:text-white'
+            }`}
+          >
+            {pushConfig.enabled ? (
+              <Bell className="w-3.5 h-3.5 text-violet-300" />
+            ) : (
+              <BellOff className="w-3.5 h-3.5" />
+            )}
+            <span>{pushConfig.enabled ? 'Push Alerts: ON' : 'Push Alerts: OFF'}</span>
           </button>
 
           <button
@@ -996,36 +1361,43 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
           </div>
         </div>
 
-        {/* 2. Optical Power (SFP Tx / OLT Rx) */}
+        {/* 2. Optical Power: রোড আউট (Road Exit) ও OLT/ONU রিসিভ (Rx) */}
         <div className="rounded-xl bg-[#09061A] border border-[#2C2366] px-4 py-3.5 flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between text-[11px] font-medium text-[#9E97C8]">
-            <span>Optical Power (SFP)</span>
+            <span>Optical Power (রোড আউট / রিসিভ)</span>
             <Zap className="w-3.5 h-3.5 text-emerald-400" />
           </div>
           <div className="flex items-baseline justify-between gap-2 font-mono tabular-nums">
             <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-bold text-white tracking-tight">
-                {activeSummary.port.rxPowerDbm !== null
-                  ? activeSummary.port.rxPowerDbm.toFixed(1)
+              <span className="text-2xl font-bold text-cyan-300 tracking-tight">
+                {activeSummary.roadMetrics.roadExitDbm !== null
+                  ? `${activeSummary.roadMetrics.roadExitDbm > 0 ? '+' : ''}${activeSummary.roadMetrics.roadExitDbm.toFixed(2)}`
                   : '--'}
               </span>
-              <span className="text-xs font-semibold text-[#9E97C8]">dBm Rx</span>
+              <span className="text-[11px] font-semibold text-cyan-400/85">dBm রোড Out</span>
             </div>
-            <span className="text-[11px] text-emerald-300">
-              Tx{' '}
-              {activeSummary.port.txPowerDbm !== null
-                ? `${activeSummary.port.txPowerDbm > 0 ? '+' : ''}${activeSummary.port.txPowerDbm.toFixed(1)}`
+            <span className="text-[11px] text-emerald-300 font-semibold">
+              OLT Rx{' '}
+              {(activeSummary.port.rxPowerDbm ?? activeSummary.roadMetrics.oltRxDbm) !== null
+                ? `${(activeSummary.port.rxPowerDbm ?? activeSummary.roadMetrics.oltRxDbm)!.toFixed(1)}`
                 : '--'}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#9E97C8] pt-1 border-t border-[#1D1646]">
             <span>
-              Worst ONU:{' '}
-              {activeSummary.worstOnuRxDbm !== null
-                ? `${activeSummary.worstOnuRxDbm.toFixed(1)} dBm`
+              SFP Tx:{' '}
+              {activeSummary.roadMetrics.sfpTxDbm !== null
+                ? `${activeSummary.roadMetrics.sfpTxDbm > 0 ? '+' : ''}${activeSummary.roadMetrics.sfpTxDbm.toFixed(2)} dBm${
+                    activeSummary.roadMetrics.txIsEstimated ? ' (Est)' : ''
+                  }`
                 : '--'}
             </span>
-            <span>Weak: {activeSummary.weakRxOnuCount}</span>
+            <span>
+              ONU গড়:{' '}
+              {activeSummary.avgOnuRxDbm !== null
+                ? `${activeSummary.avgOnuRxDbm.toFixed(1)} dBm`
+                : '--'}
+            </span>
           </div>
         </div>
 
@@ -1067,7 +1439,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
           <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#9E97C8] pt-1 border-t border-[#1D1646]">
             <span>
               Ping:{' '}
-              {activeSummary.avgPingMs !== null
+              {activeSummary.avgPingMs !== null && latestTick.avgPingMs !== null
                 ? `${latestTick.avgPingMs.toFixed(1)}ms`
                 : 'Timeout'}
             </span>
@@ -1116,7 +1488,339 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         </div>
       </div>
 
+      {/* Detailed PON & SFP Stage Flow: Tx Launch -> রোডে বের হয়েছে (Road Exit) -> Receive (OLT/ONU Rx) · Length · Ping · BW */}
+      <section
+        aria-label="PON & SFP Optical Road Output and Receive Telemetry"
+        className="rounded-xl bg-[#0D0926] border border-[#2C2366] p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-xs sm:text-sm font-semibold text-white">
+              {activeSummary.port.id === 'ALL'
+                ? 'OLT PON ও SFP বিস্তারিত পাওয়ার ফ্লো (রোডে কত বের হয়েছে বনাম রিসিভ · Length · Ping · Bandwidth)'
+                : `${activeSummary.port.label} (${activeSummary.port.slotPort}) — রোড আউটপুট, রিসিভ, Length, Ping ও Bandwidth`}
+            </h2>
+            <p className="text-[11px] text-[#9E97C8] mt-0.5">
+              {activeSummary.roadMetrics.stageSummaryBn}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-mono text-[#9E97C8] tabular-nums">
+              ODF/Patch Loss: -{activeSummary.roadMetrics.odfPatchLossDb.toFixed(2)} dB
+            </span>
+            {onOpenOpticalHealthDiagnostic && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenOpticalHealthDiagnostic(
+                    activeSummary.port.id === 'ALL'
+                      ? fiberSfpPorts[0]?.id || 'PON1'
+                      : activeSummary.port.id
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#18224D] hover:bg-[#233270] text-emerald-300 border border-emerald-500/45 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Activity className="w-3.5 h-3.5" />
+                <span>Optical Health Diagnostic</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 font-mono tabular-nums">
+          <div className="rounded-lg bg-[#09061A] border border-[#1E174B] p-3">
+            <div className="text-[10.5px] font-sans text-[#9E97C8]">১. SFP মডিউল Tx</div>
+            <div className="text-base font-bold text-white mt-0.5">
+              {activeSummary.roadMetrics.sfpTxDbm !== null
+                ? `${activeSummary.roadMetrics.sfpTxDbm > 0 ? '+' : ''}${activeSummary.roadMetrics.sfpTxDbm.toFixed(2)} dBm`
+                : '--'}
+            </div>
+            <div className="text-[10px] text-[#8B83B8] mt-0.5">
+              {activeSummary.port.temperatureC !== null
+                ? `${activeSummary.port.temperatureC.toFixed(1)}°C · ${activeSummary.port.biasMa ?? '--'} mA`
+                : 'OLT Rack Output'}
+            </div>
+          </div>
+
+          <div className="rounded-lg bg-[#09061A] border border-cyan-500/40 p-3">
+            <div className="text-[10.5px] font-sans text-cyan-200">২. রোডে বের হয়েছে (Road Out)</div>
+            <div className="text-base font-bold text-cyan-300 mt-0.5">
+              {activeSummary.roadMetrics.roadExitDbm !== null
+                ? `${activeSummary.roadMetrics.roadExitDbm > 0 ? '+' : ''}${activeSummary.roadMetrics.roadExitDbm.toFixed(2)} dBm`
+                : '--'}
+            </div>
+            <div className="text-[10px] text-[#9E97C8] mt-0.5">
+              {activeSummary.roadMetrics.roadFirstTjDbm !== null
+                ? `১ম TJ (${activeSummary.roadMetrics.firstTjDistanceM}m): ${activeSummary.roadMetrics.roadFirstTjDbm > 0 ? '+' : ''}${activeSummary.roadMetrics.roadFirstTjDbm.toFixed(2)} dBm`
+                : 'ODF পর রোড ক্যাবল আউটপুট'}
+            </div>
+          </div>
+
+          <div className="rounded-lg bg-[#09061A] border border-emerald-500/35 p-3">
+            <div className="text-[10.5px] font-sans text-emerald-200">৩. রিসিভ পাওয়ার (OLT Rx)</div>
+            <div className="text-base font-bold text-emerald-300 mt-0.5">
+              {activeSummary.roadMetrics.oltRxDbm !== null
+                ? `${activeSummary.roadMetrics.oltRxDbm.toFixed(2)} dBm`
+                : '--'}
+            </div>
+            <div className="text-[10px] text-[#9E97C8] mt-0.5">
+              {activeSummary.avgOnuRxDbm !== null
+                ? `ONU গড় ${activeSummary.avgOnuRxDbm.toFixed(1)} / Min ${activeSummary.worstOnuRxDbm?.toFixed(1) ?? '--'} dBm`
+                : activeSummary.roadMetrics.roadBudgetLossDb !== null
+                ? `রোড লস -${activeSummary.roadMetrics.roadBudgetLossDb.toFixed(2)} dB`
+                : 'Receive Level'}
+            </div>
+          </div>
+
+          <div className="rounded-lg bg-[#09061A] border border-[#1E174B] p-3">
+            <div className="text-[10.5px] font-sans text-[#9E97C8]">৪. ফাইবার দৈর্ঘ্য (Length)</div>
+            <div className="text-base font-bold text-white mt-0.5">
+              {activeSummary.maxLengthM > 0
+                ? `${activeSummary.maxLengthM.toLocaleString()} m`
+                : 'Not Set'}
+            </div>
+            <div className="text-[10px] text-[#8B83B8] mt-0.5">
+              Trunk {activeSummary.trunkLengthM > 0 ? `${activeSummary.trunkLengthM}m` : '--'} · Avg {activeSummary.avgLengthM > 0 ? `${activeSummary.avgLengthM}m` : '--'}
+            </div>
+          </div>
+
+          <div className="rounded-lg bg-[#09061A] border border-[#1E174B] p-3">
+            <div className="text-[10.5px] font-sans text-[#9E97C8]">৫. পিং ও লস (Ping)</div>
+            <div
+              className={`text-base font-bold mt-0.5 ${
+                activeSummary.avgPingMs === null
+                  ? 'text-rose-300'
+                  : activeSummary.avgPingMs > 18 || activeSummary.avgPacketLossPct > 1
+                  ? 'text-amber-300'
+                  : 'text-emerald-300'
+              }`}
+            >
+              {activeSummary.avgPingMs !== null ? `${activeSummary.avgPingMs.toFixed(1)} ms` : 'Timeout'}
+            </div>
+            <div className="text-[10px] text-[#8B83B8] mt-0.5">
+              Loss {activeSummary.avgPacketLossPct}% · {activeSummary.losCount} LOS
+            </div>
+          </div>
+
+          <div className="rounded-lg bg-[#09061A] border border-[#1E174B] p-3">
+            <div className="text-[10.5px] font-sans text-[#9E97C8]">৬. ব্যান্ডউইথ (BW)</div>
+            <div className="text-base font-bold text-cyan-300 mt-0.5">
+              {totalDisp.value} {totalDisp.unit}
+            </div>
+            <div className="text-[10px] text-[#8B83B8] mt-0.5">
+              ↓{activeSummary.downloadMbps.toFixed(1)}M · ↑{activeSummary.uploadMbps.toFixed(1)}M
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* SFP Role Grouping & Category Visibility Bar (Uplink vs Access) */}
+      <div
+        role="region"
+        aria-label="SFP Role Grouping and Category Filters"
+        className="rounded-xl bg-[#140E38] border border-[#2C2366] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+      >
+        <div className="space-y-0.5 min-w-0">
+          <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-white">
+            <Layers className="w-4 h-4 text-cyan-400 shrink-0" />
+            <span>SFP Card Role Grouping &amp; Category Visibility</span>
+          </div>
+          <p className="text-[11px] text-[#9E97C8]">
+            Group SFP telemetry cards by Uplink vs Access roles and toggle category checkboxes to show or hide cards
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer select-none transition-colors ${
+              groupByRole
+                ? 'bg-indigo-600/25 border-indigo-400/55 text-indigo-100'
+                : 'bg-[#0D0926] border-[#2C2366] text-[#9E97C8] hover:text-white'
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={groupByRole}
+              onChange={(e) => setGroupByRole(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-[#4A3D99] bg-[#09061A] accent-cyan-500 cursor-pointer"
+            />
+            <span>Group by Role (Uplink vs Access)</span>
+          </label>
+
+          <div className="h-4 w-px bg-[#2C2366] hidden sm:block" aria-hidden="true" />
+
+          <label
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer select-none transition-colors ${
+              showUplinkRole
+                ? 'bg-cyan-600/20 border-cyan-400/50 text-cyan-100'
+                : 'bg-[#0D0926] border-[#2C2366] text-[#8B83B8] hover:text-white'
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={showUplinkRole}
+              onChange={(e) => setShowUplinkRole(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-[#4A3D99] bg-[#09061A] accent-cyan-400 cursor-pointer"
+            />
+            <Network className="w-3.5 h-3.5 text-cyan-400" />
+            <span>Uplink</span>
+            <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
+              ({roleCounts.uplinkUp}/{roleCounts.uplinkTotal})
+            </span>
+          </label>
+
+          <label
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer select-none transition-colors ${
+              showAccessRole
+                ? 'bg-violet-600/20 border-violet-400/50 text-violet-100'
+                : 'bg-[#0D0926] border-[#2C2366] text-[#8B83B8] hover:text-white'
+            }`}
+          >
+            <input
+              type="checkbox"
+              checked={showAccessRole}
+              onChange={(e) => setShowAccessRole(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-[#4A3D99] bg-[#09061A] accent-violet-400 cursor-pointer"
+            />
+            <Layers className="w-3.5 h-3.5 text-violet-400" />
+            <span>Access</span>
+            <span className="font-mono text-[11px] text-violet-300 tabular-nums">
+              ({roleCounts.accessUp}/{roleCounts.accessTotal})
+            </span>
+          </label>
+        </div>
+      </div>
+
+      {/* Automated SFP Push Notifications Configuration Bar */}
+      <div
+        role="region"
+        aria-label="Automated SFP Push Notification Configuration"
+        className="rounded-xl bg-[#140E38] border border-[#2C2366] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+      >
+        <div className="space-y-0.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-semibold text-white">
+            {pushConfig.enabled ? (
+              <Bell className="w-4 h-4 text-violet-400 shrink-0" />
+            ) : (
+              <BellOff className="w-4 h-4 text-[#8B83B8] shrink-0" />
+            )}
+            <span>Automated SFP Push Notifications</span>
+            <span
+              className={`px-2 py-0.5 rounded text-[10.5px] font-mono font-semibold border ${
+                pushConfig.enabled
+                  ? 'bg-violet-500/20 border-violet-400/45 text-violet-200'
+                  : 'bg-[#0D0926] border-[#2C2366] text-[#9E97C8]'
+              }`}
+            >
+              {pushConfig.enabled ? 'ENABLED' : 'DISABLED'}
+            </span>
+          </div>
+          <p className="text-[11px] text-[#9E97C8]">
+            Enable automated browser &amp; in-app alerts when any SFP module crosses high-temperature or low-power limits
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={pushConfig.enabled}
+            onClick={() => void handleTogglePushEnabled(!pushConfig.enabled)}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+              pushConfig.enabled
+                ? 'bg-violet-600 border-violet-400 text-white hover:bg-violet-500'
+                : 'bg-[#0D0926] border-[#2C2366] text-[#C4BEE8] hover:text-white hover:border-[#493BA8]'
+            }`}
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                pushConfig.enabled ? 'bg-emerald-300' : 'bg-slate-500'
+              }`}
+            />
+            <span>{pushConfig.enabled ? 'Push Alerts Enabled' : 'Enable Push Alerts'}</span>
+          </button>
+
+          <label
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer select-none transition-colors ${
+              pushConfig.highTempEnabled
+                ? 'bg-amber-600/20 border-amber-400/50 text-amber-100'
+                : 'bg-[#0D0926] border-[#2C2366] text-[#8B83B8] hover:text-white'
+            } ${!pushConfig.enabled ? 'opacity-65' : ''}`}
+          >
+            <input
+              type="checkbox"
+              checked={pushConfig.highTempEnabled}
+              onChange={(e) =>
+                setPushConfig((prev) => ({ ...prev, highTempEnabled: e.target.checked }))
+              }
+              className="h-3.5 w-3.5 rounded border-[#4A3D99] bg-[#09061A] accent-amber-400 cursor-pointer"
+            />
+            <Thermometer className="w-3.5 h-3.5 text-amber-400" />
+            <span>High-Temperature</span>
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] text-amber-200">
+              ≥
+              <input
+                type="number"
+                min={40}
+                max={90}
+                step={1}
+                aria-label="High temperature alert threshold in Celsius"
+                value={pushConfig.highTempThresholdC}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  const val = Math.min(90, Math.max(40, Number(e.target.value) || 60));
+                  setPushConfig((prev) => ({ ...prev, highTempThresholdC: val }));
+                }}
+                className="w-11 rounded bg-[#09061A] border border-[#342B75] px-1.5 py-0.5 text-center text-[11px] font-mono text-white"
+              />
+              °C
+            </span>
+          </label>
+
+          <label
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer select-none transition-colors ${
+              pushConfig.lowPowerEnabled
+                ? 'bg-rose-600/20 border-rose-400/50 text-rose-100'
+                : 'bg-[#0D0926] border-[#2C2366] text-[#8B83B8] hover:text-white'
+            } ${!pushConfig.enabled ? 'opacity-65' : ''}`}
+          >
+            <input
+              type="checkbox"
+              checked={pushConfig.lowPowerEnabled}
+              onChange={(e) =>
+                setPushConfig((prev) => ({ ...prev, lowPowerEnabled: e.target.checked }))
+              }
+              className="h-3.5 w-3.5 rounded border-[#4A3D99] bg-[#09061A] accent-rose-400 cursor-pointer"
+            />
+            <Zap className="w-3.5 h-3.5 text-rose-400" />
+            <span>Low-Power</span>
+            <span className="font-mono text-[11px] text-rose-200 tabular-nums">
+              (&lt;{thresholds.defaultMinRxDbm} dBm Rx)
+            </span>
+          </label>
+
+          {notifPermission === 'default' && (
+            <button
+              type="button"
+              onClick={() => void handleRequestPushPermission()}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-cyan-600/25 hover:bg-cyan-600/35 border border-cyan-400/50 text-cyan-200 cursor-pointer"
+            >
+              Allow Browser Push
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleSendTestPush}
+            className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#1F184D] hover:bg-[#2C2366] border border-[#3E3394] text-cyan-200 cursor-pointer"
+          >
+            Test Alert
+          </button>
+        </div>
+      </div>
+
       {/* OLT Uplinks Complete Information Panel (Length, Power, Bandwidth Down/Up, Ping, TG-to-TG) */}
+      {showUplinkRole && (
       <section
         aria-label="OLT Uplinks Information"
         className="rounded-xl bg-[#140E38] border border-cyan-500/35 p-4 sm:p-5 space-y-4"
@@ -1178,37 +1882,46 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
             .map((u) => {
               const isSelected = selectedPortId === u.port.id;
               return (
-                <div
-                  key={u.port.id}
-                  className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 transition-colors ${
-                    isSelected
-                      ? 'bg-[#120D35] border-cyan-400/80 ring-1 ring-cyan-400/25'
-                      : u.isUp
-                      ? 'bg-[#09061A] border-emerald-500/40 hover:border-cyan-400/60'
-                      : 'bg-[#09061A] border-[#261E58] hover:border-[#493BA8]'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedPortId(u.port.id);
-                        setGraphMode('tg_los');
-                      }}
-                      className="text-left min-w-0 cursor-pointer"
-                    >
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-sm font-bold text-white">
-                          {u.port.label}
-                        </span>
-                        <span className="text-[10.5px] font-mono text-[#9E97C8]">
-                          ({u.port.slotPort})
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-[#B5AFDA] truncate mt-0.5">
-                        {u.peerName}
-                      </div>
-                    </button>
+                <div key={u.port.id} className="flex flex-col gap-1.5 min-w-0">
+                  {!readOnly && onUpdatePort && (
+                    <PortAliasBar port={u.port} onSaveAlias={handleSavePortAlias} />
+                  )}
+                  <div
+                    className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 flex-1 transition-colors ${
+                      isSelected
+                        ? 'bg-[#120D35] border-cyan-400/80 ring-1 ring-cyan-400/25'
+                        : u.isUp
+                        ? 'bg-[#09061A] border-emerald-500/40 hover:border-cyan-400/60'
+                        : 'bg-[#09061A] border-[#261E58] hover:border-[#493BA8]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedPortId(u.port.id);
+                          setGraphMode('tg_los');
+                        }}
+                        className="text-left min-w-0 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono text-sm font-bold text-white">
+                            {u.port.label}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded text-[9.5px] font-mono font-semibold uppercase tracking-wide bg-cyan-500/15 text-cyan-200 border border-cyan-400/35">
+                            Uplink
+                          </span>
+                          <span className="text-[10.5px] font-mono text-[#9E97C8]">
+                            ({u.port.slotPort})
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#B5AFDA] truncate mt-0.5">
+                          {u.port.alias ? (
+                            <span className="text-cyan-300 font-medium">{u.port.alias} · </span>
+                          ) : null}
+                          {u.peerName}
+                        </div>
+                      </button>
                     <span
                       className={`px-2 py-0.5 rounded text-[10.5px] font-mono font-semibold shrink-0 ${
                         u.isUp
@@ -1234,17 +1947,26 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                     </div>
 
                     <div>
-                      <div className="text-[10px] text-[#8B83B8]">Optical Power</div>
+                      <div className="text-[10px] text-[#8B83B8]">Optical Cable (Tx / Rx)</div>
                       <div className="mt-0.5 text-white font-semibold">
                         {u.isFiber
-                          ? `${u.txPowerDbm !== null ? u.txPowerDbm.toFixed(2) : '--'} / ${
-                              u.rxPowerDbm !== null ? u.rxPowerDbm.toFixed(2) : '--'
-                            } dBm`
+                          ? `Tx ${
+                              u.txPowerDbm !== null
+                                ? `${u.txPowerDbm > 0 ? '+' : ''}${u.txPowerDbm.toFixed(2)}`
+                                : '--'
+                            } / Rx ${u.rxPowerDbm !== null ? u.rxPowerDbm.toFixed(2) : '--'} dBm`
                           : 'Copper UTP'}
                       </div>
                       <div className="text-[10px] text-[#9E97C8]">
-                        {u.temperatureC !== null ? `Temp ${u.temperatureC.toFixed(1)}°C` : 'Passive'}
-                        {u.opticalBudgetLossDb !== null ? ` · -${u.opticalBudgetLossDb}dB` : ''}
+                        {u.isFiber
+                          ? `Road Out ${
+                              u.isUp && u.txPowerDbm !== null
+                                ? `${(u.txPowerDbm - 0.5).toFixed(2)}dBm`
+                                : '--'
+                            }`
+                          : 'Passive'}
+                        {u.temperatureC !== null ? ` · ${u.temperatureC.toFixed(1)}°C` : ''}
+                        {u.opticalBudgetLossDb !== null ? ` · Loss -${u.opticalBudgetLossDb}dB` : ''}
                       </div>
                     </div>
 
@@ -1252,7 +1974,9 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                       <div className="text-[10px] text-[#8B83B8]">Length &amp; Ping</div>
                       <div className="mt-0.5 flex items-center gap-1.5">
                         <span className="text-cyan-200 font-semibold">
-                          {u.lengthMeters > 0 ? `${u.lengthMeters} m` : '0 m'}
+                          {u.lengthMeters > 0
+                            ? `${u.lengthMeters} m${u.lengthSource === 'optical-estimated' ? ' (Est.)' : ''}`
+                            : 'Not Set'}
                         </span>
                         <span className="text-[#6F679E]">·</span>
                         <span
@@ -1264,7 +1988,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                               : 'text-emerald-300 font-semibold'
                           }
                         >
-                          {u.pingMs !== null ? `${u.pingMs} ms` : 'Timeout'}
+                          {u.pingMs !== null ? `${u.pingMs} ms` : u.pingStatus}
                         </span>
                       </div>
                       <div className="text-[10px] text-[#9E97C8]">
@@ -1276,19 +2000,45 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                       <div className="text-[10px] text-[#8B83B8]">TG to TG Span</div>
                       <div
                         className={`mt-0.5 font-semibold truncate ${
-                          u.faultSpanCount > 0 ? 'text-rose-300' : 'text-emerald-300'
+                          u.faultLocalization.hasFault || u.faultSpanCount > 0
+                            ? 'text-rose-300'
+                            : 'text-emerald-300'
                         }`}
-                        title={u.tgPathSummary}
+                        title={u.faultLocalization.detail}
                       >
-                        {u.tgBoxes.length > 0
+                        {u.faultLocalization.estimatedFaultMeter !== null
+                          ? `Fault ~${u.faultLocalization.estimatedFaultMeter}m`
+                          : u.tgBoxes.length > 0
                           ? `${u.tgBoxes.length} Hops (-${u.totalTgLossDb}dB)`
                           : 'Standby'}
                       </div>
-                      <div className="text-[10px] text-[#9E97C8] truncate" title={u.tgPathSummary}>
-                        {u.tgPathSummary}
+                      <div
+                        className={`text-[10px] truncate ${
+                          u.faultLocalization.hasFault ? 'text-rose-200/90' : 'text-[#9E97C8]'
+                        }`}
+                        title={u.faultLocalization.title}
+                      >
+                        {u.faultLocalization.hasFault
+                          ? u.faultLocalization.title
+                          : u.tgPathSummary}
                       </div>
                     </div>
                   </div>
+
+                  {u.isFiber && (
+                    <RxPowerSparkline
+                      portId={u.port.id}
+                      isUp={u.isUp}
+                      series={rx30mSeriesByPortId[u.port.id] ?? []}
+                      fallbackRxDbm={u.rxPowerDbm}
+                      fallbackTxDbm={u.txPowerDbm}
+                      minRxThresholdDbm={thresholds.defaultMinRxDbm}
+                      minTxThresholdDbm={-8.5}
+                      compact
+                      label="30m RX / TX"
+                      isLive={livePolling && !streamPaused}
+                    />
+                  )}
 
                   <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#1D1646] text-[11px]">
                     <button
@@ -1301,7 +2051,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                     >
                       Inspect TG Path →
                     </button>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {onOpenPortInsights && (
                         <button
                           type="button"
@@ -1312,15 +2062,34 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                           <span>Insights</span>
                         </button>
                       )}
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          onClick={() => openUplinkEditor(u)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#251E5D] hover:bg-[#31287A] text-indigo-100 border border-[#3E3394] cursor-pointer"
+                        >
+                          <Edit3 className="w-3 h-3" />
+                          <span>Edit Length / TG</span>
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => openUplinkEditor(u)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#251E5D] hover:bg-[#31287A] text-indigo-100 border border-[#3E3394] cursor-pointer"
+                        onClick={() => setDiagnosticsPortId(u.port.id)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#18224D] hover:bg-[#233270] text-emerald-200 border border-emerald-500/40 font-semibold cursor-pointer"
                       >
-                        <Edit3 className="w-3 h-3" />
-                        <span>Edit Length / TG</span>
+                        <Stethoscope className="w-3 h-3" />
+                        <span>Diagnostics</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExpandedPortId(u.port.id)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1F184D] hover:bg-[#2C2366] text-cyan-200 border border-[#3E3394] font-semibold cursor-pointer"
+                      >
+                        <Maximize2 className="w-3 h-3" />
+                        <span>Expand</span>
                       </button>
                     </div>
+                  </div>
                   </div>
                 </div>
               );
@@ -1328,7 +2097,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         </div>
 
         {/* Inline Uplink Length, Ping Target & TG-to-TG Editor */}
-        {editingUplinkId && (
+        {!readOnly && editingUplinkId && (
           <form
             onSubmit={handleSaveUplinkEditor}
             className="rounded-xl bg-[#0D0926] border border-cyan-400/50 p-4 space-y-3"
@@ -1537,14 +2306,24 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                       </span>
                     </td>
                     <td className="px-3 py-2 text-right text-cyan-200">
-                      {u.lengthMeters > 0 ? `${u.lengthMeters.toLocaleString()} m` : '--'}
+                      {u.lengthMeters > 0
+                        ? `${u.lengthMeters.toLocaleString()} m${
+                            u.lengthSource === 'optical-estimated' ? ' (Est)' : ''
+                          }`
+                        : 'Not Set'}
                     </td>
                     <td className="px-3 py-2 text-right text-slate-200">
                       {u.isFiber ? (
-                        <>
-                          {u.txPowerDbm !== null ? `${u.txPowerDbm.toFixed(2)}` : '--'} /{' '}
-                          {u.rxPowerDbm !== null ? `${u.rxPowerDbm.toFixed(2)}` : '--'} dBm
-                        </>
+                        <div>
+                          <div className="text-cyan-300 font-semibold">
+                            রোড Out {u.isUp && u.txPowerDbm !== null ? `${(u.txPowerDbm - 0.5).toFixed(2)}` : '--'} / Rx{' '}
+                            {u.rxPowerDbm !== null ? `${u.rxPowerDbm.toFixed(2)}` : '--'} dBm
+                          </div>
+                          <div className="text-[10px] text-[#8B83B8]">
+                            SFP Tx {u.txPowerDbm !== null ? `${u.txPowerDbm.toFixed(2)} dBm` : '--'}
+                            {u.opticalBudgetLossDb !== null ? ` · Loss -${u.opticalBudgetLossDb}dB` : ''}
+                          </div>
+                        </div>
                       ) : (
                         'UTP Copper'
                       )}
@@ -1594,13 +2373,15 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                             Insights
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => openUplinkEditor(u)}
-                          className="px-2 py-1 rounded bg-[#251E5D] hover:bg-[#31287A] text-cyan-200 border border-[#3E3394] text-[11px] cursor-pointer"
-                        >
-                          Edit
-                        </button>
+                        {!readOnly && (
+                          <button
+                            type="button"
+                            onClick={() => openUplinkEditor(u)}
+                            className="px-2 py-1 rounded bg-[#251E5D] hover:bg-[#31287A] text-cyan-200 border border-[#3E3394] text-[11px] cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1609,6 +2390,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
           </table>
         </div>
       </section>
+      )}
 
       {/* Primary Centerpiece: Recharts Streaming Digital Display Grid for Every Fiber SFP Port */}
       <SfpDigitalDisplayBoard
@@ -1623,6 +2405,12 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
           losCount: s.losCount,
           portOnusCount: s.portOnus.length,
           maxLengthM: s.maxLengthM,
+          trunkLengthM: s.trunkLengthM,
+          avgLengthM: s.avgLengthM,
+          sfpTxDbm: s.roadMetrics.sfpTxDbm,
+          oltRxDbm: s.roadMetrics.oltRxDbm,
+          txIsEstimated: s.roadMetrics.txIsEstimated,
+          roadExitDbm: s.roadMetrics.roadExitDbm,
           maxSingleTjLossDb: s.maxSingleTjLossDb,
           faultSpanCount: s.faultSpanCount,
           avgPingMs: s.avgPingMs,
@@ -1633,16 +2421,31 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         thresholds={thresholds}
         selectedPortId={selectedPortId}
         onSelectPortId={setSelectedPortId}
+        onExpandPort={setExpandedPortId}
+        onDiagnosticsPort={setDiagnosticsPortId}
+        onSaveAlias={!readOnly && onUpdatePort ? handleSavePortAlias : undefined}
         isStreaming={livePolling && !streamPaused}
+        groupByRole={groupByRole}
+        showUplinkRole={showUplinkRole}
+        showAccessRole={showAccessRole}
       />
 
       {/* Real-Time Per-SFP OpticalPowerMeter Gauges */}
       <OpticalPowerMeter
         ports={fiberSfpPorts}
+        ponHistory={ponHistory}
+        fallbackRxByPortId={fallbackRxByPortId}
         thresholds={thresholds}
         selectedPortId={selectedPortId}
         onSelectPortId={setSelectedPortId}
+        onExpandPort={setExpandedPortId}
+        onDiagnosticsPort={setDiagnosticsPortId}
+        onSaveAlias={!readOnly && onUpdatePort ? handleSavePortAlias : undefined}
         isStreaming={livePolling && !streamPaused}
+        isDemoMode={isDemoMode}
+        groupByRole={groupByRole}
+        showUplinkRole={showUplinkRole}
+        showAccessRole={showAccessRole}
       />
 
       {/* Primary Live Digital Graph Viewport */}
@@ -1722,9 +2525,20 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
           )}
           {graphMode === 'power' && (
             <>
-              <span className="text-emerald-300">● SFP Tx: {latestTick.txPowerDbm.toFixed(2)} dBm</span>
-              <span className="text-cyan-300">● OLT Rx: {latestTick.rxPowerDbm.toFixed(2)} dBm</span>
-              <span className="text-rose-300">● Worst ONU Rx: {latestTick.worstOnuRxDbm.toFixed(2)} dBm</span>
+              <span className="text-emerald-300">
+                ● SFP Tx:{' '}
+                {latestTick.txPowerDbm !== null ? `${latestTick.txPowerDbm.toFixed(2)} dBm` : '--'}
+              </span>
+              <span className="text-cyan-300">
+                ● OLT Rx:{' '}
+                {latestTick.rxPowerDbm !== null ? `${latestTick.rxPowerDbm.toFixed(2)} dBm` : '--'}
+              </span>
+              <span className="text-rose-300">
+                ● Worst ONU Rx:{' '}
+                {latestTick.worstOnuRxDbm !== null
+                  ? `${latestTick.worstOnuRxDbm.toFixed(2)} dBm`
+                  : '--'}
+              </span>
             </>
           )}
           {graphMode === 'ping_los' && (
@@ -1857,6 +2671,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                   stroke="#10B981"
                   strokeWidth={2.2}
                   dot={false}
+                  connectNulls
                   isAnimationActive={false}
                 />
                 <Line
@@ -1866,6 +2681,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                   stroke="#06B6D4"
                   strokeWidth={2}
                   dot={false}
+                  connectNulls
                   isAnimationActive={false}
                 />
                 <Line
@@ -1875,6 +2691,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                   stroke="#F43F5E"
                   strokeWidth={2}
                   dot={false}
+                  connectNulls
                   isAnimationActive={false}
                 />
               </LineChart>
@@ -2050,6 +2867,7 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
         selectedPortId={selectedPortId}
         onSelectPortId={setSelectedPortId}
         isStreaming={livePolling && !streamPaused}
+        isDemoMode={isDemoMode}
       />
 
       {/* Bottom Split: Left = TG to TG LOS Path Diagnostics | Right = All SFP Transceivers Table */}
@@ -2250,13 +3068,17 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                   Uplink {inspectedUplinkSummary.port.label} ({inspectedUplinkSummary.peerName})
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>{inspectedUplinkSummary.lengthMeters}m</span>
+                <span>
+                  {inspectedUplinkSummary.lengthMeters > 0
+                    ? `${inspectedUplinkSummary.lengthMeters}m`
+                    : 'Length Not Set'}
+                </span>
                 <span aria-hidden="true">·</span>
                 <span>
                   Ping:{' '}
                   {inspectedUplinkSummary.pingMs !== null
                     ? `${inspectedUplinkSummary.pingMs}ms`
-                    : 'Timeout'}
+                    : inspectedUplinkSummary.pingStatus}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
@@ -2275,6 +3097,29 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                   {inspectedUplinkSummary.overallHealth}
                 </span>
               </div>
+
+              {inspectedUplinkSummary.faultLocalization.hasFault && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-xs ${
+                    inspectedUplinkSummary.faultLocalization.severity === 'critical'
+                      ? 'bg-rose-500/15 border-rose-500/45 text-rose-100'
+                      : 'bg-amber-500/15 border-amber-500/45 text-amber-100'
+                  }`}
+                >
+                  <div className="font-semibold flex flex-wrap items-center gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-300 shrink-0" />
+                    <span>{inspectedUplinkSummary.faultLocalization.title}</span>
+                    {inspectedUplinkSummary.faultLocalization.estimatedFaultMeter !== null && (
+                      <span className="font-mono text-[11px] underline">
+                        ~{inspectedUplinkSummary.faultLocalization.estimatedFaultMeter}m from Company (OLT থেকে ~{inspectedUplinkSummary.faultLocalization.distanceFromOltM}m)
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] opacity-90 mt-0.5">
+                    {inspectedUplinkSummary.faultLocalization.detail}
+                  </p>
+                </div>
+              )}
 
               {inspectedUplinkSummary.tgBoxes.length > 0 ? (
                 <div className="overflow-x-auto rounded-lg border border-[#251E58] bg-[#09061A]">
@@ -2325,13 +3170,15 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
               ) : (
                 <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-[#8B83B8] py-6">
                   <span>এই আপলিংক পোর্টটি বর্তমানে Standby অবস্থায় আছে।</span>
-                  <button
-                    type="button"
-                    onClick={() => openUplinkEditor(inspectedUplinkSummary)}
-                    className="px-3 py-1 rounded bg-[#251E5D] hover:bg-[#31287A] text-cyan-200 border border-[#3E3394] cursor-pointer"
-                  >
-                    Configure Length &amp; TG-to-TG Hops
-                  </button>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      onClick={() => openUplinkEditor(inspectedUplinkSummary)}
+                      className="px-3 py-1 rounded bg-[#251E5D] hover:bg-[#31287A] text-cyan-200 border border-[#3E3394] cursor-pointer"
+                    >
+                      Configure Length &amp; TG-to-TG Hops
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -2357,19 +3204,23 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
             <table className="w-full text-left border-collapse text-xs">
               <thead className="bg-[#110C2E] text-[#9E97C8]">
                 <tr>
-                  <th className="px-3 py-2.5 font-medium">SFP Port</th>
-                  <th className="px-3 py-2.5 font-medium">Status</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Total BW</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Down / Up</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Ping</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Tx / Rx dBm</th>
-                  <th className="px-3 py-2.5 font-medium text-right">Length</th>
-                  <th className="px-3 py-2.5 font-medium text-right">LOS / TG-TG</th>
+                  <th className="px-3 py-2.5 font-medium whitespace-nowrap">SFP / PON Port</th>
+                  <th className="px-3 py-2.5 font-medium whitespace-nowrap">Status &amp; Temp</th>
+                  <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">Bandwidth (Total / ↓DL / ↑UL)</th>
+                  <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">Ping / Loss</th>
+                  <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">Tx → রোডে বের (Road Out)</th>
+                  <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">রিসিভ (OLT Rx / ONU Rx)</th>
+                  <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">Length (Trunk / Max / Avg)</th>
+                  <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">LOS / TG-TG</th>
+                  {onOpenOpticalHealthDiagnostic && (
+                    <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">DOM</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1D1646] font-mono tabular-nums">
                 {sfpSummaries.map((s) => {
                   const isSelected = selectedPortId === s.port.id;
+                  const rm = s.roadMetrics;
                   return (
                     <tr
                       key={s.port.id}
@@ -2380,14 +3231,14 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                           : 'hover:bg-white/[0.03]'
                       }`}
                     >
-                      <td className="px-3 py-2.5">
+                      <td className="px-3 py-2.5 whitespace-nowrap">
                         <div className="font-semibold text-white">{s.port.id}</div>
                         <div className="text-[11px] font-sans text-[#9E97C8]">
                           {s.port.slotPort} · {s.port.speed}
                         </div>
                       </td>
-                      <td className="px-3 py-2.5">
-                        <span
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <div
                           className={
                             s.port.status === 'Up'
                               ? 'text-emerald-300 font-semibold'
@@ -2395,18 +3246,24 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                           }
                         >
                           {s.port.status === 'Up' ? '● Up' : `✖ ${s.port.status}`}
-                        </span>
+                        </div>
+                        <div className="text-[10.5px] text-[#8B83B8]">
+                          {s.port.temperatureC !== null ? `${s.port.temperatureC.toFixed(1)}°C` : '--'}
+                          {s.port.biasMa !== null ? ` · ${s.port.biasMa.toFixed(1)}mA` : ''}
+                        </div>
                       </td>
-                      <td className="px-3 py-2.5 text-right text-cyan-300 font-semibold">
-                        {s.totalMbps.toFixed(1)} M
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-slate-200">
-                        <span className="text-emerald-300">{s.downloadMbps.toFixed(1)}</span>
-                        {' / '}
-                        <span className="text-amber-300">{s.uploadMbps.toFixed(1)}</span>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <div className="text-cyan-300 font-semibold">
+                          {s.totalMbps.toFixed(1)} M ({s.utilizationPct}%)
+                        </div>
+                        <div className="text-[10.5px]">
+                          <span className="text-emerald-300">↓{s.downloadMbps.toFixed(1)}</span>
+                          {' / '}
+                          <span className="text-amber-300">↑{s.uploadMbps.toFixed(1)}M</span>
+                        </div>
                       </td>
                       <td
-                        className={`px-3 py-2.5 text-right ${
+                        className={`px-3 py-2.5 text-right whitespace-nowrap ${
                           s.avgPingMs === null
                             ? 'text-rose-300 font-semibold'
                             : s.avgPingMs > 18 || s.avgPacketLossPct > 1
@@ -2414,18 +3271,45 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                             : 'text-emerald-300'
                         }`}
                       >
-                        {s.avgPingMs !== null ? `${s.avgPingMs}ms` : 'Timeout'}
+                        <div>{s.avgPingMs !== null ? `${s.avgPingMs} ms` : 'Timeout'}</div>
+                        <div className="text-[10.5px] text-[#8B83B8]">Loss {s.avgPacketLossPct}%</div>
                       </td>
-                      <td className="px-3 py-2.5 text-right text-slate-200">
-                        {s.port.txPowerDbm !== null ? `${s.port.txPowerDbm.toFixed(1)}` : '--'}
-                        {' / '}
-                        {s.port.rxPowerDbm !== null ? `${s.port.rxPowerDbm.toFixed(1)}` : '--'}
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <div className="text-cyan-300 font-semibold">
+                          {rm.roadExitDbm !== null
+                            ? `${rm.roadExitDbm > 0 ? '+' : ''}${rm.roadExitDbm.toFixed(2)} dBm`
+                            : '--'}
+                        </div>
+                        <div className="text-[10.5px] text-[#9E97C8]">
+                          Tx {rm.sfpTxDbm !== null ? `${rm.sfpTxDbm > 0 ? '+' : ''}${rm.sfpTxDbm.toFixed(2)}` : '--'}
+                          {rm.roadFirstTjDbm !== null ? ` · TJ1 ${rm.roadFirstTjDbm.toFixed(1)}` : ''}
+                        </div>
                       </td>
-                      <td className="px-3 py-2.5 text-right text-slate-200">
-                        {s.maxLengthM > 0 ? `${s.maxLengthM.toLocaleString()} m` : '--'}
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <div className="text-emerald-300 font-semibold">
+                          {rm.oltRxDbm !== null ? `${rm.oltRxDbm.toFixed(2)} dBm` : '--'}
+                        </div>
+                        <div className="text-[10.5px] text-[#9E97C8]">
+                          {s.port.group === 'PON'
+                            ? `ONU ${s.avgOnuRxDbm !== null ? s.avgOnuRxDbm.toFixed(1) : '--'} / ${
+                                s.worstOnuRxDbm !== null ? s.worstOnuRxDbm.toFixed(1) : '--'
+                              }`
+                            : rm.roadBudgetLossDb !== null
+                            ? `Loss -${rm.roadBudgetLossDb.toFixed(2)} dB`
+                            : '--'}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap text-slate-200">
+                        <div>
+                          {s.maxLengthM > 0 ? `${s.maxLengthM.toLocaleString()} m` : '--'}
+                        </div>
+                        <div className="text-[10.5px] text-[#8B83B8]">
+                          {s.trunkLengthM > 0 ? `Trunk ${s.trunkLengthM}m` : 'Trunk --'}
+                          {s.avgLengthM > 0 && s.port.group === 'PON' ? ` · Avg ${s.avgLengthM}m` : ''}
+                        </div>
                       </td>
                       <td
-                        className={`px-3 py-2.5 text-right ${
+                        className={`px-3 py-2.5 text-right whitespace-nowrap ${
                           s.losCount > 0 || s.faultSpanCount > 0 || s.maxSingleTjLossDb > 1.5
                             ? 'text-rose-300 font-semibold'
                             : 'text-emerald-300'
@@ -2434,6 +3318,21 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                         {s.losCount > 0 ? `${s.losCount} LOS · ` : ''}
                         {s.totalTjHops > 0 ? `-${s.maxSingleTjLossDb.toFixed(2)} dB` : '--'}
                       </td>
+                      {onOpenOpticalHealthDiagnostic && (
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenOpticalHealthDiagnostic(s.port.id);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#18224D] hover:bg-[#233270] text-cyan-200 border border-cyan-500/40 text-[11px] font-semibold cursor-pointer"
+                          >
+                            <Activity className="w-3 h-3" />
+                            <span>DOM</span>
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}
@@ -2442,6 +3341,39 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
           </div>
         </div>
       </div>
+
+      {expandedPortId &&
+        (() => {
+          const targetPort = ports.find((p) => p.id === expandedPortId);
+          if (!targetPort) return null;
+          return (
+            <SfpInventoryModal
+              port={targetPort}
+              systemInfo={systemInfo}
+              portOnus={onus.filter((o) => o.ponPortId === targetPort.id)}
+              rx30mSeries={rx30mSeriesByPortId[targetPort.id] ?? []}
+              thresholds={thresholds}
+              isLive={livePolling && !streamPaused}
+              onClose={() => setExpandedPortId(null)}
+              onOpenPortInsights={onOpenPortInsights}
+            />
+          );
+        })()}
+
+      {diagnosticsPortId &&
+        (() => {
+          const targetPort = ports.find((p) => p.id === diagnosticsPortId);
+          if (!targetPort) return null;
+          return (
+            <SfpDiagnosticsModal
+              port={targetPort}
+              systemInfo={systemInfo}
+              ponHistory={ponHistory}
+              isLive={livePolling && !streamPaused}
+              onClose={() => setDiagnosticsPortId(null)}
+            />
+          );
+        })()}
     </div>
   );
 };
