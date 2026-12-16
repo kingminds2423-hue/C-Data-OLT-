@@ -8,6 +8,8 @@ import {
   Columns2,
   Fan,
   FileSpreadsheet,
+  Gauge,
+  LayoutGrid,
   Network,
   Radio,
   RefreshCw,
@@ -50,6 +52,7 @@ import {
 import { BillingPortalSummaryCards } from './BillingPortalSummaryCards';
 import { CustomerOltSearchPanel } from './CustomerOltSearchPanel';
 import { WhatsAppFaultShareButton } from './WhatsAppFaultShareButton';
+import { getPonTechBadgeClass, resolveOnuPonTechnology } from '../utils/ponTechUtils';
 
 interface OverviewViewProps {
   systemInfo: OltSystemInfo;
@@ -71,6 +74,7 @@ interface OverviewViewProps {
   onClearAlarm: (alarmId: string) => void;
   onAcknowledgeFiberAlert?: (alertId: string) => void;
   onSaveSpeedTestResult?: (result: SpeedTestResult) => void;
+  onUpdateCustomer?: (id: string, patch: Partial<CustomerProfile>) => void;
   onUpdateCustomerSpeedLink?: (
     customerCode: string,
     patch: { speedTestUrl?: string; autoSpeedTestEnabled?: boolean }
@@ -119,7 +123,7 @@ const CircularGauge: React.FC<{
             cy="40"
             r={radius}
             fill="none"
-            stroke="#2E2569"
+            stroke="#1E293B"
             strokeWidth="7"
           />
           <circle
@@ -139,9 +143,9 @@ const CircularGauge: React.FC<{
           {Math.round(clamped)}%
         </span>
       </div>
-      <span className="text-[11px] sm:text-xs text-[#B5AFDA] text-center">{label}</span>
+      <span className="text-[11px] sm:text-xs text-slate-300 text-center">{label}</span>
       {sublabel && (
-        <span className="text-[9.5px] sm:text-[10px] font-mono text-[#8D85BA] tabular-nums text-center truncate max-w-full">
+        <span className="text-[9.5px] sm:text-[10px] font-mono text-slate-400 tabular-nums text-center truncate max-w-full">
           {sublabel}
         </span>
       )}
@@ -157,8 +161,8 @@ const ThermometerGauge: React.FC<{ tempC: number; label: string }> = ({ tempC, l
     <div className="flex items-center gap-3">
       <svg width="36" height="72" viewBox="0 0 36 72" fill="none" aria-hidden="true">
         {/* Outer glass tube */}
-        <rect x="8" y="4" width="10" height="44" rx="5" fill="#130D3A" stroke="#3B317A" strokeWidth="1.5" />
-        <circle cx="13" cy="56" r="9" fill="#130D3A" stroke="#3B317A" strokeWidth="1.5" />
+        <rect x="8" y="4" width="10" height="44" rx="5" fill="#0A101F" stroke="#334155" strokeWidth="1.5" />
+        <circle cx="13" cy="56" r="9" fill="#0A101F" stroke="#334155" strokeWidth="1.5" />
         {/* Emerald / Teal liquid */}
         <circle cx="13" cy="56" r="6" fill="url(#thermo_grad)" />
         <rect
@@ -177,7 +181,7 @@ const ThermometerGauge: React.FC<{ tempC: number; label: string }> = ({ tempC, l
             y1={y}
             x2={idx % 2 === 0 ? '29' : '26'}
             y2={y}
-            stroke="#5D539C"
+            stroke="#64748B"
             strokeWidth="1.2"
           />
         ))}
@@ -192,7 +196,7 @@ const ThermometerGauge: React.FC<{ tempC: number; label: string }> = ({ tempC, l
         <span className="text-[22px] font-semibold font-mono text-white tabular-nums leading-tight">
           {tempC.toFixed(1)}°C
         </span>
-        <span className="text-xs text-[#B5AFDA] mt-1">{label}</span>
+        <span className="text-xs text-slate-300 mt-1">{label}</span>
       </div>
     </div>
   );
@@ -218,6 +222,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
   onClearAlarm,
   onAcknowledgeFiberAlert,
   onSaveSpeedTestResult,
+  onUpdateCustomer,
   onUpdateCustomerSpeedLink,
   onAuditOnu,
   onInspectLine,
@@ -243,6 +248,9 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
   const [showAllAlarmsModal, setShowAllAlarmsModal] = useState(false);
   const [uplinkProbe, setUplinkProbe] = useState<UplinkProbeState | null>(null);
   const [uplinkPinging, setUplinkPinging] = useState(false);
+  const [sectionFilter, setSectionFilter] = useState<
+    'all' | 'summary' | 'ports' | 'directory' | 'alarms'
+  >('all');
 
   const runOverviewUplinkPing = useCallback(async () => {
     setUplinkPinging(true);
@@ -339,7 +347,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
     const q = lineSearch.trim().toLowerCase();
     return onus.filter((o) => {
       if (linePonFilter !== 'All' && o.ponPortId !== linePonFilter) return false;
-      const tech = (o.ponTechnology || 'EPON').toUpperCase();
+      const tech = resolveOnuPonTechnology(o, systemInfo.model);
       if (lineTechFilter !== 'All' && tech !== lineTechFilter) return false;
       const linkedCust = customerByOnuId.get(o.id);
       if (lineStatusFilter === 'ActiveOnu' && !o.active) return false;
@@ -450,15 +458,15 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         const alarm = list.filter(
           (o) => o.hasAlarm || o.status === 'LOS' || o.status === 'Dying Gasp'
         ).length;
-        const xponCount = list.filter(
-          (o) => (o.ponTechnology || '').toUpperCase() === 'XPON'
-        ).length;
-        const eponCount = list.filter(
-          (o) => (o.ponTechnology || 'EPON').toUpperCase() === 'EPON'
-        ).length;
-        const gponCount = list.filter(
-          (o) => (o.ponTechnology || '').toUpperCase() === 'GPON'
-        ).length;
+        let xponCount = 0;
+        let eponCount = 0;
+        let gponCount = 0;
+        for (const o of list) {
+          const tech = resolveOnuPonTechnology(o, systemInfo.model);
+          if (tech === 'XPON') xponCount++;
+          else if (tech === 'GPON') gponCount++;
+          else eponCount++;
+        }
         return {
           ponId,
           total: list.length,
@@ -471,17 +479,21 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           gponCount,
         };
       }),
-    [onus]
+    [onus, systemInfo.model]
   );
 
-  const techCounts = useMemo(
-    () => ({
-      xpon: onus.filter((o) => (o.ponTechnology || '').toUpperCase() === 'XPON').length,
-      epon: onus.filter((o) => (o.ponTechnology || 'EPON').toUpperCase() === 'EPON').length,
-      gpon: onus.filter((o) => (o.ponTechnology || '').toUpperCase() === 'GPON').length,
-    }),
-    [onus]
-  );
+  const techCounts = useMemo(() => {
+    let xpon = 0;
+    let epon = 0;
+    let gpon = 0;
+    for (const o of onus) {
+      const tech = resolveOnuPonTechnology(o, systemInfo.model);
+      if (tech === 'XPON') xpon++;
+      else if (tech === 'GPON') gpon++;
+      else epon++;
+    }
+    return { xpon, epon, gpon };
+  }, [onus, systemInfo.model]);
 
   // 4x2 Grid (8 Tiles) of PON & Optical Uplink Port Status Tiles (Green -> Yellow -> Red)
   const portDensityTiles = useMemo(() => {
@@ -738,6 +750,170 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         </div>
       </div>
 
+      {/* Executive 4-Card Responsive Summary Widgets */}
+      {(() => {
+        const latestTraffic = trafficSeries[trafficSeries.length - 1];
+        const liveRx =
+          latestTraffic?.rxMbps ??
+          ports.filter((p) => p.group === 'PON').reduce((s, p) => s + p.rxMbps, 0);
+        const liveTx =
+          latestTraffic?.txMbps ??
+          ports.filter((p) => p.group === 'PON').reduce((s, p) => s + p.txMbps, 0);
+        const totalMbps = liveRx + liveTx;
+        const ponUp = ports.filter((p) => p.group === 'PON' && p.status === 'Up').length;
+        const ponTotal = ports.filter((p) => p.group === 'PON').length;
+        const unackAlarms =
+          alarms.filter((a) => !a.acknowledged).length +
+          fiberHealthAlerts.filter((a) => !a.acknowledged).length;
+
+        return (
+          <section
+            aria-label="Dashboard summary KPI widgets"
+            className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3"
+          >
+            <button
+              type="button"
+              onClick={() => (onOpenCustomers ? onOpenCustomers() : setSectionFilter('summary'))}
+              className="rounded-xl bg-[#0D1426] hover:bg-[#111B33] border border-slate-800 hover:border-emerald-500/45 p-4 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                <span>{lang === 'bn' ? 'সদস্য ও লাইন' : 'Active Subscribers'}</span>
+                <Users className="w-4 h-4 text-emerald-400 shrink-0" />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2 tabular-nums">
+                <span className="text-2xl font-bold font-mono text-white">
+                  {activeLinesCount}
+                  <span className="text-xs font-normal text-slate-400">/{totalCustomers}</span>
+                </span>
+                <span className="text-xs font-mono font-semibold text-emerald-400">
+                  {activeLinesPct.toFixed(0)}% Online
+                </span>
+              </div>
+              <div className="mt-1.5 text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                Billing Active {activeBillingCustomersCount} · Due {dueLinesCount}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigateToOnus('All')}
+              className="rounded-xl bg-[#0D1426] hover:bg-[#111B33] border border-slate-800 hover:border-sky-500/45 p-4 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                <span>{lang === 'bn' ? 'অনু ও PON পোর্ট' : 'OLT & ONU Fleet'}</span>
+                <Wifi className="w-4 h-4 text-sky-400 shrink-0" />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2 tabular-nums">
+                <span className="text-2xl font-bold font-mono text-white">
+                  {onlineCount}
+                  <span className="text-xs font-normal text-slate-400">/{registeredCount}</span>
+                </span>
+                <span className="text-xs font-mono font-semibold text-sky-300">
+                  PON {ponUp}/{ponTotal} Up
+                </span>
+              </div>
+              <div className="mt-1.5 text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                {onlinePct.toFixed(1)}% Online · Offline {offlineCount}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onOpenBandwidthTab ? onOpenBandwidthTab() : setSectionFilter('ports')
+              }
+              className="rounded-xl bg-[#0D1426] hover:bg-[#111B33] border border-slate-800 hover:border-cyan-500/45 p-4 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                <span>{lang === 'bn' ? 'মোট ব্যান্ডউইথ' : 'Live Throughput'}</span>
+                <Gauge className="w-4 h-4 text-cyan-400 shrink-0" />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2 tabular-nums">
+                <span className="text-2xl font-bold font-mono text-white">
+                  {totalMbps.toFixed(0)}
+                  <span className="text-xs font-normal text-slate-400"> Mbps</span>
+                </span>
+                <span className="text-xs font-mono text-cyan-300">
+                  {uplinkProbe?.reachable ? `${uplinkProbe.latencyMs}ms Ping` : 'Uplink'}
+                </span>
+              </div>
+              <div className="mt-1.5 text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                ↓Rx {liveRx.toFixed(1)}M · ↑Tx {liveTx.toFixed(1)}M
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSectionFilter('alarms')}
+              className="rounded-xl bg-[#0D1426] hover:bg-[#111B33] border border-slate-800 hover:border-amber-500/45 p-4 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                <span>{lang === 'bn' ? 'অ্যালার্ম ও চ্যাসিস' : 'Health & Alarms'}</span>
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 ${
+                    unackAlarms > 0 ? 'text-amber-400' : 'text-emerald-400'
+                  }`}
+                />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2 tabular-nums">
+                <span
+                  className={`text-2xl font-bold font-mono ${
+                    unackAlarms > 0 ? 'text-amber-300' : 'text-emerald-300'
+                  }`}
+                >
+                  {unackAlarms}
+                  <span className="text-xs font-normal text-slate-400">
+                    {' '}
+                    {lang === 'bn' ? 'অ্যালার্ম' : 'Active'}
+                  </span>
+                </span>
+                <span className="text-xs font-mono text-slate-300">
+                  {systemInfo.temperatureC.toFixed(1)}°C
+                </span>
+              </div>
+              <div className="mt-1.5 text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                CPU {Math.round(systemInfo.cpuPercent)}% · Mem {Math.round(systemInfo.memoryPercent)}%
+              </div>
+            </button>
+          </section>
+        );
+      })()}
+
+      {/* Responsive Dashboard Section Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#0D1426] border border-slate-800 px-3 py-2 text-xs">
+        <div className="flex items-center gap-2 text-slate-300 font-medium shrink-0">
+          <LayoutGrid className="w-3.5 h-3.5 text-sky-400" />
+          <span>{lang === 'bn' ? 'ড্যাশবোর্ড সেকশন:' : 'Dashboard View:'}</span>
+        </div>
+        <div className="flex items-center gap-1.5 overflow-x-auto max-w-full py-0.5">
+          {(
+            [
+              { id: 'all', en: 'All Widgets', bn: 'সব উইজেট' },
+              { id: 'summary', en: 'Subscribers & OLT', bn: 'সদস্য ও OLT' },
+              { id: 'ports', en: 'PON & Uplinks', bn: 'PON ও আপলিংক' },
+              { id: 'directory', en: 'ONU Directory', bn: 'ONU তালিকা' },
+              { id: 'alarms', en: 'Telemetry & Alarms', bn: 'টেলিমেট্রি ও অ্যালার্ম' },
+            ] as const
+          ).map((tab) => {
+            const active = sectionFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSectionFilter(tab.id)}
+                className={`min-h-[34px] px-3 py-1 rounded-lg font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                  active
+                    ? 'bg-sky-500 text-slate-950 font-bold'
+                    : 'bg-[#0F172A] hover:bg-slate-800 border border-slate-800 text-slate-300'
+                }`}
+              >
+                {lang === 'bn' ? tab.bn : tab.en}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Unified Customer + OLT Quick Search (Instant Customer + OLT Info Card) */}
       <CustomerOltSearchPanel
         systemInfo={systemInfo}
@@ -748,15 +924,18 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         onInspectLine={onInspectLine}
         onOpenFiberAudit={onAuditOnu}
         onOpenCustomersTab={onOpenCustomers}
+        onUpdateCustomer={onUpdateCustomer}
         onSaveSpeedTestResult={onSaveSpeedTestResult}
         onUpdateCustomerSpeedLink={onUpdateCustomerSpeedLink}
         compactByDefault
+        readOnly={readOnly}
       />
 
       {/* সদস্য INFORMATION ও OLT INFORMATION (Active Lines & Active ONUs Summary) */}
+      {(sectionFilter === 'all' || sectionFilter === 'summary') && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Left: সদস্য INFORMATION (Customer & Active Lines) */}
-        <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 flex flex-col justify-between gap-3.5">
+        <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 sm:p-5 flex flex-col justify-between gap-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
@@ -766,7 +945,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 <h2 className="text-sm font-semibold text-white">
                   সদস্য INFORMATION (Active Lines)
                 </h2>
-                <p className="text-[11px] text-[#9E97C8]">
+                <p className="text-[11px] text-slate-400">
                   কতগুলো গ্রাহক লাইন এক্টিভ, বকেয়া ও ONU-তে লিংকড আছে
                 </p>
               </div>
@@ -799,7 +978,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               <div className="text-xl font-bold font-mono text-emerald-300 tabular-nums mt-1">
                 {activeLinesCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#B5AFDA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-300 mt-0.5">
                 {activeLinesPct.toFixed(0)}% · ONU Up {activeOnlineLinesCount}
               </div>
             </button>
@@ -819,7 +998,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
                 {activeBillingCustomersCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#B5AFDA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-300 mt-0.5">
                 বকেয়া (Due) {dueLinesCount}
               </div>
             </button>
@@ -836,7 +1015,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               <div className="text-xl font-bold font-mono text-rose-400 tabular-nums mt-1">
                 {closedLinesCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#B5AFDA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-300 mt-0.5">
                 Disabled {suspendedLinesCount}
               </div>
             </button>
@@ -844,13 +1023,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <button
               type="button"
               onClick={() => onOpenCustomers?.()}
-              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-indigo-400/50 transition-colors cursor-pointer"
+              className="rounded-lg bg-[#0A101F] border border-slate-800 p-3 text-left hover:border-indigo-400/50 transition-colors cursor-pointer"
             >
-              <div className="text-[11px] text-[#9E97C8]">মোট সদস্য</div>
+              <div className="text-[11px] text-slate-400">মোট সদস্য</div>
               <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
                 {totalCustomers}
               </div>
-              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-400 mt-0.5">
                 ONU লিংকড: {linkedCustomersCount}
               </div>
             </button>
@@ -862,13 +1041,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineStatusFilter('OnlineOnu');
                 setLinePage(1);
               }}
-              className="rounded-lg bg-[#110C2E] border border-emerald-500/30 p-3 text-left hover:border-emerald-400/60 transition-colors cursor-pointer"
+              className="rounded-lg bg-[#0A101F] border border-emerald-500/30 p-3 text-left hover:border-emerald-400/60 transition-colors cursor-pointer"
             >
               <div className="text-[11px] text-emerald-200">Online অনু</div>
               <div className="text-xl font-bold font-mono text-emerald-400 tabular-nums mt-1">
                 {onlineCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-400 mt-0.5">
                 {onlinePct.toFixed(1)}% Online
               </div>
             </button>
@@ -879,13 +1058,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineStatusFilter('ActiveOnu');
                 setLinePage(1);
               }}
-              className="rounded-lg bg-[#110C2E] border border-indigo-400/35 p-3 text-left hover:border-indigo-400/65 transition-colors cursor-pointer"
+              className="rounded-lg bg-[#0A101F] border border-indigo-400/35 p-3 text-left hover:border-indigo-400/65 transition-colors cursor-pointer"
             >
               <div className="text-[11px] text-indigo-200">Active অনু</div>
               <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
                 {activeCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-400 mt-0.5">
                 {activePct.toFixed(1)}% Active
               </div>
             </button>
@@ -896,13 +1075,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineStatusFilter('OfflineOnu');
                 setLinePage(1);
               }}
-              className="rounded-lg bg-[#110C2E] border border-rose-500/30 p-3 text-left hover:border-rose-400/60 transition-colors cursor-pointer"
+              className="rounded-lg bg-[#0A101F] border border-rose-500/30 p-3 text-left hover:border-rose-400/60 transition-colors cursor-pointer"
             >
               <div className="text-[11px] text-rose-200">Off-line অনু</div>
               <div className="text-xl font-bold font-mono text-rose-400 tabular-nums mt-1">
                 {offlineCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-400 mt-0.5">
                 Alarm {alarmCount}
               </div>
             </button>
@@ -910,21 +1089,21 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <button
               type="button"
               onClick={() => onNavigateToOnus('All')}
-              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-cyan-400/50 transition-colors cursor-pointer"
+              className="rounded-lg bg-[#0A101F] border border-slate-800 p-3 text-left hover:border-cyan-400/50 transition-colors cursor-pointer"
             >
-              <div className="text-[11px] text-[#9E97C8]">মোট অনু (OLT)</div>
+              <div className="text-[11px] text-slate-400">মোট অনু (OLT)</div>
               <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
                 {registeredCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
-                XPON {techCounts.xpon} · EPON {techCounts.epon}
+              <div className="text-[10.5px] font-mono text-slate-400 mt-0.5 tabular-nums">
+                EPON {techCounts.epon} · GPON {techCounts.gpon} · XPON {techCounts.xpon}
               </div>
             </button>
           </div>
 
           {totalCustomers === 0 ? (
-            <div className="rounded-lg bg-[#110C2E] border border-dashed border-[#3B317A] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-[#B5AFDA]">
+            <div className="rounded-lg bg-[#0A101F] border border-dashed border-slate-700/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-slate-300">
                 এখনো কোনো সদস্য যুক্ত করা হয়নি। Excel সিট বা Live Billing থেকে আনুন।
               </span>
               <div className="flex flex-wrap items-center gap-2">
@@ -989,7 +1168,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   </div>
                 )}
 
-              <div className="flex items-center justify-between text-[11px] text-[#9E97C8]">
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
                 <span>সদস্যদের লাইভ অবস্থা (Online ও Offline)</span>
                 <span className="font-mono">
                   <span className="text-emerald-300">{activeLinesCount} Online</span> ·{' '}
@@ -1010,11 +1189,11 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                           if (onu && onInspectLine) onInspectLine(onu);
                           else onOpenCustomers?.();
                         }}
-                        className="flex items-center justify-between gap-2 rounded-lg bg-[#110C2E] border border-[#2A2260] hover:border-cyan-400/50 px-2.5 py-1.5 text-left text-xs cursor-pointer"
+                        className="flex items-center justify-between gap-2 rounded-lg bg-[#0A101F] border border-slate-800 hover:border-cyan-400/50 px-2.5 py-1.5 text-left text-xs cursor-pointer"
                       >
                         <div className="min-w-0">
                           <div className="font-medium text-white truncate">{cust.fullName}</div>
-                          <div className="text-[10.5px] font-mono text-[#9E97C8] truncate">
+                          <div className="text-[10.5px] font-mono text-slate-400 truncate">
                             {cust.customerCode} · {cust.packageName}
                           </div>
                         </div>
@@ -1045,7 +1224,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         </div>
 
         {/* Right: OLT INFORMATION (Active ONUs & PON Ports) */}
-        <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 flex flex-col justify-between gap-3.5">
+        <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 sm:p-5 flex flex-col justify-between gap-3.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-lg bg-indigo-500/20 border border-indigo-400/35 flex items-center justify-center shrink-0">
@@ -1055,7 +1234,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 <h2 className="text-sm font-semibold text-white">
                   OLT INFORMATION (Active ONUs & PON)
                 </h2>
-                <p className="text-[11px] text-[#9E97C8]">
+                <p className="text-[11px] text-slate-400">
                   কতগুলো অনু Active, Online, Offline ও কোন PON-এ কয়টি চালু আছে
                 </p>
               </div>
@@ -1085,7 +1264,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               <div className="text-xl font-bold font-mono text-cyan-300 tabular-nums mt-1">
                 {activeCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#B5AFDA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-300 mt-0.5">
                 {activePct.toFixed(1)}% Active
               </div>
             </button>
@@ -1096,13 +1275,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineStatusFilter('OnlineOnu');
                 setLinePage(1);
               }}
-              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-emerald-400/50 transition-colors cursor-pointer"
+              className="rounded-lg bg-[#0A101F] border border-slate-800 p-3 text-left hover:border-emerald-400/50 transition-colors cursor-pointer"
             >
-              <div className="text-[11px] text-[#9E97C8]">Online অনু</div>
+              <div className="text-[11px] text-slate-400">Online অনু</div>
               <div className="text-xl font-bold font-mono text-emerald-400 tabular-nums mt-1">
                 {onlineCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-400 mt-0.5">
                 {onlinePct.toFixed(1)}% Online
               </div>
             </button>
@@ -1110,13 +1289,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <button
               type="button"
               onClick={() => onNavigateToOnus('All')}
-              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-indigo-400/50 transition-colors cursor-pointer"
+              className="rounded-lg bg-[#0A101F] border border-slate-800 p-3 text-left hover:border-indigo-400/50 transition-colors cursor-pointer"
             >
-              <div className="text-[11px] text-[#9E97C8]">নিবন্ধিত অনু</div>
+              <div className="text-[11px] text-slate-400">নিবন্ধিত অনু</div>
               <div className="text-xl font-bold font-mono text-white tabular-nums mt-1">
                 {registeredCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-400 mt-0.5">
                 Registered Total
               </div>
             </button>
@@ -1127,16 +1306,16 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineStatusFilter('OfflineOnu');
                 setLinePage(1);
               }}
-              className="rounded-lg bg-[#110C2E] border border-[#2C2468] p-3 text-left hover:border-rose-400/50 transition-colors cursor-pointer"
+              className="rounded-lg bg-[#0A101F] border border-slate-800 p-3 text-left hover:border-rose-400/50 transition-colors cursor-pointer"
             >
-              <div className="flex items-center justify-between text-[11px] text-[#9E97C8]">
+              <div className="flex items-center justify-between text-[11px] text-slate-400">
                 <span>Offline / Alarm</span>
                 {alarmCount > 0 && <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />}
               </div>
               <div className="text-xl font-bold font-mono text-rose-400 tabular-nums mt-1">
                 {offlineCount}
               </div>
-              <div className="text-[10.5px] font-mono text-[#8D85BA] mt-0.5">
+              <div className="text-[10.5px] font-mono text-slate-400 mt-0.5">
                 Alarm {alarmCount} ({alarmPct.toFixed(1)}%)
               </div>
             </button>
@@ -1159,7 +1338,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   className={`rounded-lg border px-2.5 py-2 text-left transition-colors cursor-pointer ${
                     linePonFilter === pon.ponId
                       ? 'bg-cyan-500/15 border-cyan-400'
-                      : 'bg-[#110C2E] border-[#28205C] hover:border-indigo-400/50'
+                      : 'bg-[#0A101F] border-slate-800 hover:border-indigo-400/50'
                   }`}
                 >
                   <div className="flex items-center justify-between text-[11px] font-mono">
@@ -1168,19 +1347,17 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       Act {pon.active}/{pon.total}
                     </span>
                   </div>
-                  <div className="text-[10px] font-mono text-[#9E97C8] mt-0.5 tabular-nums">
+                  <div className="text-[10px] font-mono text-slate-400 mt-0.5 tabular-nums">
                     On: <span className="text-emerald-300 font-semibold">{pon.online}</span> · Off:{' '}
                     <span className="text-rose-400 font-semibold">{pon.offline}</span>
                     {pon.alarm > 0 && <span className="text-amber-300"> · !{pon.alarm}</span>}
                   </div>
-                  <div className="text-[9.5px] font-mono text-[#B5AFDA] mt-0.5 tabular-nums">
-                    <span className="text-cyan-300">XPON: {pon.xponCount}</span> ·{' '}
-                    <span className="text-emerald-300">EPON: {pon.eponCount}</span>
-                    {pon.gponCount > 0 && (
-                      <span className="text-violet-300"> · GPON: {pon.gponCount}</span>
-                    )}
+                  <div className="text-[9.5px] font-mono text-slate-300 mt-0.5 tabular-nums">
+                    <span className="text-emerald-300">EPON: {pon.eponCount}</span> ·{' '}
+                    <span className="text-cyan-300">GPON: {pon.gponCount}</span> ·{' '}
+                    <span className="text-violet-300">XPON: {pon.xponCount}</span>
                   </div>
-                  <div className="text-[9.5px] font-mono text-cyan-200 mt-1 pt-1 border-t border-[#20194A] tabular-nums truncate">
+                  <div className="text-[9.5px] font-mono text-cyan-200 mt-1 pt-1 border-t border-slate-800 tabular-nums truncate">
                     {rm && rm.isUp && rm.sfpTxDbm !== null ? (
                       <>
                         Tx {rm.sfpTxDbm > 0 ? '+' : ''}
@@ -1191,7 +1368,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                         dBm{rm.txIsEstimated ? ' (Est)' : ''}
                       </>
                     ) : (
-                      <span className="text-[#8D85BA]">Tx / রোড: --</span>
+                      <span className="text-slate-400">Tx / রোড: --</span>
                     )}
                   </div>
                 </button>
@@ -1200,15 +1377,17 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           </div>
         </div>
       </div>
+      )}
 
       {/* 4x2 Grid of PON & Uplink Port Status Tiles (Green -> Yellow -> Red vs Custom Thresholds) */}
-      <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
+      {(sectionFilter === 'all' || sectionFilter === 'ports') && (
+      <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-white">
               PON & Uplink Port Traffic Density Grid (4×2 Status Tiles)
             </h2>
-            <p className="text-[11px] text-[#9E97C8] mt-0.5">
+            <p className="text-[11px] text-slate-400 mt-0.5">
               লাইভ ট্রাফিক ঘনত্ব বনাম কাস্টম থ্রেশহোল্ড লিমিট অনুযায়ী রঙ পরিবর্তন: Green (&lt;70%) → Yellow (70–99%) → Red (≥100% / Alert)
             </p>
           </div>
@@ -1226,7 +1405,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               <button
                 type="button"
                 onClick={onOpenThresholdSettings}
-                className="px-2.5 py-1 rounded-md bg-[#251E5D] hover:bg-[#31287A] text-cyan-200 border border-[#3E3394] cursor-pointer"
+                className="px-2.5 py-1 rounded-md bg-[#0F172A] hover:bg-slate-800 text-cyan-200 border border-slate-700/80 cursor-pointer"
               >
                 Thresholds
               </button>
@@ -1238,10 +1417,10 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           {portDensityTiles.map((tile) => {
             const tileTheme =
               tile.zone === 'red'
-                ? 'bg-gradient-to-br from-rose-500/20 to-[#140B29] border-rose-500/60 hover:border-rose-400'
+                ? 'bg-gradient-to-br from-rose-500/15 to-[#0A101F] border-rose-500/60 hover:border-rose-400'
                 : tile.zone === 'yellow'
-                ? 'bg-gradient-to-br from-amber-500/18 to-[#171235] border-amber-400/55 hover:border-amber-300'
-                : 'bg-gradient-to-br from-emerald-500/15 to-[#110C2E] border-emerald-500/45 hover:border-emerald-400';
+                ? 'bg-gradient-to-br from-amber-500/15 to-[#0A101F] border-amber-400/55 hover:border-amber-300'
+                : 'bg-gradient-to-br from-emerald-500/12 to-[#0A101F] border-emerald-500/45 hover:border-emerald-400';
             const barTheme =
               tile.zone === 'red'
                 ? 'bg-rose-500'
@@ -1275,19 +1454,19 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   <span className="text-white font-semibold">
                     {tile.liveMbps.toFixed(0)} Mbps
                   </span>
-                  <span className="text-[#9E97C8] text-[10px]">
+                  <span className="text-slate-400 text-[10px]">
                     / {tile.effThreshold}M
                   </span>
                 </div>
 
-                <div className="mt-2 h-1.5 w-full rounded-full bg-[#0D0924] overflow-hidden">
+                <div className="mt-2 h-1.5 w-full rounded-full bg-[#0F172A] overflow-hidden">
                   <div
                     className={`h-full rounded-full transition-all duration-500 ${barTheme}`}
                     style={{ width: `${Math.min(100, Math.max(4, tile.utilPct))}%` }}
                   />
                 </div>
 
-                <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-[#B5AFDA] tabular-nums gap-1.5">
+                <div className="mt-2 flex items-center justify-between text-[10px] font-mono text-slate-300 tabular-nums gap-1.5">
                   <span className="truncate">
                     {tile.isPon
                       ? `ONUs: ${tile.onlineOnus}/${tile.onuCount}`
@@ -1324,7 +1503,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                     )}
                   </span>
                 </div>
-                <div className="mt-1 flex items-center justify-between text-[9.5px] font-mono text-[#9E97C8] tabular-nums">
+                <div className="mt-1 flex items-center justify-between text-[9.5px] font-mono text-slate-400 tabular-nums">
                   <span>
                     Ping:{' '}
                     {tile.roadMetrics.pingMs !== null
@@ -1342,10 +1521,11 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           })}
         </div>
       </div>
+      )}
 
       {/* OLT PON1-PON4 Output Power & রোডে বের হওয়া পাওয়ার (Dedicated Per-PON Optical Telemetry) */}
-      {ponRoadPowerTiles.length > 0 && (
-        <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
+      {(sectionFilter === 'all' || sectionFilter === 'ports') && ponRoadPowerTiles.length > 0 && (
+        <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 sm:p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Zap className="w-4 h-4 text-cyan-400" />
@@ -1353,7 +1533,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 <h2 className="text-sm font-semibold text-white">
                   OLT PON Output Power &amp; রোডে বের হওয়া পাওয়ার (PON1–PON4)
                 </h2>
-                <p className="text-[11px] text-[#9E97C8]">
+                <p className="text-[11px] text-slate-400">
                   OLT থেকে প্রতিটি PON পোর্টে কত অপটিক্যাল পাওয়ার বের হয়েছে (SFP Tx dBm/mW), ODF লস বাদে রোডে আউটপুট, ১ম TJ পাওয়ার, রিসিভ, দৈর্ঘ্য ও Ping
                 </p>
               </div>
@@ -1363,7 +1543,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={onOpenBandwidthTab}
-                  className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#110C2E] hover:bg-[#1E164E] text-[#D7D2F5] border border-[#342B75] cursor-pointer"
+                  className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#0A101F] hover:bg-slate-800 text-slate-200 border border-slate-700/80 cursor-pointer"
                 >
                   PON Heat Map →
                 </button>
@@ -1391,8 +1571,8 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   onClick={() => onSelectPort?.(tile.port.id)}
                   className={`rounded-xl border p-3 text-left transition-colors cursor-pointer space-y-2.5 ${
                     isUp
-                      ? 'bg-[#110C2E] border-emerald-500/40 hover:border-cyan-400/60'
-                      : 'bg-[#110C2E] border-[#2C2468] hover:border-[#4B3EA5]'
+                      ? 'bg-[#0A101F] border-emerald-500/40 hover:border-cyan-400/60'
+                      : 'bg-[#0A101F] border-slate-800 hover:border-slate-600'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -1400,7 +1580,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       <div className="font-mono text-xs font-bold text-white truncate">
                         {tile.port.label} · {tile.port.slotPort}
                       </div>
-                      <div className="text-[10.5px] font-mono text-[#9E97C8] tabular-nums">
+                      <div className="text-[10.5px] font-mono text-slate-400 tabular-nums">
                         ONUs: {tile.onlineOnus}/{tile.onuCount} Online
                         {rm.txIsEstimated ? ' · Optical Budget Est.' : ''}
                       </div>
@@ -1415,20 +1595,20 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   </div>
 
                   {/* Primary Power Pair: OLT SFP Tx -> রোডে বের হয়েছে */}
-                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[#221A4E] font-mono tabular-nums">
-                    <div className="rounded-lg bg-[#0B0720] border border-[#221A4E] px-2.5 py-1.5">
-                      <div className="text-[9.5px] text-[#9E97C8]">SFP Tx (OLT আউট)</div>
+                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800 font-mono tabular-nums">
+                    <div className="rounded-lg bg-[#0F172A] border border-slate-800 px-2.5 py-1.5">
+                      <div className="text-[9.5px] text-slate-400">SFP Tx (OLT আউট)</div>
                       <div className="text-sm font-bold text-white mt-0.5">
                         {isUp && rm.sfpTxDbm !== null
                           ? `${rm.sfpTxDbm > 0 ? '+' : ''}${rm.sfpTxDbm.toFixed(2)} dBm`
                           : '--'}
                       </div>
-                      <div className="text-[9.5px] text-[#8D85BA]">
+                      <div className="text-[9.5px] text-slate-400">
                         {isUp && rm.sfpTxMw !== null ? `${rm.sfpTxMw.toFixed(2)} mW` : 'No Laser'}
                       </div>
                     </div>
 
-                    <div className="rounded-lg bg-[#0B0720] border border-cyan-500/35 px-2.5 py-1.5">
+                    <div className="rounded-lg bg-[#0F172A] border border-cyan-500/35 px-2.5 py-1.5">
                       <div className="text-[9.5px] text-cyan-200">রোডে বের হয়েছে</div>
                       <div className="text-sm font-bold text-cyan-300 mt-0.5">
                         {isUp && rm.roadExitDbm !== null
@@ -1443,7 +1623,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-[#221A4E] text-[10.5px] font-mono tabular-nums">
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-slate-800 text-[10.5px] font-mono tabular-nums">
                     <span className="text-slate-200">
                       ১ম TJ:{' '}
                       {isUp && rm.roadFirstTjDbm !== null
@@ -1453,7 +1633,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                     <span className="text-emerald-300 text-right">
                       OLT Rx: {rm.oltRxDbm !== null ? `${rm.oltRxDbm.toFixed(1)}dBm` : '--'}
                     </span>
-                    <span className="text-[#B5AFDA]">
+                    <span className="text-slate-300">
                       ONU গড়/Min:{' '}
                       {rm.onuAvgRxDbm !== null ? `${rm.onuAvgRxDbm.toFixed(1)}` : '--'}/
                       {rm.onuWorstRxDbm !== null ? `${rm.onuWorstRxDbm.toFixed(1)}` : '--'}
@@ -1485,8 +1665,8 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
       )}
 
       {/* OLT Uplinks Complete Information Strip (Length, Power, Bandwidth Down/Up, Ping, TG to TG) */}
-      {uplinkSummaries.length > 0 && (
-        <div className="rounded-xl bg-[#181242] border border-cyan-500/35 p-4 sm:p-5 space-y-3">
+      {(sectionFilter === 'all' || sectionFilter === 'ports') && uplinkSummaries.length > 0 && (
+        <div className="rounded-xl bg-[#0D1426] border border-cyan-500/35 p-4 sm:p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Network className="w-4 h-4 text-cyan-400" />
@@ -1494,7 +1674,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 <h2 className="text-sm font-semibold text-white">
                   OLT Uplinks Information (Length · Power · Bandwidth DL/UL · Ping · TG to TG)
                 </h2>
-                <p className="text-[11px] text-[#9E97C8]">
+                <p className="text-[11px] text-slate-400">
                   আপলিংক পোর্টের কেবল দৈর্ঘ্য, অপটিক্যাল পাওয়ার (Tx/Rx dBm), Download/Upload স্পিড, Ping এবং TG-to-TG স্প্যান অবস্থা
                 </p>
               </div>
@@ -1514,7 +1694,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 type="button"
                 onClick={runOverviewUplinkPing}
                 disabled={uplinkPinging}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#110C2E] hover:bg-[#1E164E] text-cyan-200 border border-[#342B75] cursor-pointer disabled:opacity-60"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#0A101F] hover:bg-slate-800 text-cyan-200 border border-slate-700/80 cursor-pointer disabled:opacity-60"
               >
                 <RefreshCw className={`w-3 h-3 ${uplinkPinging ? 'animate-spin' : ''}`} />
                 <span>Ping Uplinks</span>
@@ -1541,8 +1721,8 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   onClick={() => onSelectPort?.(u.port.id)}
                   className={`rounded-xl border p-3 text-left transition-colors cursor-pointer space-y-2 ${
                     u.isUp
-                      ? 'bg-[#110C2E] border-emerald-500/40 hover:border-cyan-400/60'
-                      : 'bg-[#110C2E] border-[#2C2468] hover:border-[#4B3EA5]'
+                      ? 'bg-[#0A101F] border-emerald-500/40 hover:border-cyan-400/60'
+                      : 'bg-[#0A101F] border-slate-800 hover:border-slate-600'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -1550,7 +1730,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       <div className="font-mono text-xs font-bold text-white truncate">
                         {u.port.label} · {u.port.slotPort}
                       </div>
-                      <div className="text-[10.5px] text-[#9E97C8] truncate">{u.peerName}</div>
+                      <div className="text-[10.5px] text-slate-400 truncate">{u.peerName}</div>
                     </div>
                     <span
                       className={`text-[10.5px] font-mono font-semibold shrink-0 ${
@@ -1561,7 +1741,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-[#221A4E] text-[10.5px] font-mono tabular-nums">
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-1.5 border-t border-slate-800 text-[10.5px] font-mono tabular-nums">
                     <span className="text-emerald-300">↓DL {u.downloadMbps.toFixed(1)}M</span>
                     <span className="text-amber-300 text-right">↑UL {u.uploadMbps.toFixed(1)}M</span>
                     <span className="text-slate-200 truncate">
@@ -1602,7 +1782,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                         : 'Standby'}
                     </span>
                   </div>
-                  <div className="text-[10px] text-[#9E97C8] truncate" title={u.tgPathSummary}>
+                  <div className="text-[10px] text-slate-400 truncate" title={u.tgPathSummary}>
                     {u.tgPathSummary}
                   </div>
                 </button>
@@ -1612,7 +1792,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
       )}
 
       {/* Auto-Synced Billing Web Portal Dashboard Cards */}
-      {(billingSummary || !isDemoDataset) && (
+      {(sectionFilter === 'all' || sectionFilter === 'summary') && (billingSummary || !isDemoDataset) && (
         <BillingPortalSummaryCards
           summary={billingSummary}
           customers={customers}
@@ -1634,31 +1814,32 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
       )}
 
       {/* Upper 3-Column Telemetry Grid */}
+      {(sectionFilter === 'all' || sectionFilter === 'alarms') && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
         {/* Left Column: Power/FAN + CPU/Memory/Temperature */}
         <div className="lg:col-span-4 flex flex-col gap-4">
           {/* Power & FAN Panel */}
-          <div className="rounded-xl bg-[#181242] border border-[#2C2366] px-3.5 py-4 sm:px-5 sm:py-5 grid grid-cols-2 gap-3">
+          <div className="rounded-xl bg-[#0D1426] border border-slate-800 px-3.5 py-4 sm:px-5 sm:py-5 grid grid-cols-2 gap-3">
             {/* Power */}
-            <div className="flex flex-col items-center pr-2 sm:pr-3 border-r border-[#2E2569]">
+            <div className="flex flex-col items-center pr-2 sm:pr-3 border-r border-slate-800">
               <div className="flex flex-col sm:flex-row items-center gap-2 sm:gap-3.5 text-center sm:text-left">
                 <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-amber-500/15 border border-amber-400/30 flex items-center justify-center shrink-0">
                   <Zap className="w-5 h-5 sm:w-6 sm:h-6 text-amber-400" />
                 </div>
                 <div className="text-xs space-y-1">
-                  <div className="text-[#9E97C8]">
+                  <div className="text-slate-400">
                     {lang === 'en' ? 'Count:' : 'সংখ্যা:'}{' '}
                     <span className="font-mono font-semibold text-cyan-300 tabular-nums">
                       {systemInfo.powerCount} pcs
                     </span>
                   </div>
-                  <div className="text-[#9E97C8]">
+                  <div className="text-slate-400">
                     {lang === 'en' ? 'State:' : 'অবস্থা:'}{' '}
                     <span className="font-medium text-white">{systemInfo.powerState}</span>
                   </div>
                 </div>
               </div>
-              <span className="text-xs text-[#B5AFDA] mt-2.5">
+              <span className="text-xs text-slate-300 mt-2.5">
                 {lang === 'en' ? 'Power' : 'পাওয়ার'}
               </span>
             </div>
@@ -1670,26 +1851,26 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   <Fan className="w-5 h-5 sm:w-6 sm:h-6 text-cyan-400 animate-spin" style={{ animationDuration: '5s' }} />
                 </div>
                 <div className="text-xs space-y-1">
-                  <div className="text-[#9E97C8]">
+                  <div className="text-slate-400">
                     {lang === 'en' ? 'Count:' : 'সংখ্যা:'}{' '}
                     <span className="font-mono font-semibold text-cyan-300 tabular-nums">
                       {systemInfo.fanCount} pcs
                     </span>
                   </div>
-                  <div className="text-[#9E97C8]">
+                  <div className="text-slate-400">
                     {lang === 'en' ? 'State:' : 'অবস্থা:'}{' '}
                     <span className="font-medium text-white">{systemInfo.fanState}</span>
                   </div>
                 </div>
               </div>
-              <span className="text-xs text-[#B5AFDA] mt-2.5">
+              <span className="text-xs text-slate-300 mt-2.5">
                 {lang === 'en' ? 'FAN' : 'ফ্যান'}
               </span>
             </div>
           </div>
 
           {/* CPU, Memory & Temperature Panel */}
-          <div className="flex-1 rounded-xl bg-[#181242] border border-[#2C2366] px-3 py-4 sm:px-5 sm:py-5 grid grid-cols-3 sm:flex items-center justify-around gap-2 sm:gap-3">
+          <div className="flex-1 rounded-xl bg-[#0D1426] border border-slate-800 px-3 py-4 sm:px-5 sm:py-5 grid grid-cols-3 sm:flex items-center justify-around gap-2 sm:gap-3">
             <CircularGauge
               percent={systemInfo.cpuPercent}
               label="CPU"
@@ -1711,7 +1892,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         </div>
 
         {/* Center Column: Overview of ONU */}
-        <div className="lg:col-span-4 rounded-xl bg-[#181242] border border-[#2C2366] p-5 flex flex-col justify-between">
+        <div className="lg:col-span-4 rounded-xl bg-[#0D1426] border border-slate-800 p-5 flex flex-col justify-between">
           <div className="flex items-center justify-between mb-2">
             <h2 className="text-[14.5px] font-semibold text-white">
               {lang === 'en' ? 'Overview of ONU' : 'ওএনইউ সারসংক্ষেপ'}
@@ -1719,7 +1900,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <button
               type="button"
               onClick={() => onNavigateToOnus('All')}
-              className="text-xs text-[#9E97C8] hover:text-white transition-colors cursor-pointer"
+              className="text-xs text-slate-400 hover:text-white transition-colors cursor-pointer"
             >
               {lang === 'en' ? 'Manage →' : 'তালিকা →'}
             </button>
@@ -1739,7 +1920,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                         cy="68"
                         r={ring.r}
                         fill="none"
-                        stroke="#2A215E"
+                        stroke="#1E293B"
                         strokeWidth="7"
                       />
                       <circle
@@ -1772,11 +1953,11 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 onClick={() => onNavigateToOnus('All')}
                 className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-pointer"
               >
-                <span className="flex items-center gap-2 text-[#C4BEE8]">
+                <span className="flex items-center gap-2 text-slate-300">
                   <Radio className="w-3.5 h-3.5 text-indigo-300" />
                   <span>{lang === 'en' ? 'Registered' : 'নিবন্ধিত'}</span>
                 </span>
-                <span className="font-mono text-[#9E97C8]">-</span>
+                <span className="font-mono text-slate-400">-</span>
                 <span className="font-mono font-semibold text-white tabular-nums">
                   {registeredCount}
                 </span>
@@ -1785,7 +1966,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => onNavigateToOnus('Online')}
-                className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md border border-[#5B52A3] bg-[#211A59]/70 hover:bg-[#2A226E] transition-colors cursor-pointer"
+                className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md border border-sky-500/45 bg-sky-500/15 hover:bg-sky-500/20 transition-colors cursor-pointer"
               >
                 <span className="flex items-center gap-2 text-white">
                   <span className="w-1.5 h-3.5 rounded-xs bg-emerald-400" />
@@ -1804,11 +1985,11 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 onClick={() => onNavigateToOnus('Online')}
                 className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-pointer"
               >
-                <span className="flex items-center gap-2 text-[#C4BEE8]">
+                <span className="flex items-center gap-2 text-slate-300">
                   <span className="w-1.5 h-3.5 rounded-xs bg-indigo-500" />
                   <span>{lang === 'en' ? 'Active' : 'সক্রিয়'}</span>
                 </span>
-                <span className="font-mono text-[#B5AFDA] tabular-nums">
+                <span className="font-mono text-slate-300 tabular-nums">
                   {activePct.toFixed(2)}%
                 </span>
                 <span className="font-mono font-semibold text-white tabular-nums">
@@ -1821,11 +2002,11 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 onClick={() => onNavigateToOnus('Alarm')}
                 className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md hover:bg-white/[0.04] transition-colors cursor-pointer"
               >
-                <span className="flex items-center gap-2 text-[#C4BEE8]">
+                <span className="flex items-center gap-2 text-slate-300">
                   <span className="w-1.5 h-3.5 rounded-xs bg-purple-500" />
                   <span>{lang === 'en' ? 'Alarm' : 'অ্যালার্ম'}</span>
                 </span>
-                <span className="font-mono text-[#B5AFDA] tabular-nums">
+                <span className="font-mono text-slate-300 tabular-nums">
                   {alarmPct.toFixed(2)}%
                 </span>
                 <span className="font-mono font-semibold text-white tabular-nums">
@@ -1835,13 +2016,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </div>
           </div>
 
-          <div className="mt-2 pt-2.5 border-t border-[#28205C] grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono">
+          <div className="mt-2 pt-2.5 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono">
             <button
               type="button"
               onClick={() => onOpenCustomers?.()}
-              className="flex items-center justify-between rounded-md bg-[#110C2E] border border-[#2A2260] hover:border-emerald-400/50 px-2.5 py-1.5 text-left cursor-pointer"
+              className="flex items-center justify-between rounded-md bg-[#0A101F] border border-slate-800 hover:border-emerald-400/50 px-2.5 py-1.5 text-left cursor-pointer"
             >
-              <span className="text-[#9E97C8]">এক্টিভ লাইন (সদস্য)</span>
+              <span className="text-slate-400">এক্টিভ লাইন (সদস্য)</span>
               <span className="font-semibold text-emerald-300 tabular-nums">
                 {activeLinesCount}/{totalCustomers}
               </span>
@@ -1852,9 +2033,9 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineStatusFilter('ActiveOnu');
                 setLinePage(1);
               }}
-              className="flex items-center justify-between rounded-md bg-[#110C2E] border border-[#2A2260] hover:border-cyan-400/50 px-2.5 py-1.5 text-left cursor-pointer"
+              className="flex items-center justify-between rounded-md bg-[#0A101F] border border-slate-800 hover:border-cyan-400/50 px-2.5 py-1.5 text-left cursor-pointer"
             >
-              <span className="text-[#9E97C8]">Active অনু (OLT)</span>
+              <span className="text-slate-400">Active অনু (OLT)</span>
               <span className="font-semibold text-cyan-300 tabular-nums">
                 {activeCount}/{registeredCount}
               </span>
@@ -1863,24 +2044,24 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         </div>
 
         {/* Right Column: Live Rate Area Chart */}
-        <div className="lg:col-span-4 rounded-xl bg-[#181242] border border-[#2C2366] p-5 flex flex-col justify-between">
+        <div className="lg:col-span-4 rounded-xl bg-[#0D1426] border border-slate-800 p-5 flex flex-col justify-between">
           <div className="flex items-center justify-between mb-1">
             <h2 className="text-[14.5px] font-semibold text-white">
               {lang === 'en' ? 'Rate' : 'ট্রাফিক রেট'}
             </h2>
             <div className="flex items-center gap-4 text-[11px] font-mono">
-              <span className="flex items-center gap-1.5 text-[#C4BEE8]">
+              <span className="flex items-center gap-1.5 text-slate-300">
                 <span className="w-3 h-0.5 bg-cyan-400 rounded-full" />
                 TX
               </span>
-              <span className="flex items-center gap-1.5 text-[#C4BEE8]">
+              <span className="flex items-center gap-1.5 text-slate-300">
                 <span className="w-3 h-0.5 bg-violet-400 rounded-full" />
                 RX
               </span>
             </div>
           </div>
 
-          <div className="text-[11px] font-mono text-[#9E97C8] mb-1">Unit: Mbps</div>
+          <div className="text-[11px] font-mono text-slate-400 mb-1">Unit: Mbps</div>
 
           <div className="relative w-full">
             <svg
@@ -1906,14 +2087,14 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       y1={y}
                       x2={chartW - padR}
                       y2={y}
-                      stroke="#2D2468"
+                      stroke="#1E293B"
                       strokeWidth="1"
                     />
                     <text
                       x={padL - 5}
                       y={y + 3}
                       textAnchor="end"
-                      fill="#8D85BA"
+                      fill="#94A3B8"
                       fontSize="9.5"
                       fontFamily="JetBrains Mono, monospace"
                     >
@@ -1940,7 +2121,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                     x={x}
                     y={chartH - 4}
                     textAnchor="middle"
-                    fill="#8D85BA"
+                    fill="#94A3B8"
                     fontSize="8.5"
                     fontFamily="JetBrains Mono, monospace"
                   >
@@ -1997,7 +2178,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </svg>
 
             {hoveredRateIdx !== null && trafficSeries[hoveredRateIdx] && (
-              <div className="absolute top-1 right-2 rounded-lg bg-[#110C2E]/95 border border-[#3B317A] px-2.5 py-1.5 text-[11px] font-mono tabular-nums pointer-events-none shadow-lg">
+              <div className="absolute top-1 right-2 rounded-lg bg-[#0A101F]/95 border border-slate-700/80 px-2.5 py-1.5 text-[11px] font-mono tabular-nums pointer-events-none shadow-lg">
                 <div className="text-slate-300">{trafficSeries[hoveredRateIdx].time}</div>
                 <div className="text-violet-300">
                   RX: {trafficSeries[hoveredRateIdx].rxMbps.toFixed(2)} Mbps
@@ -2010,14 +2191,15 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           </div>
         </div>
       </div>
+      )}
 
       {/* Direct ONU MAC Quick Audit Bar */}
-      {onAuditOnu && (
-        <div className="rounded-xl bg-[#181242] border border-[#2C2366] px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      {(sectionFilter === 'all' || sectionFilter === 'directory') && onAuditOnu && (
+        <div className="rounded-xl bg-[#0D1426] border border-slate-800 px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs">
             <Activity className="w-4 h-4 text-cyan-400 shrink-0" />
             <span className="font-semibold text-white">Direct ONU MAC Auditor:</span>
-            <span className="text-[#9E97C8]">
+            <span className="text-slate-400">
               যে কোনো অনুর MAC লিখে বা সিলেক্ট করে পাওয়ার, মিটার, আপ/ডাউন স্পিড ও ট্রাফিক লস অডিট করুন
             </span>
           </div>
@@ -2038,13 +2220,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto"
           >
             <div className="relative w-full sm:w-64">
-              <Search className="w-3.5 h-3.5 text-[#8A82BA] absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={quickMacQuery}
                 onChange={(e) => setQuickMacQuery(e.target.value)}
                 placeholder="Enter ONU MAC (e.g. E0:67:B3:12:01:A4)"
-                className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-3 py-1.5 text-xs font-mono text-white placeholder:text-[#7870A6] focus:outline-none focus:border-cyan-400"
+                className="w-full rounded-lg bg-[#0A101F] border border-slate-700/80 pl-8 pr-3 py-1.5 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
               />
             </div>
             <select
@@ -2052,7 +2234,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               onChange={(e) => {
                 if (e.target.value) onAuditOnu(e.target.value);
               }}
-              className="w-full sm:w-auto sm:max-w-[240px] rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-1.5 text-xs font-mono text-cyan-300 focus:outline-none focus:border-cyan-400"
+              className="w-full sm:w-auto sm:max-w-[240px] rounded-lg bg-[#0A101F] border border-slate-700/80 px-3 py-1.5 text-xs font-mono text-cyan-300 focus:outline-none focus:border-cyan-400"
             >
               <option value="">Quick Pick ONU MAC...</option>
               {onus.map((o) => (
@@ -2072,13 +2254,14 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
       )}
 
       {/* All ONUs & Lines Live Directory (Right on Overview - Tap any row for RX/TX/Length/TJ/Splitter Faults) */}
-      <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
+      {(sectionFilter === 'all' || sectionFilter === 'directory') && (
+      <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-[14.5px] font-semibold text-white">
               সকল অনুর ও লাইনের তথ্য ({onus.length} ONUs) — যে কোনো লাইনে চাপ দিন
             </h2>
-            <p className="text-xs text-[#9E97C8]">
+            <p className="text-xs text-slate-400">
               অনুর ওপর চাপ দিলে RX, TX, Length, অনুর পাওয়ার, কোথায় পাওয়ার হাই, কোন TJ ও Splitter-এ পাওয়ার কত সব দেখাবে
             </p>
           </div>
@@ -2106,7 +2289,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <button
               type="button"
               onClick={() => onNavigateToOnus('All')}
-              className="px-3 py-1.5 rounded-lg bg-[#251E5D] hover:bg-[#31287A] text-xs text-slate-200 border border-[#3E3394] cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-xs text-slate-200 border border-slate-700/80 cursor-pointer"
             >
               Manage ONUs
             </button>
@@ -2122,7 +2305,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLinePonFilter(e.target.value);
                 setLinePage(1);
               }}
-              className="w-full sm:w-auto rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white"
+              className="w-full sm:w-auto rounded-lg bg-[#0A101F] border border-slate-700/80 px-2.5 py-1.5 text-white"
             >
               <option value="All">All 4 PON ({onus.length})</option>
               {['PON1', 'PON2', 'PON3', 'PON4'].map((p) => (
@@ -2146,7 +2329,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 );
                 setLinePage(1);
               }}
-              className="w-full sm:w-auto rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-white"
+              className="w-full sm:w-auto rounded-lg bg-[#0A101F] border border-slate-700/80 px-2.5 py-1.5 text-white"
             >
               <option value="All">সব লাইন ও অনু ({onus.length})</option>
               <option value="ActiveOnu">Active অনু ({activeCount})</option>
@@ -2162,12 +2345,14 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLineTechFilter(e.target.value as 'All' | 'XPON' | 'EPON' | 'GPON');
                 setLinePage(1);
               }}
-              className="w-full sm:w-auto rounded-lg bg-[#110C2E] border border-[#342B75] px-2.5 py-1.5 text-cyan-200 font-mono"
+              className="w-full sm:w-auto rounded-lg bg-[#0A101F] border border-slate-700/80 px-2.5 py-1.5 text-cyan-200 font-mono"
             >
-              <option value="All">All Tech (XPON {techCounts.xpon} · EPON {techCounts.epon})</option>
-              <option value="XPON">XPON ({techCounts.xpon})</option>
+              <option value="All">
+                All Tech (EPON {techCounts.epon} · GPON {techCounts.gpon} · XPON {techCounts.xpon})
+              </option>
               <option value="EPON">EPON ({techCounts.epon})</option>
-              {techCounts.gpon > 0 && <option value="GPON">GPON ({techCounts.gpon})</option>}
+              <option value="GPON">GPON ({techCounts.gpon})</option>
+              <option value="XPON">XPON ({techCounts.xpon})</option>
             </select>
             <button
               type="button"
@@ -2178,7 +2363,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               className={`w-full sm:w-auto px-3 py-1.5 rounded-lg border cursor-pointer font-medium ${
                 lineFaultOnly
                   ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                  : 'bg-[#110C2E] border-[#342B75] text-[#C4BEE8] hover:text-white'
+                  : 'bg-[#0A101F] border-slate-700/80 text-slate-300 hover:text-white'
               }`}
             >
               {lineFaultOnly ? '✓ Only Problem / High Loss' : 'Show Problem Lines Only'}
@@ -2195,7 +2380,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 setLinePage(1);
               }}
               placeholder="Search name, MAC, area..."
-              className="w-full rounded-lg bg-[#110C2E] border border-[#342B75] pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-[#7870A6]"
+              className="w-full rounded-lg bg-[#0A101F] border border-slate-700/80 pl-8 pr-3 py-1.5 text-xs text-white placeholder:text-slate-500"
             />
           </div>
         </div>
@@ -2203,7 +2388,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         {/* Mobile Card-Based Grid for ONUs & Lines (< md) */}
         <div className="md:hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           {pagedOverviewOnus.length === 0 ? (
-            <div className="sm:col-span-2 rounded-lg bg-[#110C2E] border border-[#28205C] py-8 px-4 text-center text-xs text-[#9E97C8]">
+            <div className="sm:col-span-2 rounded-lg bg-[#0A101F] border border-slate-800 py-8 px-4 text-center text-xs text-slate-400">
               {onus.length === 0
                 ? 'কোনো ONU বা পুরনো ডেটা নেই। উপরের "Sync OLT + Billing" বা "OLT & Customers Web একসাথে দেখুন" ব্যবহার করে নতুন লাইভ তথ্য যুক্ত করুন।'
                 : 'কোনো ONU বা লাইন ফিল্টারের সাথে মিলেনি।'}
@@ -2211,13 +2396,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           ) : (
             pagedOverviewOnus.map((onu) => {
               const cust = customerByOnuId.get(onu.id);
-              const tech = (onu.ponTechnology || 'EPON').toUpperCase();
+              const tech = resolveOnuPonTechnology(onu, systemInfo.model);
               const online = cust ? isMemberOnline(cust, onu) : false;
               return (
                 <div
                   key={`mobile-${onu.id}`}
                   onClick={() => (onInspectLine ? onInspectLine(onu) : onAuditOnu?.(onu.id))}
-                  className="rounded-xl bg-[#110C2E] border border-[#2C2366] hover:border-cyan-400/60 p-3 space-y-2 text-xs cursor-pointer transition-colors"
+                  className="rounded-xl bg-[#0A101F] border border-slate-800 hover:border-cyan-400/60 p-3 space-y-2 text-xs cursor-pointer transition-colors"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -2226,13 +2411,9 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                           {onu.ponPortId} / {onu.onuIndex}
                         </span>
                         <span
-                          className={`px-1.5 py-0.2 rounded text-[9.5px] font-semibold border ${
-                            tech === 'XPON'
-                              ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
-                              : tech === 'GPON'
-                              ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
-                              : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
-                          }`}
+                          className={`px-1.5 py-0.2 rounded text-[9.5px] font-semibold border ${getPonTechBadgeClass(
+                            tech
+                          )}`}
                         >
                           {tech}
                         </span>
@@ -2254,14 +2435,14 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       >
                         {onu.status}
                       </div>
-                      <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums">
+                      <div className="text-[10px] font-mono text-slate-400 tabular-nums">
                         {Math.round(onu.distanceKm * 1000).toLocaleString()} m
                       </div>
                     </div>
                   </div>
 
                   {cust && (
-                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#221A4E] text-[11px]">
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800 text-[11px]">
                       <span className="text-white truncate">{cust.fullName}</span>
                       <span
                         className={`font-mono shrink-0 ${
@@ -2277,9 +2458,9 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-3 gap-1.5 pt-1.5 border-t border-[#221A4E] text-[10.5px] font-mono tabular-nums">
+                  <div className="grid grid-cols-3 gap-1.5 pt-1.5 border-t border-slate-800 text-[10.5px] font-mono tabular-nums">
                     <div>
-                      <div className="text-[9.5px] text-[#8E87B8]">RX / TX</div>
+                      <div className="text-[9.5px] text-slate-400">RX / TX</div>
                       <div
                         className={
                           onu.rxPowerDbm === null || onu.rxPowerDbm < -25
@@ -2292,13 +2473,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       </div>
                     </div>
                     <div>
-                      <div className="text-[9.5px] text-[#8E87B8]">Split / TJ</div>
-                      <div className="text-[#C4BEE8]">
+                      <div className="text-[9.5px] text-slate-400">Split / TJ</div>
+                      <div className="text-slate-300">
                         {onu.splitterRatio} · {onu.tjCount} TJ
                       </div>
                     </div>
                     <div className="text-right">
-                      <div className="text-[9.5px] text-[#8E87B8]">Down / Up</div>
+                      <div className="text-[9.5px] text-slate-400">Down / Up</div>
                       <div className="text-cyan-200">
                         ↓{onu.rxMbps.toFixed(1)} ↑{onu.txMbps.toFixed(1)}
                       </div>
@@ -2313,7 +2494,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="border-b border-[#2D2468] text-[#B5AFDA]">
+              <tr className="border-b border-slate-800 text-slate-300">
                 <th className="py-2 pr-3 whitespace-nowrap">PON / ID</th>
                 <th className="py-2 pr-3 whitespace-nowrap">Customer & Billing</th>
                 <th className="py-2 pr-3 whitespace-nowrap">ONU & MAC</th>
@@ -2325,10 +2506,10 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 <th className="py-2 whitespace-nowrap text-right">Line Faults</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#251E58]">
+            <tbody className="divide-y divide-slate-800/80">
               {pagedOverviewOnus.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-[#9E97C8]">
+                  <td colSpan={9} className="py-8 text-center text-slate-400">
                     {onus.length === 0
                       ? 'কোনো ONU বা পুরনো ডেটা নেই। উপরের "Sync OLT + Billing" বা "OLT & Customers Web একসাথে দেখুন" ব্যবহার করে নতুন লাইভ তথ্য যুক্ত করুন।'
                       : 'কোনো ONU বা লাইন ফিল্টারের সাথে মিলেনি।'}
@@ -2337,6 +2518,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               ) : (
                 pagedOverviewOnus.map((onu) => {
                   const cust = customerByOnuId.get(onu.id);
+                  const rowTech = resolveOnuPonTechnology(onu, systemInfo.model);
                   return (
                   <tr
                     key={onu.id}
@@ -2348,15 +2530,11 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                         {onu.ponPortId} / {onu.onuIndex}
                       </div>
                       <span
-                        className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9.5px] font-semibold border ${
-                          (onu.ponTechnology || 'EPON').toUpperCase() === 'XPON'
-                            ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
-                            : (onu.ponTechnology || 'EPON').toUpperCase() === 'GPON'
-                            ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
-                            : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
-                        }`}
+                        className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9.5px] font-semibold border ${getPonTechBadgeClass(
+                          rowTech
+                        )}`}
                       >
-                        {(onu.ponTechnology || 'EPON').toUpperCase()}
+                        {rowTech}
                       </span>
                     </td>
                     <td className="py-2.5 pr-3">
@@ -2365,7 +2543,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                         return (
                           <div>
                             <div className="font-medium text-white">{cust.fullName}</div>
-                            <div className="text-[11px] font-mono text-[#9E97C8]">
+                            <div className="text-[11px] font-mono text-slate-400">
                               {cust.customerCode} · ৳{cust.monthlyFeeBdt} ·{' '}
                               <span
                                 className={
@@ -2384,7 +2562,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                           </div>
                         );
                       })() : (
-                        <span className="text-[11px] text-[#7870A6]">No Billing Linked</span>
+                        <span className="text-[11px] text-slate-500">No Billing Linked</span>
                       )}
                     </td>
                     <td className="py-2.5 pr-3">
@@ -2416,7 +2594,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       >
                         {onu.status}
                       </div>
-                      <div className="text-[10px] font-mono text-[#9E97C8]">
+                      <div className="text-[10px] font-mono text-slate-400">
                         {onu.status !== 'Online' && onu.offlineReason
                           ? onu.offlineReason
                           : `${onu.uptime}${onu.temperatureC !== null ? ` · ${onu.temperatureC}°C` : ''}`}
@@ -2432,14 +2610,14 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       >
                         {onu.rxPowerDbm !== null ? `${onu.rxPowerDbm.toFixed(2)}` : 'LOS'}
                       </span>{' '}
-                      <span className="text-[#8D85BA]">
+                      <span className="text-slate-400">
                         / {onu.txPowerDbm !== null ? `${onu.txPowerDbm}` : '--'}
                       </span>
                     </td>
                     <td className="py-2.5 pr-3 text-right font-mono text-white whitespace-nowrap tabular-nums">
                       {Math.round(onu.distanceKm * 1000).toLocaleString()} m
                     </td>
-                    <td className="py-2.5 pr-3 font-mono text-[#C4BEE8] whitespace-nowrap tabular-nums">
+                    <td className="py-2.5 pr-3 font-mono text-slate-300 whitespace-nowrap tabular-nums">
                       {onu.splitterRatio} · {onu.tjCount} TJ
                     </td>
                     <td className="py-2.5 pr-3 text-right font-mono whitespace-nowrap tabular-nums">
@@ -2447,7 +2625,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                         <ArrowDown className="w-3 h-3" />
                         {onu.rxMbps.toFixed(1)}
                       </span>
-                      <span className="text-[#6F669E] mx-1">/</span>
+                      <span className="text-slate-500 mx-1">/</span>
                       <span className="inline-flex items-center gap-0.5 text-cyan-300">
                         <ArrowUp className="w-3 h-3" />
                         {onu.txMbps.toFixed(1)}
@@ -2467,7 +2645,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         </div>
 
         {/* Pagination Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#251E58] text-xs text-[#9E97C8]">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800 text-xs text-slate-400">
           <div className="font-mono tabular-nums">
             Showing {filteredOverviewOnus.length === 0 ? 0 : (safeLinePage - 1) * LINE_PAGE_SIZE + 1}–
             {Math.min(safeLinePage * LINE_PAGE_SIZE, filteredOverviewOnus.length)} of{' '}
@@ -2478,7 +2656,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               type="button"
               disabled={safeLinePage <= 1}
               onClick={() => setLinePage((p) => Math.max(1, p - 1))}
-              className="px-2.5 py-1 rounded bg-[#231C5A] hover:bg-[#31287A] disabled:opacity-40 text-white cursor-pointer"
+              className="px-2.5 py-1 rounded bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 disabled:opacity-40 text-white cursor-pointer"
             >
               Prev
             </button>
@@ -2489,19 +2667,20 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
               type="button"
               disabled={safeLinePage >= totalLinePages}
               onClick={() => setLinePage((p) => Math.min(totalLinePages, p + 1))}
-              className="px-2.5 py-1 rounded bg-[#231C5A] hover:bg-[#31287A] disabled:opacity-40 text-white cursor-pointer"
+              className="px-2.5 py-1 rounded bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 disabled:opacity-40 text-white cursor-pointer"
             >
               Next
             </button>
           </div>
         </div>
       </div>
+      )}
 
       {/* Fiber Health Alerts (Sudden Rx Drop > 3 dBm within 5m or Sudden LOS) */}
-      {(() => {
+      {(sectionFilter === 'all' || sectionFilter === 'alarms') && (() => {
         const activeFiberAlerts = fiberHealthAlerts.filter((a) => !a.acknowledged);
         return (
-          <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-4 sm:p-5 space-y-3">
+          <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 sm:p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <AlertTriangle
@@ -2560,7 +2739,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                               {alert.ponPortId}
                             </span>
                           </div>
-                          <div className="font-mono text-[11px] text-[#9E97C8] mt-1">
+                          <div className="font-mono text-[11px] text-slate-400 mt-1">
                             MAC: {alert.onuMac} · Distance: {alert.distanceMeters} m · {alert.detectedAt}
                           </div>
                         </div>
@@ -2609,7 +2788,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                             <button
                               type="button"
                               onClick={() => onAcknowledgeFiberAlert(alert.id)}
-                              className="px-2.5 py-1 rounded bg-[#272063] hover:bg-[#342B80] text-slate-200 cursor-pointer"
+                              className="px-2.5 py-1 rounded bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 text-slate-200 cursor-pointer"
                             >
                               Acknowledge
                             </button>
@@ -2626,9 +2805,10 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
       })()}
 
       {/* Lower 2-Column Alarm Grid */}
+      {(sectionFilter === 'all' || sectionFilter === 'alarms') && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
         {/* Bottom-Left: Active Alarms Table */}
-        <div className="lg:col-span-8 rounded-xl bg-[#181242] border border-[#2C2366] p-5 flex flex-col">
+        <div className="lg:col-span-8 rounded-xl bg-[#0D1426] border border-slate-800 p-5 flex flex-col">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-[14.5px] font-semibold text-white">
               {lang === 'en' ? 'Alarm' : 'সক্রিয় অ্যালার্ম'}
@@ -2636,7 +2816,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <button
               type="button"
               onClick={() => setShowAllAlarmsModal(true)}
-              className="text-xs font-medium text-[#C4BEE8] hover:text-white transition-colors cursor-pointer"
+              className="text-xs font-medium text-slate-300 hover:text-white transition-colors cursor-pointer"
             >
               {lang === 'en' ? 'More' : 'সব দেখুন'}
             </button>
@@ -2645,8 +2825,8 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           {/* Mobile Card View for Active Alarms (< md) */}
           <div className="md:hidden space-y-2">
             {visibleAlarms.length === 0 ? (
-              <div className="py-6 text-center text-xs text-[#9E97C8]">
-                No active alarms. All GPON links and optical transceivers nominal.
+              <div className="py-6 text-center text-xs text-slate-400">
+                No active alarms. All EPON / GPON / XPON links and optical transceivers nominal.
               </div>
             ) : (
               visibleAlarms.map((alarm) => (
@@ -2654,7 +2834,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   key={`mobile-${alarm.id}`}
                   type="button"
                   onClick={() => setSelectedAlarm(alarm)}
-                  className={`w-full text-left rounded-lg bg-[#110C2E] border border-[#28205C] p-3 space-y-1 text-xs cursor-pointer ${
+                  className={`w-full text-left rounded-lg bg-[#0A101F] border border-slate-800 p-3 space-y-1 text-xs cursor-pointer ${
                     alarm.acknowledged ? 'opacity-55' : ''
                   }`}
                 >
@@ -2683,12 +2863,12 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       />
                       <span>{alarm.level} · {alarm.deviceType}</span>
                     </span>
-                    <span className="font-mono text-[10.5px] text-[#B5AFDA] tabular-nums">
+                    <span className="font-mono text-[10.5px] text-slate-300 tabular-nums">
                       {alarm.time}
                     </span>
                   </div>
                   <div className="text-white font-medium">{alarm.name}</div>
-                  <div className="font-mono text-[11px] text-[#9E97C8] truncate">{alarm.source}</div>
+                  <div className="font-mono text-[11px] text-slate-400 truncate">{alarm.source}</div>
                 </button>
               ))
             )}
@@ -2697,7 +2877,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-[#2D2468] text-[12px] font-medium text-[#D1CCEE]">
+                <tr className="border-b border-slate-800 text-[12px] font-medium text-slate-200">
                   <th className="py-2 pr-3 whitespace-nowrap">Level</th>
                   <th className="py-2 pr-3 whitespace-nowrap">Alarm name</th>
                   <th className="py-2 pr-3 whitespace-nowrap">Device type</th>
@@ -2705,11 +2885,11 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                   <th className="py-2 whitespace-nowrap text-right">Alarm time</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#251E58] text-[12px]">
+              <tbody className="divide-y divide-slate-800/80 text-[12px]">
                 {visibleAlarms.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="py-8 text-center text-[#9E97C8]">
-                      No active alarms. All GPON links and optical transceivers nominal.
+                    <td colSpan={5} className="py-8 text-center text-slate-400">
+                      No active alarms. All EPON / GPON / XPON links and optical transceivers nominal.
                     </td>
                   </tr>
                 ) : (
@@ -2747,16 +2927,16 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                           <span>{alarm.level}</span>
                         </span>
                       </td>
-                      <td className="py-2.5 pr-3 text-[#DCD7F7] max-w-[230px] truncate">
+                      <td className="py-2.5 pr-3 text-slate-100 max-w-[230px] truncate">
                         {alarm.name}
                       </td>
-                      <td className="py-2.5 pr-3 text-[#B5AFDA] whitespace-nowrap">
+                      <td className="py-2.5 pr-3 text-slate-300 whitespace-nowrap">
                         {alarm.deviceType}
                       </td>
-                      <td className="py-2.5 pr-3 font-mono text-[11.5px] text-[#C4BEE8] max-w-[220px] truncate tabular-nums">
+                      <td className="py-2.5 pr-3 font-mono text-[11.5px] text-slate-300 max-w-[220px] truncate tabular-nums">
                         {alarm.source}
                       </td>
-                      <td className="py-2.5 text-right font-mono text-[11.5px] text-[#B5AFDA] whitespace-nowrap tabular-nums">
+                      <td className="py-2.5 text-right font-mono text-[11.5px] text-slate-300 whitespace-nowrap tabular-nums">
                         {alarm.time}
                       </td>
                     </tr>
@@ -2768,14 +2948,14 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
         </div>
 
         {/* Bottom-Right: Alarm Trend Chart */}
-        <div className="lg:col-span-4 rounded-xl bg-[#181242] border border-[#2C2366] p-5 flex flex-col justify-between">
+        <div className="lg:col-span-4 rounded-xl bg-[#0D1426] border border-slate-800 p-5 flex flex-col justify-between">
           <div className="flex items-center justify-between mb-2">
             <h2 className="text-[14.5px] font-semibold text-white">
               {lang === 'en' ? 'Alarm Trend' : 'অ্যালার্ম ট্রেন্ড'}
             </h2>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3.5 text-[11px] text-[#C4BEE8] mb-2">
+          <div className="flex flex-wrap items-center gap-3.5 text-[11px] text-slate-300 mb-2">
             <span className="flex items-center gap-1.5">
               <span className="w-2.5 h-0.5 bg-rose-500" /> Critical
             </span>
@@ -2805,14 +2985,14 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       y1={y}
                       x2={trendW - padR}
                       y2={y}
-                      stroke="#2D2468"
+                      stroke="#1E293B"
                       strokeWidth="1"
                     />
                     <text
                       x={padL - 5}
                       y={y + 3}
                       textAnchor="end"
-                      fill="#8D85BA"
+                      fill="#94A3B8"
                       fontSize="9.5"
                       fontFamily="JetBrains Mono, monospace"
                     >
@@ -2838,7 +3018,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                       x={x}
                       y={trendH - 4}
                       textAnchor="middle"
-                      fill="#8D85BA"
+                      fill="#94A3B8"
                       fontSize="9"
                       fontFamily="JetBrains Mono, monospace"
                     >
@@ -2858,7 +3038,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             </svg>
 
             {hoveredTrendIdx !== null && alarmTrend[hoveredTrendIdx] && (
-              <div className="absolute top-0 right-2 rounded-lg bg-[#110C2E]/95 border border-[#3B317A] px-2.5 py-1.5 text-[11px] font-mono tabular-nums pointer-events-none shadow-lg">
+              <div className="absolute top-0 right-2 rounded-lg bg-[#0A101F]/95 border border-slate-700/80 px-2.5 py-1.5 text-[11px] font-mono tabular-nums pointer-events-none shadow-lg">
                 <div className="text-white font-semibold">{alarmTrend[hoveredTrendIdx].date}</div>
                 <div className="text-rose-400">Critical: {alarmTrend[hoveredTrendIdx].critical}</div>
                 <div className="text-fuchsia-300">Major: {alarmTrend[hoveredTrendIdx].major}</div>
@@ -2869,11 +3049,12 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
           </div>
         </div>
       </div>
+      )}
 
       {/* Alarm Detail Modal */}
       {selectedAlarm && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md rounded-xl bg-[#181242] border border-[#332A73] shadow-2xl p-5 space-y-4">
+          <div className="w-full max-w-md rounded-xl bg-[#0D1426] border border-slate-700/80 shadow-2xl p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <span className="text-xs font-mono text-violet-300">
@@ -2889,11 +3070,11 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="rounded-lg bg-[#110C2E] border border-[#2A2260] p-3 space-y-1.5 text-xs">
-              <div className="text-[#9E97C8]">
+            <div className="rounded-lg bg-[#0A101F] border border-slate-800 p-3 space-y-1.5 text-xs">
+              <div className="text-slate-400">
                 Source: <span className="font-mono text-slate-200">{selectedAlarm.source}</span>
               </div>
-              <div className="text-[#9E97C8]">
+              <div className="text-slate-400">
                 Timestamp:{' '}
                 <span className="font-mono text-slate-200 tabular-nums">{selectedAlarm.time}</span>
               </div>
@@ -2907,7 +3088,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                     onAcknowledgeAlarm(selectedAlarm.id);
                     setSelectedAlarm(null);
                   }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#272063] hover:bg-[#342B80] text-indigo-100 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#0F172A] hover:bg-slate-800 border border-slate-700/80 text-indigo-100 cursor-pointer"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                   <span>Acknowledge</span>
@@ -2931,8 +3112,8 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
       {/* All Alarms Modal */}
       {showAllAlarmsModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
-          <div className="w-full max-w-4xl rounded-xl bg-[#181242] border border-[#332A73] shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-[#2B2363]">
+          <div className="w-full max-w-4xl rounded-xl bg-[#0D1426] border border-slate-700/80 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
               <h3 className="text-base font-semibold text-white">
                 All OLT & ONU Alarms ({alarms.length})
               </h3>
@@ -2947,7 +3128,7 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
             <div className="p-4 sm:p-5 max-h-[70vh] overflow-y-auto overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-[#2D2468] text-[#B5AFDA]">
+                  <tr className="border-b border-slate-800 text-slate-300">
                     <th className="py-2 pr-3">Level</th>
                     <th className="py-2 pr-3">Alarm Name</th>
                     <th className="py-2 pr-3">Source</th>
@@ -2955,13 +3136,13 @@ export const OverviewView: React.FC<OverviewViewProps> = React.memo(({
                     <th className="py-2 text-right">Action</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#251E58]">
+                <tbody className="divide-y divide-slate-800/80">
                   {alarms.map((a) => (
                     <tr key={a.id} className="hover:bg-white/[0.03]">
                       <td className="py-2.5 pr-3 font-medium text-violet-300">{a.level}</td>
                       <td className="py-2.5 pr-3 text-white">{a.name}</td>
-                      <td className="py-2.5 pr-3 font-mono text-[#B5AFDA]">{a.source}</td>
-                      <td className="py-2.5 pr-3 font-mono text-[#B5AFDA] tabular-nums">{a.time}</td>
+                      <td className="py-2.5 pr-3 font-mono text-slate-300">{a.source}</td>
+                      <td className="py-2.5 pr-3 font-mono text-slate-300 tabular-nums">{a.time}</td>
                       <td className="py-2.5 text-right space-x-2 whitespace-nowrap">
                         {!a.acknowledged && (
                           <button

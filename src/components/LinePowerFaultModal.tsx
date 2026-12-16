@@ -33,6 +33,7 @@ import {
 import { CustomerProfile, OltPort, OnuDevice } from '../types/olt';
 import { analyzeLineOpticalPath } from '../utils/opticalPath';
 import { WhatsAppFaultShareButton } from './WhatsAppFaultShareButton';
+import { getPonTechBadgeClass, resolveOnuPonTechnology } from '../utils/ponTechUtils';
 
 interface LinePowerFaultModalProps {
   onu: OnuDevice;
@@ -173,15 +174,18 @@ export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
               <span className="font-mono text-xs font-semibold text-cyan-300">
                 {onu.ponPortId} / ONU {onu.onuIndex}
               </span>
-              <span
-                className={`font-mono text-[11px] font-semibold px-2 py-0.5 rounded border ${
-                  (onu.ponTechnology || 'EPON').toUpperCase() === 'XPON'
-                    ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
-                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
-                }`}
-              >
-                {(onu.ponTechnology || 'EPON').toUpperCase()}
-              </span>
+              {(() => {
+                const tech = resolveOnuPonTechnology(onu);
+                return (
+                  <span
+                    className={`font-mono text-[11px] font-semibold px-2 py-0.5 rounded border ${getPonTechBadgeClass(
+                      tech
+                    )}`}
+                  >
+                    {tech}
+                  </span>
+                );
+              })()}
               <span className="text-slate-500">·</span>
               <span className="font-mono text-xs font-semibold text-white bg-[#231C5A] px-2 py-0.5 rounded border border-[#3D338A]">
                 MAC: {onu.mac}
@@ -771,7 +775,7 @@ export const LinePowerFaultModal: React.FC<LinePowerFaultModalProps> = ({
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-[#2C2366] bg-[#130E36]">
           <span className="text-xs text-[#9E97C8]">
-            VLAN {onu.vlanId} · {(onu.ponTechnology || 'EPON').toUpperCase()} · Uptime: {onu.uptime}
+            VLAN {onu.vlanId} · {resolveOnuPonTechnology(onu)} · Uptime: {onu.uptime}
             {onu.lastOnlineTime ? ` · Last On: ${onu.lastOnlineTime}` : ''}
             {onu.lastOfflineTime ? ` · Last Off: ${onu.lastOfflineTime}` : ''}
           </span>

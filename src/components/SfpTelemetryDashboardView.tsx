@@ -3137,7 +3137,9 @@ export const SfpTelemetryDashboardView: React.FC<SfpTelemetryDashboardViewProps>
                       {inspectedUplinkSummary.tgBoxes.map((tj, idx) => {
                         const fromNode =
                           idx === 0
-                            ? `OLT ${inspectedUplinkSummary.port.label}`
+                            ? inspectedUplinkSummary.peerName.length > 16
+                              ? 'Company SFP'
+                              : inspectedUplinkSummary.peerName
                             : `TG${idx}`;
                         const toNode = tj.name;
                         const stateColor =

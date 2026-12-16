@@ -53,6 +53,7 @@ import { BillingPortalSummaryCards } from './BillingPortalSummaryCards';
 import { SnmpTelnetMergedPanel } from './SnmpTelnetMergedPanel';
 import type { PortalSectionKey } from './SynchronizedPortalsMatrix';
 import { Lock } from 'lucide-react';
+import { PORTAL_BRAND_THEMES, PortalBrandLogo } from './PortalLogos';
 
 interface LiveOltPortalViewProps {
   oltPortalUrl: string;
@@ -569,11 +570,12 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
 
   // Reusable OLT Web Pane
   const renderOltWebPane = () => (
-    <div className="rounded-xl bg-[#0D1426] border border-emerald-500/35 overflow-hidden flex flex-col">
+    <div className="relative rounded-xl bg-[#0D1426] border border-emerald-500/40 overflow-hidden flex flex-col">
+      <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.olt.topAccentBarClass}`} />
       <div className="p-3.5 bg-[#0A101F] border-b border-slate-800 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <Server className="w-4 h-4 text-emerald-400 shrink-0" />
+            <PortalBrandLogo portal="olt" size="sm" />
             <h2 className="text-xs sm:text-sm font-semibold text-white truncate">
               OLT Web Console {systemInfo ? `(${systemInfo.hostname} · ${systemInfo.mgmtIp})` : ''}
             </h2>
@@ -681,11 +683,12 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
 
   // Reusable Billing Web Pane
   const renderBillingWebPane = () => (
-    <div className="rounded-xl bg-[#0D1426] border border-sky-500/35 overflow-hidden flex flex-col">
+    <div className="relative rounded-xl bg-[#0D1426] border border-sky-500/40 overflow-hidden flex flex-col">
+      <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.billing.topAccentBarClass}`} />
       <div className="p-3.5 bg-[#0A101F] border-b border-slate-800 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <Receipt className="w-4 h-4 text-sky-400 shrink-0" />
+            <PortalBrandLogo portal="billing" size="sm" />
             <h2 className="text-xs sm:text-sm font-semibold text-white truncate">
               Billing Web App (admin.bhola.net)
             </h2>
@@ -827,31 +830,38 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Top Synchronized Multi-Portal Command Header */}
-      <div className="rounded-xl bg-[#0D1426] border border-slate-800 p-4 space-y-3.5">
+      <div className="relative overflow-hidden rounded-2xl bg-[#0D1426] border border-cyan-500/30 p-4 space-y-3.5 shadow-[0_18px_45px_-22px_rgba(6,182,212,0.3)]">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-emerald-400 via-cyan-400 to-violet-400"
+        />
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="space-y-1 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="relative flex h-2.5 w-2.5 shrink-0">
-                {autoSyncConfig?.enabled && (
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75" />
-                )}
-                <span
-                  className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
-                    autoSyncing ? 'bg-sky-400' : 'bg-emerald-400'
-                  }`}
-                />
-              </span>
-              <h1 className="font-display text-sm sm:text-base font-bold tracking-tight text-white">
-                Synchronized Digital Portals Workspace
-              </h1>
-              <span className="text-[11px] font-mono text-cyan-300 tabular-nums">
-                · OLT {onus.length} ONUs · Billing {customers.length} · SFP {sfpPorts.length} ·
-                Complaints {openFieldTasks.length + unackAlarms.length}
-              </span>
+          <div className="flex items-start gap-3 min-w-0">
+            <PortalBrandLogo portal="split" size="md" />
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="relative flex h-2.5 w-2.5 shrink-0">
+                  {autoSyncConfig?.enabled && (
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75" />
+                  )}
+                  <span
+                    className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                      autoSyncing ? 'bg-sky-400' : 'bg-emerald-400'
+                    }`}
+                  />
+                </span>
+                <h1 className="font-display text-sm sm:text-base font-bold tracking-tight text-white">
+                  Synchronized Digital Portals Workspace
+                </h1>
+                <span className="text-[11px] font-mono text-cyan-300 tabular-nums">
+                  · OLT {onus.length} ONUs · Billing {customers.length} · SFP {sfpPorts.length} ·
+                  Complaints {openFieldTasks.length + unackAlarms.length}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Billing, OLT, Optical Fiber Auditor, Complaint System, SFP Telemetry এবং অন্যান্য পোর্টাল আলাদা আলাদাভাবে সুন্দর ডিজিটাল লেআউটে সিনক্রোনাইজড।
+              </p>
             </div>
-            <p className="text-xs text-slate-400">
-              Billing, OLT, Optical Fiber Auditor, Complaint System, SFP Telemetry এবং অন্যান্য পোর্টাল আলাদা আলাদাভাবে সুন্দর ডিজিটাল লেআউটে সিনক্রোনাইজড।
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
@@ -1075,11 +1085,11 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
         <div
           role="tablist"
           aria-label="Separated Digital Portals"
-          className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-slate-800"
+          className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-800"
         >
           {portalNavTabs.map((tab) => {
-            const Icon = tab.icon;
             const isActive = activePortal === tab.id;
+            const brandTheme = PORTAL_BRAND_THEMES[tab.id];
             return (
               <button
                 key={tab.id}
@@ -1087,13 +1097,13 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => setActivePortal(tab.id)}
-                className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                className={`min-h-[38px] inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer transition-all whitespace-nowrap ${
                   isActive
-                    ? tab.activeCls
-                    : 'bg-[#0A101F] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white'
+                    ? brandTheme.tabActiveClass
+                    : 'bg-[#0A101F] border-slate-800 text-slate-300 hover:border-slate-600 hover:text-white'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <PortalBrandLogo portal={tab.id} size="xs" />
                 <span>{tab.label}</span>
                 {tab.badge !== undefined && (
                   <span className="font-mono text-[10.5px] opacity-85 tabular-nums">
@@ -1600,12 +1610,11 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
           PORTAL 3: OPTICAL FIBER AUDITOR PORTAL
          ============================================================ */}
       {activePortal === 'auditor' && (
-        <div className="rounded-xl bg-[#0D1426] border border-cyan-500/35 p-4 sm:p-5 space-y-4">
+        <div className="relative overflow-hidden rounded-xl bg-[#0D1426] border border-cyan-500/40 p-4 sm:p-5 space-y-4">
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.auditor.topAccentBarClass}`} />
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center">
-                <Cable className="w-4 h-4 text-cyan-300" />
-              </div>
+              <PortalBrandLogo portal="auditor" size="md" />
               <div>
                 <h2 className="font-display text-sm sm:text-base font-bold text-white">
                   Optical Fiber Auditor Portal (OTDR-5500 PRO Sync)
@@ -1728,12 +1737,11 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
          ============================================================ */}
       {activePortal === 'complaints' && (
         <div className="space-y-4">
-          <div className="rounded-xl bg-[#0D1426] border border-amber-500/35 p-4 sm:p-5 space-y-4">
+          <div className="relative overflow-hidden rounded-xl bg-[#0D1426] border border-amber-500/40 p-4 sm:p-5 space-y-4">
+            <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.complaints.topAccentBarClass}`} />
             <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-400/35 flex items-center justify-center">
-                  <MessageSquareWarning className="w-4 h-4 text-amber-300" />
-                </div>
+                <PortalBrandLogo portal="complaints" size="md" />
                 <div>
                   <h2 className="font-display text-sm sm:text-base font-bold text-white">
                     Complaint System & Fault Dispatch Portal
@@ -1860,12 +1868,11 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
           PORTAL 5: SFP OPTICAL TELEMETRY PORTAL
          ============================================================ */}
       {activePortal === 'sfp' && (
-        <div className="rounded-xl bg-[#0D1426] border border-teal-500/35 p-4 sm:p-5 space-y-4">
+        <div className="relative overflow-hidden rounded-xl bg-[#0D1426] border border-teal-500/40 p-4 sm:p-5 space-y-4">
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.sfp.topAccentBarClass}`} />
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-lg bg-teal-500/15 border border-teal-400/35 flex items-center justify-center">
-                <Cpu className="w-4 h-4 text-teal-300" />
-              </div>
+              <PortalBrandLogo portal="sfp" size="md" />
               <div>
                 <h2 className="font-display text-sm sm:text-base font-bold text-white">
                   SFP Optical Transceiver Telemetry Portal
@@ -1961,11 +1968,10 @@ export const LiveOltPortalView: React.FC<LiveOltPortalViewProps> = ({
           PORTAL 6: OTHER NETWORK & UTILITY PORTALS
          ============================================================ */}
       {activePortal === 'other' && (
-        <div className="rounded-xl bg-[#0D1426] border border-indigo-500/35 p-4 sm:p-5 space-y-4">
+        <div className="relative overflow-hidden rounded-xl bg-[#0D1426] border border-indigo-500/40 p-4 sm:p-5 space-y-4">
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.other.topAccentBarClass}`} />
           <div className="flex items-center gap-2.5 pb-3 border-b border-slate-800">
-            <div className="w-9 h-9 rounded-lg bg-indigo-500/15 border border-indigo-400/35 flex items-center justify-center">
-              <Layers className="w-4 h-4 text-indigo-300" />
-            </div>
+            <PortalBrandLogo portal="other" size="md" />
             <div>
               <h2 className="font-display text-sm sm:text-base font-bold text-white">
                 Other Network, Mapping & Utility Portals

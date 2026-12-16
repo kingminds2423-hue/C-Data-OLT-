@@ -21,6 +21,7 @@ import {
 import {
   auth,
   db,
+  ensureFirestoreNetworkOnline,
   formatFirebaseAuthError,
   googleProvider,
   handleFirestoreError,
@@ -45,6 +46,7 @@ import {
   OltBillingSyncMeta,
 } from '../utils/oltBillingClient';
 import { sanitizeTeamMemberProfile } from '../utils/orgProfileStore';
+import type { DailyPowerLossLogEntry } from '../utils/powerLossSyncEngine';
 
 const FIRESTORE_QUOTA_PAUSE_KEY = 'olt_firestore_quota_paused_until_v1';
 const SNAPSHOT_MIN_INTERVAL_MS = 5 * 60 * 1000; // Max 1 automatic workspace snapshot write per 5 min
@@ -139,6 +141,7 @@ const clip = (val: unknown, max: number, fallback = ''): string => {
 };
 
 export async function signInFirebaseOperator(): Promise<User | null> {
+  await ensureFirestoreNetworkOnline();
   let user: User | null = null;
   try {
     const cred = await signInWithPopup(auth, googleProvider);
@@ -179,6 +182,7 @@ export async function signInFirebaseOperator(): Promise<User | null> {
 }
 
 export async function loginStaffWithEmail(email: string, password: string): Promise<User> {
+  await ensureFirestoreNetworkOnline();
   let user: User;
   try {
     const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
@@ -266,6 +270,7 @@ export async function syncCustomersToFirestore(
 ): Promise<number> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || isFirestoreWritePaused()) return 0;
+  await ensureFirestoreNetworkOnline();
 
   const onuById = new Map<string, OnuDevice>();
   const onuByMac = new Map<string, OnuDevice>();
@@ -648,6 +653,7 @@ export function subscribeToCustomerFirestoreHistory(
     });
     return () => undefined;
   }
+  void ensureFirestoreNetworkOnline();
 
   const custIdLower = customer.id.trim().toLowerCase();
   const custCodeLower = customer.customerCode.trim().toLowerCase();
@@ -933,6 +939,7 @@ export async function saveOltBillingMergedToFirestore(
       'Firestore দৈনিক ফ্রি Write কোটা সীমা পূর্ণ হয়েছে — লোকাল ও সার্ভার ব্যাকআপে ডেটা নিরাপদ আছে, কোটা রিসেটের পর আবার সিঙ্ক হবে।'
     );
   }
+  await ensureFirestoreNetworkOnline();
 
   const nowIso = new Date().toISOString();
   const mergedPath = 'olt_billing_merged';
@@ -1092,6 +1099,7 @@ export function subscribeToOltBillingMerged(
     onUpdate({ rows: [], syncMeta: null });
     return () => undefined;
   }
+  void ensureFirestoreNetworkOnline();
 
   let latestRows: OltBillingMergedFirestoreRow[] = [];
   let latestMeta: OltSyncMetaFirestoreDoc | null = null;
@@ -1339,6 +1347,7 @@ export async function saveWorkspaceChunksClientToFirestore(params: {
   if (isFirestoreWritePaused()) {
     return { savedChunks: 0, totalChunks: 0, quotaPaused: true };
   }
+  await ensureFirestoreNetworkOnline();
 
   const nowMs =
     typeof params.updatedAtMs === 'number' && Number.isFinite(params.updatedAtMs)
@@ -1648,6 +1657,7 @@ export async function fetchWorkspaceRecoveryChunksFromFirestore(): Promise<Fires
   if (!user) {
     return { authenticated: false, uid: null, chunks: [], updatedAtMs: 0, errors: [] };
   }
+  await ensureFirestoreNetworkOnline();
 
   const chunks: FirestoreRecoveryChunk[] = [];
   const errors: string[] = [];
@@ -1789,6 +1799,7 @@ export async function saveWorkspaceSnapshotClientToFirestore(
   if (isFirestoreWritePaused()) {
     return { saved: false, updatedAtMs: 0, quotaPaused: true };
   }
+  await ensureFirestoreNetworkOnline();
 
   const nowMs =
     typeof snapshot.updatedAtMs === 'number' && Number.isFinite(snapshot.updatedAtMs)
@@ -1901,6 +1912,7 @@ export async function loadWorkspaceSnapshotClientFromFirestore(): Promise<{
   if (!user) {
     return { snapshot: null, updatedAtMs: 0 };
   }
+  await ensureFirestoreNetworkOnline();
 
   const path = `workspace_snapshots/${user.uid}`;
   try {
@@ -1938,6 +1950,7 @@ export async function saveCompanyProfileToFirestore(
   if (!user || isFirestoreWritePaused()) {
     return { saved: false, quotaPaused: isFirestoreWritePaused() };
   }
+  await ensureFirestoreNetworkOnline();
   const path = `company_settings/${user.uid}`;
   try {
     const ref = doc(db, 'company_settings', user.uid);
@@ -1970,6 +1983,7 @@ export async function saveCompanyProfileToFirestore(
 export async function loadCompanyProfileFromFirestore(): Promise<CompanyProfileSettings | null> {
   const user = auth.currentUser;
   if (!user) return null;
+  await ensureFirestoreNetworkOnline();
   const path = `company_settings/${user.uid}`;
   try {
     const snap = await getDoc(doc(db, 'company_settings', user.uid));
@@ -1997,6 +2011,7 @@ export async function saveTeamProfilesToFirestore(
   if (!user || isFirestoreWritePaused()) {
     return { saved: 0, quotaPaused: isFirestoreWritePaused() };
   }
+  await ensureFirestoreNetworkOnline();
   const colPath = 'team_profiles';
   let saved = 0;
   try {
@@ -2050,6 +2065,7 @@ export async function saveTeamProfilesToFirestore(
 export async function loadTeamProfilesFromFirestore(): Promise<TeamMemberProfile[]> {
   const user = auth.currentUser;
   if (!user) return [];
+  await ensureFirestoreNetworkOnline();
   const colPath = 'team_profiles';
   try {
     const snap = await getDocs(
@@ -2094,5 +2110,51 @@ export async function loadTeamProfilesFromFirestore(): Promise<TeamMemberProfile
     return list;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, colPath);
+  }
+}
+
+export async function savePowerLossDailyReportToFirestore(
+  entry: DailyPowerLossLogEntry
+): Promise<{ saved: boolean; quotaPaused?: boolean }> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || isFirestoreWritePaused()) {
+    return { saved: false, quotaPaused: isFirestoreWritePaused() };
+  }
+  await ensureFirestoreNetworkOnline();
+  const safeDocId = sanitizeId(`${user.uid}_${entry.id}`, 'pl_daily');
+  const path = `power_loss_daily_reports/${safeDocId}`;
+  try {
+    const ref = doc(db, 'power_loss_daily_reports', safeDocId);
+    const existingSnap = await getDoc(ref);
+    const payload = {
+      reportId: clip(entry.id, 128, safeDocId),
+      dateKey: clip(entry.dateKey, 10, '2026-01-01'),
+      dateLabel: clip(entry.dateLabel, 24, '01/01/2026'),
+      timeLabel: clip(entry.timeLabel, 24, '12:00:00 PM'),
+      generatedAt: clip(entry.generatedAt, 64, new Date().toISOString()),
+      trigger: entry.trigger,
+      status: entry.status,
+      groupUrl: clip(entry.groupUrl, 300, ''),
+      thresholdDbm: Math.min(0, Math.max(-45, Number(entry.thresholdDbm) || -23)),
+      totalFlagged: Math.max(0, Math.round(Number(entry.totalFlagged) || 0)),
+      syncedCustomerCount: Math.max(0, Math.round(Number(entry.syncedCustomerCount) || 0)),
+      criticalCount: Math.max(0, Math.round(Number(entry.criticalCount) || 0)),
+      excessLossCount: Math.max(0, Math.round(Number(entry.excessLossCount) || 0)),
+      losCount: Math.max(0, Math.round(Number(entry.losCount) || 0)),
+      reportText: String(entry.reportText || '').slice(0, 60000),
+      ownerUid: user.uid,
+      updatedAt: serverTimestamp(),
+    };
+    if (existingSnap.exists()) {
+      await setDoc(ref, payload, { merge: true });
+    } else {
+      await setDoc(ref, { ...payload, createdAt: serverTimestamp() });
+    }
+    return { saved: true };
+  } catch (error) {
+    if (tripQuotaCircuitBreaker(error)) {
+      return { saved: false, quotaPaused: true };
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

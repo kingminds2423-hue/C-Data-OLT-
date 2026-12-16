@@ -1,4 +1,9 @@
 import { OnuDevice, OnuStatus } from '../types/olt';
+import {
+  deriveSyntheticMacFromSn,
+  getDefaultModelForPonTech,
+  inferPonTechnology,
+} from './ponTechUtils';
 
 export interface OltBulkParseResult {
   onus: OnuDevice[];
@@ -12,10 +17,18 @@ function normalizeMac(raw: string): string | null {
   return cleaned.match(/.{2}/g)?.join(':') || null;
 }
 
+function extractGponSn(raw: string): string | null {
+  const vendorSn = raw.match(/\b([A-Z]{4}[0-9A-F]{8})\b/i);
+  if (vendorSn) return vendorSn[1].toUpperCase();
+  const hex16 = raw.match(/\b([0-9A-F]{16})\b/i);
+  if (hex16) return hex16[1].toUpperCase();
+  return null;
+}
+
 function normalizePonPort(raw: string, fallbackIndex: number): string {
-  const m = raw.match(/(?:PON|EPON|GPON)?\s*0?\/?0?\/?([1-4])/i);
+  const m = raw.match(/(?:PON|EPON|GPON|XGPON)?\s*0?\/?0?\/?(1[0-6]|[1-9])\b/i);
   if (m) return `PON${m[1]}`;
-  const m2 = raw.match(/\bPON\s*([1-4])\b/i);
+  const m2 = raw.match(/\b(?:PON|EPON|GPON)\s*(1[0-6]|[1-9])\b/i);
   if (m2) return `PON${m2[1]}`;
   return `PON${((fallbackIndex % 4) + 1)}`;
 }
@@ -104,6 +117,7 @@ function makeOnuFromFields(
     rxMbps?: number;
     txMbps?: number;
     location?: string;
+    ponPortLabel?: string;
     ponTechnology?: string;
     offlineReason?: string;
     uptime?: string;
@@ -135,12 +149,13 @@ function makeOnuFromFields(
       ? Number((rxMbps * 0.34).toFixed(1))
       : 0;
   const trafficActive = isOnline && rxMbps > 0.05;
-  const rawTech = (partial.ponTechnology || '').trim();
-  const tech = /xpon|511g|xgs|x-pon/i.test(rawTech)
-    ? 'XPON'
-    : /gpon/i.test(rawTech)
-    ? 'GPON'
-    : 'EPON';
+  const tech = inferPonTechnology({
+    ponTechnology: partial.ponTechnology,
+    model: partial.model,
+    sn: partial.sn,
+    ponPortLabel: partial.ponPortLabel || partial.ponPortId,
+    location: partial.location,
+  });
   const cleanHost = partial.oltHost?.trim() || undefined;
   const hostSlug = cleanHost ? cleanHost.replace(/[^a-zA-Z0-9]/g, '_') : `s${seq}`;
   const resolvedSplitter =
@@ -161,12 +176,12 @@ function makeOnuFromFields(
     ponPortId: partial.ponPortId,
     onuIndex: partial.onuIndex,
     name: partial.name || `${partial.ponPortId}-ONU-${partial.onuIndex}`,
-    model: partial.model || 'FD511G-X',
+    model: partial.model?.trim() || getDefaultModelForPonTech(tech),
     mac: partial.mac,
     ...(partial.clientMacs && partial.clientMacs.length > 0
       ? { clientMacs: partial.clientMacs }
       : {}),
-    sn: partial.sn || `CDTC${partial.mac.replace(/:/g, '').slice(-8)}`,
+    sn: partial.sn?.trim() || `CDTC${partial.mac.replace(/:/g, '').slice(-8)}`,
     ip: `192.168.${80 + ponNum}.${10 + (partial.onuIndex % 240)}`,
     status: partial.status,
     active: isOnline,
@@ -224,8 +239,10 @@ export function parseOltBulkText(rawText: string): OltBulkParseResult {
       const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.onus) ? parsed.onus : [];
       if (arr.length > 0) {
         const onus: OnuDevice[] = arr.map((item: Record<string, unknown>, idx: number) => {
+          const itemSn = item.sn ? String(item.sn).trim() : '';
           const mac =
             normalizeMac(String(item.mac || '')) ||
+            (itemSn ? deriveSyntheticMacFromSn(itemSn) : '') ||
             `E0:67:B3:99:${((idx >> 8) & 0xff).toString(16).padStart(2, '0').toUpperCase()}:${(
               idx & 0xff
             )
@@ -242,7 +259,8 @@ export function parseOltBulkText(rawText: string): OltBulkParseResult {
               : item.distanceMeters !== undefined
               ? Number(item.distanceMeters) / 1000
               : 1.2;
-          const pon = normalizePonPort(String(item.ponPortId || item.pon || ''), idx);
+          const rawPonLabel = String(item.ponPortId || item.pon || '');
+          const pon = normalizePonPort(rawPonLabel, idx);
           const status = normalizeStatus(String(item.status || ''), rx);
           const clientMacs = Array.isArray(item.clientMacs)
             ? item.clientMacs
@@ -252,11 +270,12 @@ export function parseOltBulkText(rawText: string): OltBulkParseResult {
           return makeOnuFromFields(
             {
               ponPortId: pon,
+              ponPortLabel: rawPonLabel,
               onuIndex: Number(item.onuIndex) || idx + 1,
               name: String(item.name || item.description || `ONU-${idx + 1}`),
               mac,
               clientMacs,
-              sn: item.sn ? String(item.sn) : undefined,
+              sn: itemSn || undefined,
               model: item.model ? String(item.model) : undefined,
               status,
               rxPowerDbm: Number.isFinite(rx as number) ? rx : null,
@@ -289,11 +308,11 @@ export function parseOltBulkText(rawText: string): OltBulkParseResult {
     }
   }
 
-  // Preprocess raw C-DATA sidebar tree HTML (subonu1..subonu4 with <li id=... title=ONU1[MAC]> + li2-img1/2.png)
+  // Preprocess raw C-DATA sidebar tree HTML (subonu1..subonu16 with <li id=... title=ONU1[MAC/SN]> + li2-img1/2.png)
   const sidebarOnus: OnuDevice[] = [];
-  if (/subonu[1-4]/i.test(trimmed) && /<li\b/i.test(trimmed)) {
-    const seenSideMacs = new Set<string>();
-    const secRe = /id=["']?subonu([1-4])["']?[^>]*>([\s\S]*?)<\/ul>/gi;
+  if (/subonu([1-9]\d*)/i.test(trimmed) && /<li\b/i.test(trimmed)) {
+    const seenSideKeys = new Set<string>();
+    const secRe = /id=["']?subonu([1-9]\d*)["']?[^>]*>([\s\S]*?)<\/ul>/gi;
     let secM: RegExpExecArray | null;
     while ((secM = secRe.exec(trimmed)) !== null) {
       const ponPortId = `PON${secM[1]}`;
@@ -302,15 +321,24 @@ export function parseOltBulkText(rawText: string): OltBulkParseResult {
       for (const lm of section.matchAll(/<li\b([^>]*)>([\s\S]*?)<\/li>/gi)) {
         const attrs = lm[1];
         const inner = lm[2];
-        const macM = `${attrs} ${inner}`.match(/([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}/);
-        const mac = macM ? normalizeMac(macM[0]) : null;
-        if (!mac || seenSideMacs.has(mac)) continue;
-        seenSideMacs.add(mac);
+        const combined = `${attrs} ${inner}`;
+        const macM = combined.match(/([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}/);
+        const rawSn = extractGponSn(combined);
+        const mac = macM ? normalizeMac(macM[0]) : rawSn ? deriveSyntheticMacFromSn(rawSn) : null;
+        if (!mac) continue;
+        const dedupeKey = `${ponPortId}:${mac}`;
+        if (seenSideKeys.has(dedupeKey)) continue;
+        seenSideKeys.add(dedupeKey);
         const titleM = attrs.match(/\btitle=['"]?([^\n>'"]+)['"]?/i);
         const name = (titleM?.[1] || `ONU${idx}`).replace(/\[[^\]]*\]/g, '').trim();
         const onuIdxM = name.match(/(\d+)$/);
         const onuIndex = onuIdxM ? parseInt(onuIdxM[1], 10) : idx;
         const isUp = /li2-img2\.png/i.test(inner);
+        const inferredTech = /\bxpon\b/i.test(combined)
+          ? 'XPON'
+          : /\bgpon\b/i.test(combined) || (rawSn && !macM)
+          ? 'GPON'
+          : undefined;
         sidebarOnus.push(
           makeOnuFromFields(
             {
@@ -318,11 +346,12 @@ export function parseOltBulkText(rawText: string): OltBulkParseResult {
               onuIndex,
               name,
               mac,
+              sn: rawSn || undefined,
               status: isUp ? 'Online' : 'Offline',
               rxPowerDbm: null,
               txPowerDbm: null,
               distanceKm: 1.1,
-              ponTechnology: 'EPON',
+              ponTechnology: inferredTech,
             },
             sidebarOnus.length + 1
           )
@@ -378,7 +407,11 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
     const line = lines[idx];
     const lower = line.toLowerCase();
     if (
-      (lower.includes('mac') || (lower.includes('pon') && (lower.includes('rx') || lower.includes('onu')))) &&
+      (lower.includes('mac') ||
+        lower.includes('sn') ||
+        lower.includes('serial') ||
+        (lower.includes('pon') &&
+          (lower.includes('rx') || lower.includes('onu') || lower.includes('ont')))) &&
       (line.includes(',') || line.includes('\t'))
     ) {
       const testDelim: ',' | '\t' = line.includes('\t') ? '\t' : ',';
@@ -402,17 +435,18 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
     };
 
     const iPon = col(['pon_port', 'pon', 'port']);
-    const iId = col(['onu_id', 'onuid', 'onu index', 'index', 'sl', 'id']);
-    const iName = col(['onu_name', 'name', 'desc', 'label', 'user', 'client', 'customer', 'নাম']);
+    const iId = col(['onu_id', 'ont_id', 'onuid', 'ontid', 'onu index', 'index', 'sl', 'id']);
+    const iName = col(['onu_name', 'ont_name', 'name', 'desc', 'label', 'user', 'client', 'customer', 'নাম']);
     const iClientMacs = col(['client_macs', 'client_mac', 'router_mac', 'fdb_mac']);
     const iMac = (() => {
       const exactIdx = headers.findIndex((h, idx) => idx !== iClientMacs && (h === 'mac' || h === 'onu_mac'));
       if (exactIdx >= 0) return exactIdx;
       return headers.findIndex((h, idx) => idx !== iClientMacs && h.includes('mac'));
     })();
-    const iSn = col(['sn', 'serial']);
+    const iSn = col(['ont_sn', 'onu_sn', 'gpon_sn', 'sn', 'serial']);
     const iStatus = col([
       'onu_status',
+      'ont_status',
       'oper_status',
       'run_state',
       'online',
@@ -432,13 +466,13 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
     const iDown = col(['down', 'rx_mbps']);
     const iUp = col(['up', 'tx_mbps']);
     const iLoc = col(['loc', 'area', 'addr']);
-    const iTech = col(['tech', 'pon_tech', 'type', 'mode', 'xpon', 'epon']);
+    const iTech = col(['pon_tech', 'pon_mode', 'ont_type', 'onu_type', 'tech', 'type', 'mode', 'xpon', 'gpon', 'epon']);
     const iReason = col(['offlinereason', 'offline_reason', 'reason']);
     const iUptime = col(['uptime', 'duration', 'registime']);
     const iTemp = col(['temp_c', 'temp']);
     const iVolt = col(['voltage_v', 'voltage', 'volt']);
     const iBias = col(['bias_ma', 'bias']);
-    const iModel = col(['model']);
+    const iModel = col(['model', 'eqid', 'ont_model', 'onu_model']);
     const iLastOn = col(['last_online', 'lastonline']);
     const iLastOff = col(['last_offline', 'lastoffline']);
     const iSplitter = col(['splitter', 'splitter_ratio']);
@@ -451,9 +485,13 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
 
       const rawMac = iMac >= 0 ? cells[iMac] || '' : lines[r];
       const macMatch = rawMac.match(/([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|([0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}/);
-      const mac = macMatch ? normalizeMac(macMatch[0]) : normalizeMac(rawMac);
+      const rawSnVal = iSn >= 0 ? (cells[iSn] || '').trim() : '';
+      const parsedSn = rawSnVal || extractGponSn(lines[r]) || '';
+      const mac =
+        (macMatch ? normalizeMac(macMatch[0]) : normalizeMac(rawMac)) ||
+        (parsedSn ? deriveSyntheticMacFromSn(parsedSn) : null);
       const rowOltHost = iOltHost >= 0 && cells[iOltHost] ? cells[iOltHost].trim() : '';
-      const dedupeKey = `${rowOltHost}::${mac || ''}`;
+      const dedupeKey = `${rowOltHost}::${mac || ''}::${parsedSn}`;
       if (!mac || seenMacs.has(dedupeKey)) continue;
       seenMacs.add(dedupeKey);
 
@@ -469,7 +507,8 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
             )
           : [];
 
-      const ponPortId = normalizePonPort(iPon >= 0 ? cells[iPon] || '' : lines[r], parsedOnus.length);
+      const rawPonCell = iPon >= 0 ? cells[iPon] || '' : lines[r];
+      const ponPortId = normalizePonPort(rawPonCell, parsedOnus.length);
       ponCounters[ponPortId] = (ponCounters[ponPortId] || 0) + 1;
 
       const rxRaw = iRx >= 0 ? parseFloat((cells[iRx] || '').replace(/[^0-9.-]/g, '')) : NaN;
@@ -513,7 +552,7 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
             name: (iName >= 0 ? cells[iName] : '') || `Line-${ponPortId}-${onuIndex}`,
             mac,
             clientMacs,
-            sn: iSn >= 0 ? cells[iSn] : undefined,
+            sn: parsedSn || undefined,
             model: iModel >= 0 && cells[iModel] ? cells[iModel] : undefined,
             status,
             rxPowerDbm,
@@ -523,6 +562,7 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
             rxMbps: explicitInactive ? 0 : Number.isFinite(downParsed) ? downParsed : undefined,
             txMbps: explicitInactive ? 0 : Number.isFinite(upParsed) ? upParsed : undefined,
             location: iLoc >= 0 ? cells[iLoc] : undefined,
+            ponPortLabel: iPon >= 0 ? cells[iPon] : undefined,
             ponTechnology: iTech >= 0 && cells[iTech] ? cells[iTech] : undefined,
             offlineReason: iReason >= 0 && cells[iReason] ? cells[iReason] : undefined,
             uptime: iUptime >= 0 && cells[iUptime] ? cells[iUptime] : undefined,
@@ -545,26 +585,35 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
     }
   }
 
-  // 2. Smart unstructured C-Data Web UI copy-paste / CLI dump parser
+  // 2. Smart unstructured C-Data Web UI copy-paste / CLI dump parser (supports EPON MAC & GPON SN)
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const macMatch = line.match(
       /([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|([0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}/
     );
-    if (!macMatch) continue;
+    const snMatch = !macMatch ? extractGponSn(line) : extractGponSn(line);
+    if (!macMatch && !snMatch) continue;
 
-    const mac = normalizeMac(macMatch[0]);
-    if (!mac || seenMacs.has(mac)) continue;
-    seenMacs.add(mac);
+    const mac = macMatch
+      ? normalizeMac(macMatch[0])
+      : snMatch
+      ? deriveSyntheticMacFromSn(snMatch)
+      : null;
+    if (!mac) continue;
+    const dedupeKey = `${mac}::${snMatch || ''}`;
+    if (seenMacs.has(dedupeKey)) continue;
+    seenMacs.add(dedupeKey);
 
-    const ponMatch = line.match(/(?:PON|EPON|GPON)?\s*0\/0\/([1-4])|PON\s*([1-4])/i);
+    const ponMatch = line.match(
+      /(?:PON|EPON|GPON|XGPON)?\s*0\/0\/(1[0-6]|[1-9])\b|\b(?:GPON|EPON|PON)\s*(1[0-6]|[1-9])\b/i
+    );
     const ponPortId = ponMatch
       ? `PON${ponMatch[1] || ponMatch[2]}`
       : normalizePonPort(line, parsedOnus.length);
     ponCounters[ponPortId] = (ponCounters[ponPortId] || 0) + 1;
 
     // Extract OLT/ONU index (e.g. 0/0/1:14 or 0/0/1/14)
-    const idMatch = line.match(/0\/0\/[1-4]\s*[:/]\s*(\d+)/) || line.match(/^\s*(\d{1,3})\s+/);
+    const idMatch = line.match(/0\/0\/(?:1[0-6]|[1-9])\s*[:/]\s*(\d+)/) || line.match(/^\s*(\d{1,3})\s+/);
     const onuIndex = idMatch ? parseInt(idMatch[1], 10) : ponCounters[ponPortId];
 
     // Extract optical powers (-35 to +8 dBm)
@@ -584,9 +633,15 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
       distanceKm = parseInt(meterMatch[1], 10) / 1000;
     }
 
-    // Extract subscriber / ONU name token (longest alpha-dash token not matching status/mac/pon)
+    const techMatch = line.match(/\b(XPON|GPON|GEPON|EPON)\b/i);
+    const modelMatch = line.match(
+      /\b(FD511G-X|FD514G|FD60\d\w*|F660V?[\d.]*|F601\w*|F670\w*|HG8\d{3}\w*|EG8\d{3}\w*|HG102\w*|245Q|FD10\d\w*|FD20\d\w*)\b/i
+    );
+
+    // Extract subscriber / ONU name token (longest alpha-dash token not matching status/mac/pon/sn)
     const tokens = line
-      .replace(macMatch[0], ' ')
+      .replace(macMatch?.[0] || '', ' ')
+      .replace(snMatch || '', ' ')
       .split(/[\t,|]+|\s{2,}/)
       .map((t) => t.trim())
       .filter(Boolean);
@@ -595,8 +650,9 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
       tokens.find(
         (t) =>
           /[a-zA-Z\u0980-\u09FF]{2,}/.test(t) &&
-          !/^(online|offline|los|dying|up|down|pon|epon|gpon|dbm)$/i.test(t) &&
-          !/^0\/0\/[1-4]/.test(t)
+          !/^(online|offline|los|dying|up|down|pon|epon|gpon|xpon|gepon|dbm)$/i.test(t) &&
+          !/^0\/0\/\d+/.test(t) &&
+          !(modelMatch && t.toLowerCase() === modelMatch[1].toLowerCase())
       ) || `${ponPortId}-ONU-${onuIndex}`;
 
     // Strip candidate name/location before inferring status so words inside names don't trigger Online
@@ -609,9 +665,13 @@ function splitDelimitedOltRow(line: string, delim: ',' | '\t'): string[] {
       makeOnuFromFields(
         {
           ponPortId,
+          ponPortLabel: ponMatch?.[0] || line,
           onuIndex,
           name: candidateName.slice(0, 40),
           mac,
+          sn: snMatch || undefined,
+          model: modelMatch?.[1] || undefined,
+          ponTechnology: techMatch?.[1] || (!macMatch && snMatch ? 'GPON' : undefined),
           status,
           rxPowerDbm,
           txPowerDbm: status === 'Online' ? 2.1 : null,

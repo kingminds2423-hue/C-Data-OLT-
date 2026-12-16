@@ -18,6 +18,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Router,
   Search,
   Sparkles,
   Trash2,
@@ -29,6 +30,7 @@ import {
 import {
   BillingPortalSummary,
   CustomerProfile,
+  CustomerRouterConfig,
   FieldWorkOrder,
   OltPort,
   OltSystemInfo,
@@ -57,6 +59,7 @@ import { CustomerHistoricalTrendsChart } from './CustomerHistoricalTrendsChart';
 import { CustomerOltSearchPanel } from './CustomerOltSearchPanel';
 import { CustomerSpeedTestModal } from './CustomerSpeedTestModal';
 import { OnuGeographicOverlay, normalizeOnuLocation } from './OnuGeographicOverlay';
+import { RemoteRouterSetupModal } from './RemoteRouterSetupModal';
 import { buildCustomerOnuIndex } from '../utils/customerOnuMatcher';
 
 interface CustomerManagementViewProps {
@@ -145,6 +148,10 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
   const [speedTestTarget, setSpeedTestTarget] = useState<{
     customer: CustomerProfile;
     onu?: OnuDevice;
+  } | null>(null);
+  const [remoteRouterTarget, setRemoteRouterTarget] = useState<{
+    customer: CustomerProfile;
+    onu?: OnuDevice | null;
   } | null>(null);
   const [copiedRowCode, setCopiedRowCode] = useState<string | null>(null);
   const [selectedTrendCustomerId, setSelectedTrendCustomerId] = useState<string>('');
@@ -1053,8 +1060,11 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
         onInspectLine={onInspectLine}
         onOpenFiberAudit={onOpenFiberAudit}
         onEditCustomer={openEditModal}
+        onUpdateCustomer={onUpdateCustomer}
+        onOpenRemoteRouter={(customer, onu) => setRemoteRouterTarget({ customer, onu })}
         onSaveSpeedTestResult={onSaveSpeedTestResult}
         onUpdateCustomerSpeedLink={onUpdateCustomerSpeedLink}
+        readOnly={readOnly}
       />
 
       {/* Filters & Search Toolbar */}
@@ -1457,6 +1467,21 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
                       </td>
 
                       <td className="py-3 px-4 text-right whitespace-nowrap space-x-1">
+                        <button
+                          type="button"
+                          onClick={() => setRemoteRouterTarget({ customer: cust, onu })}
+                          title="Remote Router Login & Setup (দূর থেকে কাস্টমারের রাউটারে লগইন ও সেট-আপ)"
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded font-medium cursor-pointer align-middle border ${
+                            cust.remoteRouter?.setupStatus === 'ready'
+                              ? 'bg-sky-600/90 hover:bg-sky-500 text-white border-sky-400/50'
+                              : cust.sessionIp
+                              ? 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border-sky-500/40'
+                              : 'bg-slate-700/60 hover:bg-slate-600/80 text-slate-200 border-slate-500/40'
+                          }`}
+                        >
+                          <Router className="w-3 h-3" />
+                          <span>Router</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => setSpeedTestTarget({ customer: cust, onu })}
@@ -2048,6 +2073,23 @@ export const CustomerManagementView: React.FC<CustomerManagementViewProps> = Rea
           onInspectLine={onInspectLine}
           onUpdateCustomerSpeedLink={onUpdateCustomerSpeedLink}
           onClose={() => setSpeedTestTarget(null)}
+        />
+      )}
+
+      {remoteRouterTarget && (
+        <RemoteRouterSetupModal
+          customer={
+            customers.find((c) => c.id === remoteRouterTarget.customer.id) ||
+            remoteRouterTarget.customer
+          }
+          linkedOnu={remoteRouterTarget.onu}
+          readOnly={readOnly}
+          onSaveRouterConfig={(customerId: string, config: CustomerRouterConfig) => {
+            if (!customerId.startsWith('temp-')) {
+              onUpdateCustomer(customerId, { remoteRouter: config });
+            }
+          }}
+          onClose={() => setRemoteRouterTarget(null)}
         />
       )}
     </div>

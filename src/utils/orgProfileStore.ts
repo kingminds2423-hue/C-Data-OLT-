@@ -331,6 +331,7 @@ export function mapNavTabToPortalPermission(tab: NavTab): PortalPermissionKey | 
     case 'deployment':
       return 'olt';
     case 'cable-auditor':
+    case 'power-loss-portal':
       return 'fiberAuditor';
     case 'field-staff':
       return 'complaints';
@@ -356,6 +357,13 @@ export function canProfileAccessTab(
   if (!profile || profile.role === 'admin') return true;
   // Configuration & Maintenance edit areas are admin-only unless explicitly allowed in otherPortals (and even then strictly read-only)
   if (tab === 'my-dashboard') return true;
+  if (tab === 'power-loss-portal') {
+    return Boolean(
+      profile.allowedPortals?.olt ||
+        profile.allowedPortals?.fiberAuditor ||
+        profile.allowedPortals?.billing
+    );
+  }
   if (tab === 'live-olt') {
     return Object.values(profile.allowedPortals).some(Boolean);
   }

@@ -37,7 +37,7 @@ const SHELL_CACHE = 'olt-sync-shell-v5';
 const ASSET_CACHE = 'olt-sync-assets-v5';
 const FONT_CACHE = 'olt-sync-fonts-v1';
 const RECOVER_CONNECTION_TAG = 'recover-connection';
-const FALLBACK_SW_VERSION = '2026.12.05-v15';
+const FALLBACK_SW_VERSION = '2026.12.15-v16';
 const NAV_NETWORK_TIMEOUT_MS = 1200;
 const ASSET_NETWORK_TIMEOUT_MS = 1500;
 const updateChannelPorts = new Set<MessagePort>();
@@ -165,6 +165,8 @@ async function areHtmlAssetsCached(shellRes: Response): Promise<boolean> {
 
     const assetCache = await caches.open(ASSET_CACHE);
     let cachedCount = 0;
+    let hasMainEntryJs = false;
+    let hasMainEntryCss = false;
     for (const u of criticalAssets) {
       const parsed = new URL(u, sw.location.origin);
       if (parsed.origin !== sw.location.origin) continue;
@@ -173,12 +175,28 @@ async function areHtmlAssetsCached(shellRes: Response): Promise<boolean> {
         (await assetCache.match(parsed.pathname));
       if (matched) {
         cachedCount += 1;
-      } else if (parsed.pathname.startsWith('/assets/')) {
-        // Production hashed bundles must all be present for safe instant boot
-        return false;
+        if (
+          parsed.pathname.includes('/assets/index-') &&
+          parsed.pathname.endsWith('.js')
+        ) {
+          hasMainEntryJs = true;
+        }
+        if (
+          parsed.pathname.includes('/assets/index-') &&
+          parsed.pathname.endsWith('.css')
+        ) {
+          hasMainEntryCss = true;
+        }
+        if (parsed.pathname.endsWith('/src/main.tsx')) {
+          hasMainEntryJs = true;
+        }
       }
     }
-    // In dev mode, having the primary entry module (/src/main.tsx) cached suffices to boot fast
+    // Require main entry JS + CSS when built for production, or entry module in dev,
+    // without blocking 0ms boot if optional modulepreload chunks are still warming.
+    if (criticalAssets.some((u) => u.includes('/assets/index-'))) {
+      return hasMainEntryJs && hasMainEntryCss;
+    }
     return cachedCount > 0;
   } catch {
     return false;
@@ -992,15 +1010,25 @@ async function fetchHealthyShellWithRetry(timeoutMs: number): Promise<Response |
   return tryOnce();
 }
 
+async function unwrapNonRedirectedResponse(res: Response): Promise<Response> {
+  if (!res.redirected) return res;
+  const body = await res.clone().arrayBuffer();
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: new Headers(res.headers),
+  });
+}
+
 async function handleNavigationRequest(event: any): Promise<Response> {
   const cache = await caches.open(SHELL_CACHE);
   const cachedShell = await findHealthyCachedShell();
 
-  // If a verified cached shell AND its JS/CSS assets are already cached,
+  // If a verified cached shell AND its main JS/CSS assets are already cached,
   // boot immediately (0ms) so Android WebAPK NEVER stalls on Cloud Run cold start.
   if (cachedShell && (await areHtmlAssetsCached(cachedShell))) {
     event.waitUntil(revalidateShellInBackground(cache, cachedShell));
-    return cachedShell;
+    return unwrapNonRedirectedResponse(cachedShell);
   }
 
   // If cachedShell exists (even if secondary chunks are still warming), try a quick 900ms network check;
@@ -1009,18 +1037,19 @@ async function handleNavigationRequest(event: any): Promise<Response> {
     try {
       const fresh = await fetchWithTimeout('/index.html?__sw_live=' + Date.now(), 900);
       if (await isHealthyAppHtml(fresh)) {
-        const assetsReady = await warmAssetsFromHtmlResponse(fresh.clone());
+        const cleanFresh = await unwrapNonRedirectedResponse(fresh);
+        const assetsReady = await warmAssetsFromHtmlResponse(cleanFresh.clone());
         if (assetsReady) {
-          await cache.put('/index.html', fresh.clone());
-          await cache.put('/', fresh.clone());
-          return fresh;
+          await cache.put('/index.html', cleanFresh.clone());
+          await cache.put('/', cleanFresh.clone());
+          return cleanFresh;
         }
       }
     } catch {
       // Container asleep or offline — boot cached shell immediately
     }
     event.waitUntil(revalidateShellInBackground(cache, cachedShell));
-    return cachedShell;
+    return unwrapNonRedirectedResponse(cachedShell);
   }
 
   // No cached shell yet: pass the browser navigation request through to network.
@@ -1032,10 +1061,11 @@ async function handleNavigationRequest(event: any): Promise<Response> {
       return netRes;
     }
     if (await isHealthyAppHtml(netRes)) {
-      await cache.put('/index.html', netRes.clone());
-      await cache.put('/', netRes.clone());
-      event.waitUntil(warmAssetsFromHtmlResponse(netRes.clone()));
-      return netRes;
+      const cleanNet = await unwrapNonRedirectedResponse(netRes);
+      await cache.put('/index.html', cleanNet.clone());
+      await cache.put('/', cleanNet.clone());
+      event.waitUntil(warmAssetsFromHtmlResponse(cleanNet.clone()));
+      return cleanNet;
     }
 
     const ct = (netRes.headers.get('content-type') || '').toLowerCase();
@@ -1047,10 +1077,11 @@ async function handleNavigationRequest(event: any): Promise<Response> {
     if (netRes.status >= 500 || isSplash) {
       const recovered = await fetchHealthyShellWithRetry(4500);
       if (recovered) {
-        await cache.put('/index.html', recovered.clone());
-        await cache.put('/', recovered.clone());
-        event.waitUntil(warmAssetsFromHtmlResponse(recovered.clone()));
-        return recovered;
+        const cleanRec = await unwrapNonRedirectedResponse(recovered);
+        await cache.put('/index.html', cleanRec.clone());
+        await cache.put('/', cleanRec.clone());
+        event.waitUntil(warmAssetsFromHtmlResponse(cleanRec.clone()));
+        return cleanRec;
       }
       return buildContainerWakingResponse();
     }
@@ -1059,10 +1090,11 @@ async function handleNavigationRequest(event: any): Promise<Response> {
   } catch {
     const recovered = await fetchHealthyShellWithRetry(3500);
     if (recovered) {
-      await cache.put('/index.html', recovered.clone());
-      await cache.put('/', recovered.clone());
-      event.waitUntil(warmAssetsFromHtmlResponse(recovered.clone()));
-      return recovered;
+      const cleanRec = await unwrapNonRedirectedResponse(recovered);
+      await cache.put('/index.html', cleanRec.clone());
+      await cache.put('/', cleanRec.clone());
+      event.waitUntil(warmAssetsFromHtmlResponse(cleanRec.clone()));
+      return cleanRec;
     }
     void registerRecoverConnectionSync();
     return buildOfflineFallbackResponse();
@@ -1188,12 +1220,15 @@ sw.addEventListener('fetch', (event: any) => {
 
   const url = new URL(req.url);
 
-  // Never intercept backend API, OLT CGI/HTML proxies, or the SW script itself
+  // Never intercept backend API, OLT CGI/HTML proxies, AI Studio cookie/auth routes, or the SW script itself
   if (
     url.origin === sw.location.origin &&
     (url.pathname.startsWith('/api/') ||
       url.pathname.startsWith('/cgi/') ||
       url.pathname.startsWith('/html/') ||
+      url.pathname.startsWith('/__') ||
+      url.pathname.startsWith('/_aistudio') ||
+      url.searchParams.has('return_url') ||
       url.pathname === '/health' ||
       url.pathname === '/sw.js' ||
       url.pathname === '/dev-sw.js')

@@ -15,6 +15,7 @@ import {
   Network,
   Phone,
   Radio,
+  Router,
   Search,
   Server,
   Sparkles,
@@ -24,12 +25,14 @@ import {
 } from 'lucide-react';
 import {
   CustomerProfile,
+  CustomerRouterConfig,
   OltPort,
   OltSystemInfo,
   OnuDevice,
   SpeedTestResult,
 } from '../types/olt';
 import { buildCustomerOnuIndex } from '../utils/customerOnuMatcher';
+import { getPonTechTextClass, resolveOnuPonTechnology } from '../utils/ponTechUtils';
 import {
   buildCustomerLifetimeSpeedTestLink,
   computeCustomerSpeedDiagnostics,
@@ -38,6 +41,7 @@ import {
 import { CustomerSpeedCheckGrid } from './CustomerSpeedCheckGrid';
 import { CustomerSpeedTestModal } from './CustomerSpeedTestModal';
 import { LiveCustomerSpeedometer } from './LiveCustomerSpeedometer';
+import { RemoteRouterSetupModal } from './RemoteRouterSetupModal';
 
 interface CustomerOltSearchPanelProps {
   systemInfo: OltSystemInfo;
@@ -49,12 +53,15 @@ interface CustomerOltSearchPanelProps {
   onOpenFiberAudit?: (onuId: string) => void;
   onOpenCustomersTab?: () => void;
   onEditCustomer?: (customer: CustomerProfile) => void;
+  onUpdateCustomer?: (id: string, patch: Partial<CustomerProfile>) => void;
+  onOpenRemoteRouter?: (customer: CustomerProfile, onu?: OnuDevice | null) => void;
   onSaveSpeedTestResult?: (result: SpeedTestResult) => void;
   onUpdateCustomerSpeedLink?: (
     customerCode: string,
     patch: { speedTestUrl?: string; autoSpeedTestEnabled?: boolean }
   ) => void;
   compactByDefault?: boolean;
+  readOnly?: boolean;
 }
 
 interface UnifiedSearchResult {
@@ -77,15 +84,22 @@ export const CustomerOltSearchPanel: React.FC<CustomerOltSearchPanelProps> = ({
   onOpenFiberAudit,
   onOpenCustomersTab,
   onEditCustomer,
+  onUpdateCustomer,
+  onOpenRemoteRouter,
   onSaveSpeedTestResult,
   onUpdateCustomerSpeedLink,
   compactByDefault = false,
+  readOnly = false,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [speedCheckTick, setSpeedCheckTick] = useState(0);
   const [visualGraphOpen, setVisualGraphOpen] = useState(false);
   const [copiedSpeedLink, setCopiedSpeedLink] = useState(false);
+  const [remoteRouterTarget, setRemoteRouterTarget] = useState<{
+    customer: CustomerProfile;
+    onu?: OnuDevice | null;
+  } | null>(null);
 
   const customerOnuIndex = useMemo(
     () => buildCustomerOnuIndex(onus, customers),
@@ -407,6 +421,23 @@ export const CustomerOltSearchPanel: React.FC<CustomerOltSearchPanelProps> = ({
                   </a>
                 </>
               )}
+              {fallbackModalCustomer && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onOpenRemoteRouter) {
+                      onOpenRemoteRouter(fallbackModalCustomer, activeOnu);
+                    } else {
+                      setRemoteRouterTarget({ customer: fallbackModalCustomer, onu: activeOnu });
+                    }
+                  }}
+                  title="Remote Router Login & Setup (দূর থেকে কাস্টমারের রাউটারে লগইন ও সেট-আপ)"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600/90 hover:bg-sky-500 text-white font-semibold cursor-pointer"
+                >
+                  <Router className="w-3 h-3" />
+                  <span>রিমোট রাউটার</span>
+                </button>
+              )}
               {activeCustomer && onEditCustomer && (
                 <button
                   type="button"
@@ -617,10 +648,15 @@ export const CustomerOltSearchPanel: React.FC<CustomerOltSearchPanelProps> = ({
                       <div className="text-white font-semibold mt-0.5">
                         {activeOnu.ponPortId} / #{activeOnu.onuIndex}
                       </div>
-                      <div className="text-[10px] text-cyan-300">
-                        {(activeOnu.ponTechnology || 'EPON').toUpperCase()}
-                        {activePonPort ? ` · ${activePonPort.speed}` : ''}
-                      </div>
+                      {(() => {
+                        const tech = resolveOnuPonTechnology(activeOnu);
+                        return (
+                          <div className={`text-[10px] ${getPonTechTextClass(tech)}`}>
+                            {tech}
+                            {activePonPort ? ` · ${activePonPort.speed}` : ''}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="rounded-lg bg-[#110C2E] border border-[#2A2166] px-2.5 py-2">
@@ -815,6 +851,21 @@ export const CustomerOltSearchPanel: React.FC<CustomerOltSearchPanelProps> = ({
           onInspectLine={onInspectLine}
           onUpdateCustomerSpeedLink={onUpdateCustomerSpeedLink}
           onClose={() => setVisualGraphOpen(false)}
+        />
+      )}
+
+      {/* Remote Router Login & Setup Modal (when used standalone without parent handler) */}
+      {remoteRouterTarget && (
+        <RemoteRouterSetupModal
+          customer={remoteRouterTarget.customer}
+          linkedOnu={remoteRouterTarget.onu}
+          readOnly={readOnly}
+          onSaveRouterConfig={(customerId: string, config: CustomerRouterConfig) => {
+            if (!customerId.startsWith('temp-')) {
+              onUpdateCustomer?.(customerId, { remoteRouter: config });
+            }
+          }}
+          onClose={() => setRemoteRouterTarget(null)}
         />
       )}
     </div>

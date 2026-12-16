@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -13,19 +13,14 @@ import {
   Ruler,
   SlidersHorizontal,
   TrendingUp,
-  X,
   Zap,
 } from 'lucide-react';
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
-import { OltPort, PonBandwidthSample } from '../types/olt';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
+import type { UplinkChartMetricTab, UplinkTrendPoint } from './UplinkTrendChartDrawer';
+const UplinkTrendChartDrawer = lazyWithRetry(() =>
+  import('./UplinkTrendChartDrawer').then((m) => ({ default: m.UplinkTrendChartDrawer }))
+);
+import { OltPort, OnuStatus, PonBandwidthSample } from '../types/olt';
 import {
   analyzeUplinkPort,
   loadUplinkConfigs,
@@ -52,21 +47,21 @@ interface UplinkApiInsightsPayload {
   uplinkPorts?: Array<Partial<OltPort> & { id: string }>;
 }
 
-interface UplinkTrendPoint {
-  time: string;
-  timestampMs: number;
-  downloadMbps: number;
-  uploadMbps: number;
-  totalMbps: number;
-  rxPowerDbm: number | null;
-  txPowerDbm: number | null;
-  pingMs: number | null;
+const BAR_COLLAPSED_KEY = 'olt_uplink_sfp_bar_collapsed_v1';
+
+type ChartMetricTab = UplinkChartMetricTab;
+
+function formatShortClock(d: Date): string {
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(
+    2,
+    '0'
+  )}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
-interface UplinkSfpBarProps {
+export interface UplinkSfpBarProps {
   ports: OltPort[];
   ponHistory?: PonBandwidthSample[];
-  oltPortalUrl?: string;
+  oltPortalUrl: string;
   lang?: 'en' | 'bn';
   isDemoMode?: boolean;
   autoSyncIntervalSec?: number;
@@ -74,17 +69,22 @@ interface UplinkSfpBarProps {
   onUpdatePort?: (portId: string, patch: Partial<OltPort>) => void;
   onOpenPortInsights?: (portId?: string) => void;
   onOpenSfpDisplay?: () => void;
-}
-
-const BAR_COLLAPSED_KEY = 'olt_uplink_sfp_bar_collapsed_v1';
-
-type ChartMetricTab = 'bandwidth' | 'optical' | 'ping';
-
-function formatShortClock(d: Date): string {
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(
-    2,
-    '0'
-  )}:${String(d.getSeconds()).padStart(2, '0')}`;
+  activeOnuCount?: number;
+  offlineOnuCount?: number;
+  totalOnuCount?: number;
+  activeOnuFilter?: OnuStatus | 'All' | 'Active' | 'Alarm' | null;
+  onQuickFilterOnus?: (filter: OnuStatus | 'All' | 'Active' | 'Alarm') => void;
+  chassisHealth?: {
+    temperatureC: number;
+    cpuPercent: number;
+    memoryPercent: number;
+    powerState?: string;
+    fanState?: string;
+    activeAlarmCount: number;
+    ponUpCount: number;
+    ponTotalCount: number;
+  };
+  onOpenChassisHealth?: () => void;
 }
 
 export const UplinkSfpBar: React.FC<UplinkSfpBarProps> = ({
@@ -98,6 +98,13 @@ export const UplinkSfpBar: React.FC<UplinkSfpBarProps> = ({
   onUpdatePort,
   onOpenPortInsights,
   onOpenSfpDisplay,
+  activeOnuCount = 0,
+  offlineOnuCount = 0,
+  totalOnuCount = 0,
+  activeOnuFilter = null,
+  onQuickFilterOnus,
+  chassisHealth,
+  onOpenChassisHealth,
 }) => {
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -617,7 +624,7 @@ export const UplinkSfpBar: React.FC<UplinkSfpBarProps> = ({
   return (
     <section
       aria-label="OLT Uplink SFP Information Bar"
-      className="bg-[#0C102E] border-b border-cyan-500/35 px-3 sm:px-6 py-2.5 shadow-md"
+      className="lg:sticky lg:top-[56px] z-20 bg-[#090D24]/95 backdrop-blur-xl border-b border-cyan-500/35 px-3 sm:px-6 py-2.5 shadow-md"
     >
       <div className="max-w-[1440px] mx-auto space-y-2.5">
         {/* Top Bar Control & Port Selector Strip */}
@@ -810,6 +817,178 @@ export const UplinkSfpBar: React.FC<UplinkSfpBarProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Quick-Filter Pill Bar for Active & Offline ONUs + Blinking Live Chassis Health Badge */}
+        {(onQuickFilterOnus || chassisHealth) && (
+          <div
+            role="group"
+            aria-label={lang === 'bn' ? 'ONU কুইক ফিল্টার ও চ্যাসিস হেলথ' : 'ONU Quick Filter & Chassis Health'}
+            className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1E2556]"
+          >
+            {onQuickFilterOnus ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="font-semibold text-[#9E97C8] mr-1">
+                  {lang === 'bn' ? 'ONU ফিল্টার:' : 'ONU Filter:'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onQuickFilterOnus('Active')}
+                  aria-pressed={activeOnuFilter === 'Active'}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-mono text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                    activeOnuFilter === 'Active'
+                      ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm shadow-emerald-500/25'
+                      : 'bg-[#0F172A] hover:bg-slate-800 text-emerald-300 border-emerald-500/40'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      activeOnuFilter === 'Active' ? 'bg-white' : 'bg-emerald-400'
+                    }`}
+                  />
+                  <span>{lang === 'bn' ? 'Active অনু' : 'Active ONUs'}</span>
+                  <span className="tabular-nums opacity-90">({activeOnuCount})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onQuickFilterOnus('Offline')}
+                  aria-pressed={activeOnuFilter === 'Offline'}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-mono text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                    activeOnuFilter === 'Offline'
+                      ? 'bg-rose-600 text-white border-rose-400 shadow-sm shadow-rose-500/25'
+                      : 'bg-[#0F172A] hover:bg-slate-800 text-rose-300 border-rose-500/40'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      activeOnuFilter === 'Offline' ? 'bg-white' : 'bg-rose-400'
+                    }`}
+                  />
+                  <span>{lang === 'bn' ? 'Offline অনু' : 'Offline ONUs'}</span>
+                  <span className="tabular-nums opacity-90">({offlineOnuCount})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onQuickFilterOnus('All')}
+                  aria-pressed={activeOnuFilter === 'All'}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-mono text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 border ${
+                    activeOnuFilter === 'All'
+                      ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm shadow-cyan-500/25'
+                      : 'bg-[#0F172A] hover:bg-slate-800 text-slate-200 border-slate-700/80'
+                  }`}
+                >
+                  <span>{lang === 'bn' ? 'সব ONU' : 'All ONUs'}</span>
+                  <span className="tabular-nums opacity-90">({totalOnuCount})</span>
+                </button>
+              </div>
+            ) : (
+              <span className="font-mono text-[11px] text-[#9E97C8]">
+                {lang === 'bn' ? 'লাইভ চ্যাসিস টেলিমেট্রি' : 'Live Chassis Telemetry'}
+              </span>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
+              {chassisHealth && (() => {
+                const temp = chassisHealth.temperatureC;
+                const pwrFault = Boolean(
+                  chassisHealth.powerState && /fail|fault|error|down/i.test(chassisHealth.powerState)
+                );
+                const fanFault = Boolean(
+                  chassisHealth.fanState && /fail|fault|stop/i.test(chassisHealth.fanState)
+                );
+                const isCritical =
+                  chassisHealth.activeAlarmCount > 0 ||
+                  temp >= 65 ||
+                  pwrFault ||
+                  fanFault ||
+                  (chassisHealth.ponTotalCount > 0 && chassisHealth.ponUpCount === 0);
+                const isWarning =
+                  !isCritical &&
+                  (temp >= 55 ||
+                    chassisHealth.cpuPercent >= 85 ||
+                    chassisHealth.memoryPercent >= 88 ||
+                    (chassisHealth.ponTotalCount > 0 &&
+                      chassisHealth.ponUpCount < chassisHealth.ponTotalCount));
+                const toneClasses = isCritical
+                  ? 'bg-rose-500/15 border-rose-400/60 text-rose-200 hover:bg-rose-500/25 shadow-[0_0_14px_rgba(244,63,94,0.22)]'
+                  : isWarning
+                  ? 'bg-amber-500/15 border-amber-400/60 text-amber-200 hover:bg-amber-500/25 shadow-[0_0_14px_rgba(245,158,11,0.18)]'
+                  : 'bg-emerald-500/15 border-emerald-400/55 text-emerald-200 hover:bg-emerald-500/25 shadow-[0_0_14px_rgba(16,185,129,0.18)]';
+                const pingDotClass = isCritical
+                  ? 'bg-rose-400'
+                  : isWarning
+                  ? 'bg-amber-400'
+                  : 'bg-emerald-400';
+                const solidDotClass = isCritical
+                  ? 'bg-rose-400'
+                  : isWarning
+                  ? 'bg-amber-400'
+                  : 'bg-emerald-400';
+                const statusLabel = isCritical
+                  ? lang === 'bn'
+                    ? 'চ্যাসিস অ্যালার্ট'
+                    : 'CHASSIS ALERT'
+                  : isWarning
+                  ? lang === 'bn'
+                    ? 'সতর্কতা'
+                    : 'CHASSIS WARN'
+                  : lang === 'bn'
+                  ? 'স্বাভাবিক'
+                  : 'HEALTHY';
+
+                return (
+                  <button
+                    type="button"
+                    role="status"
+                    aria-live="polite"
+                    onClick={onOpenChassisHealth}
+                    title={`OLT Chassis Health: ${statusLabel} | Temp ${temp > 0 ? `${temp.toFixed(1)}°C` : 'N/A'} | CPU ${chassisHealth.cpuPercent}% | Mem ${chassisHealth.memoryPercent}% | PON ${chassisHealth.ponUpCount}/${chassisHealth.ponTotalCount} Up | Alarms ${chassisHealth.activeAlarmCount}`}
+                    className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full border font-mono text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                      onOpenChassisHealth ? 'cursor-pointer' : 'cursor-default'
+                    } ${toneClasses}`}
+                  >
+                    <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                      <span
+                        className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-85 ${pingDotClass}`}
+                      />
+                      <span
+                        className={`animate-pulse relative inline-flex rounded-full h-2.5 w-2.5 ${solidDotClass}`}
+                      />
+                    </span>
+                    <span>
+                      {lang === 'bn' ? 'লাইভ চ্যাসিস:' : 'LIVE CHASSIS:'} {statusLabel}
+                    </span>
+                    <span className="opacity-50" aria-hidden="true">·</span>
+                    <span>{temp > 0 ? `${temp.toFixed(1)}°C` : '--°C'}</span>
+                    <span className="hidden lg:inline opacity-50" aria-hidden="true">·</span>
+                    <span className="hidden lg:inline">CPU {chassisHealth.cpuPercent}%</span>
+                    <span className="hidden sm:inline opacity-50" aria-hidden="true">·</span>
+                    <span className="hidden sm:inline">
+                      PON {chassisHealth.ponUpCount}/{chassisHealth.ponTotalCount}
+                    </span>
+                    {chassisHealth.activeAlarmCount > 0 && (
+                      <>
+                        <span className="opacity-50" aria-hidden="true">·</span>
+                        <span className="text-rose-300 font-bold">
+                          {chassisHealth.activeAlarmCount} Alm
+                        </span>
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
+
+              {onQuickFilterOnus && (
+                <span className="hidden md:inline font-mono text-[10.5px] text-[#9E97C8] tabular-nums">
+                  {totalOnuCount > 0
+                    ? `${Math.round((activeOnuCount / totalOnuCount) * 100)}% Active · ${offlineOnuCount} Down/LOS`
+                    : '0 ONUs synced'}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Inline Uplink Fiber Length & Company TX Quick Editor */}
         {!collapsed && showLengthEditor && resolvedSelectedSummary && (
@@ -1077,245 +1256,30 @@ export const UplinkSfpBar: React.FC<UplinkSfpBarProps> = ({
           </div>
         )}
 
-        {/* Auto-Syncing Multi-Metric Graph Chart Drawer */}
+        {/* Auto-Syncing Multi-Metric Graph Chart Drawer (Lazy-Loaded) */}
         {showTrendChart && (
-          <div className="rounded-lg bg-[#090C24] border border-cyan-500/40 p-3 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <TrendingUp className="w-3.5 h-3.5 text-cyan-300" />
-                <span className="font-semibold text-white">
-                  {isAllMode
-                    ? 'All Active Uplink SFPs'
-                    : `${resolvedSelectedSummary?.port.label} (${resolvedSelectedSummary?.port.slotPort})`}
-                </span>
-                <span className="text-[11px] text-[#9E97C8]">
-                  · Auto-Syncing Graph ({trendStats.sampleCount} samples)
-                </span>
+          <Suspense
+            fallback={
+              <div className="rounded-lg bg-[#090C24] border border-cyan-500/40 p-4 text-center font-mono text-xs text-cyan-200">
+                Loading telemetry chart...
               </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                <div className="flex items-center gap-1 p-0.5 bg-[#12163D] rounded-md border border-[#262E66]">
-                  {(
-                    [
-                      { id: 'bandwidth', label: 'DL / UL / Total' },
-                      { id: 'optical', label: 'Power (dBm)' },
-                      { id: 'ping', label: 'Ping (ms)' },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setChartTab(tab.id)}
-                      className={`px-2 py-0.5 rounded text-[10.5px] cursor-pointer transition-colors ${
-                        chartTab === tab.id
-                          ? 'bg-cyan-600 text-white font-semibold'
-                          : 'text-[#9E97C8] hover:text-white'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-                <span className="text-cyan-200">Peak {trendStats.peakMbps}M</span>
-                <span className="text-[#9E97C8]">Avg {trendStats.avgMbps}M</span>
-                <button
-                  type="button"
-                  onClick={() => setShowTrendChart(false)}
-                  aria-label="Close trend graph"
-                  className="p-1 rounded hover:bg-[#1E265C] text-[#9E97C8] hover:text-white cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="h-[160px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                {chartTab === 'bandwidth' ? (
-                  <AreaChart
-                    data={trendSeries15m}
-                    margin={{ top: 6, right: 10, left: -12, bottom: 0 }}
-                  >
-                    <defs>
-                      <linearGradient id="uplinkBarTotGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#22D3EE" stopOpacity={0.28} />
-                        <stop offset="95%" stopColor="#22D3EE" stopOpacity={0.02} />
-                      </linearGradient>
-                      <linearGradient id="uplinkBarDlGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#34D399" stopOpacity={0.36} />
-                        <stop offset="95%" stopColor="#34D399" stopOpacity={0.02} />
-                      </linearGradient>
-                      <linearGradient id="uplinkBarUlGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#FBBF24" stopOpacity={0.3} />
-                        <stop offset="95%" stopColor="#FBBF24" stopOpacity={0.02} />
-                      </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1E2556" vertical={false} />
-                    <XAxis
-                      dataKey="time"
-                      tick={{ fill: '#8B83B8', fontSize: 10 }}
-                      tickLine={false}
-                      axisLine={{ stroke: '#252D63' }}
-                      minTickGap={28}
-                    />
-                    <YAxis
-                      tick={{ fill: '#8B83B8', fontSize: 10 }}
-                      tickLine={false}
-                      axisLine={false}
-                      tickFormatter={(v: number) => `${v}M`}
-                      width={46}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0E1233',
-                        border: '1px solid #35418C',
-                        borderRadius: '8px',
-                        fontSize: '11px',
-                        color: '#E2E8F0',
-                      }}
-                      formatter={(value, name) => [
-                        `${Number(value ?? 0).toFixed(1)} Mbps`,
-                        name === 'totalMbps'
-                          ? 'Total BW'
-                          : name === 'downloadMbps'
-                          ? 'Download (RX)'
-                          : 'Upload (TX)',
-                      ]}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="totalMbps"
-                      name="totalMbps"
-                      stroke="#22D3EE"
-                      strokeWidth={1.6}
-                      strokeDasharray="4 2"
-                      fill="url(#uplinkBarTotGrad)"
-                      isAnimationActive={false}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="downloadMbps"
-                      name="downloadMbps"
-                      stroke="#34D399"
-                      strokeWidth={2}
-                      fill="url(#uplinkBarDlGrad)"
-                      isAnimationActive={false}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="uploadMbps"
-                      name="uploadMbps"
-                      stroke="#FBBF24"
-                      strokeWidth={1.8}
-                      fill="url(#uplinkBarUlGrad)"
-                      isAnimationActive={false}
-                    />
-                  </AreaChart>
-                ) : chartTab === 'optical' ? (
-                  <AreaChart
-                    data={trendSeries15m}
-                    margin={{ top: 6, right: 10, left: -10, bottom: 0 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1E2556" vertical={false} />
-                    <XAxis
-                      dataKey="time"
-                      tick={{ fill: '#8B83B8', fontSize: 10 }}
-                      tickLine={false}
-                      axisLine={{ stroke: '#252D63' }}
-                      minTickGap={28}
-                    />
-                    <YAxis
-                      tick={{ fill: '#8B83B8', fontSize: 10 }}
-                      tickLine={false}
-                      axisLine={false}
-                      domain={['auto', 'auto']}
-                      tickFormatter={(v: number) => `${v}dBm`}
-                      width={52}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0E1233',
-                        border: '1px solid #35418C',
-                        borderRadius: '8px',
-                        fontSize: '11px',
-                        color: '#E2E8F0',
-                      }}
-                      formatter={(value, name) => [
-                        value !== null && value !== undefined ? `${Number(value).toFixed(2)} dBm` : '--',
-                        name === 'rxPowerDbm' ? 'SFP RX Power' : 'SFP TX Power',
-                      ]}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="txPowerDbm"
-                      name="txPowerDbm"
-                      stroke="#34D399"
-                      strokeWidth={1.8}
-                      fill="transparent"
-                      connectNulls
-                      isAnimationActive={false}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="rxPowerDbm"
-                      name="rxPowerDbm"
-                      stroke="#22D3EE"
-                      strokeWidth={2}
-                      fill="#22D3EE"
-                      fillOpacity={0.14}
-                      connectNulls
-                      isAnimationActive={false}
-                    />
-                  </AreaChart>
-                ) : (
-                  <AreaChart
-                    data={trendSeries15m}
-                    margin={{ top: 6, right: 10, left: -12, bottom: 0 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1E2556" vertical={false} />
-                    <XAxis
-                      dataKey="time"
-                      tick={{ fill: '#8B83B8', fontSize: 10 }}
-                      tickLine={false}
-                      axisLine={{ stroke: '#252D63' }}
-                      minTickGap={28}
-                    />
-                    <YAxis
-                      tick={{ fill: '#8B83B8', fontSize: 10 }}
-                      tickLine={false}
-                      axisLine={false}
-                      tickFormatter={(v: number) => `${v}ms`}
-                      width={48}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#0E1233',
-                        border: '1px solid #35418C',
-                        borderRadius: '8px',
-                        fontSize: '11px',
-                        color: '#E2E8F0',
-                      }}
-                      formatter={(value) => [
-                        value !== null && value !== undefined ? `${Number(value).toFixed(1)} ms` : 'Unreachable',
-                        'Ping RTT',
-                      ]}
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="pingMs"
-                      name="pingMs"
-                      stroke="#A78BFA"
-                      strokeWidth={2}
-                      fill="#A78BFA"
-                      fillOpacity={0.16}
-                      connectNulls
-                      isAnimationActive={false}
-                    />
-                  </AreaChart>
-                )}
-              </ResponsiveContainer>
-            </div>
-          </div>
+            }
+          >
+            <UplinkTrendChartDrawer
+              title={
+                isAllMode
+                  ? 'All Active Uplink SFPs'
+                  : `${resolvedSelectedSummary?.port.label} (${resolvedSelectedSummary?.port.slotPort})`
+              }
+              sampleCount={trendStats.sampleCount}
+              peakMbps={trendStats.peakMbps}
+              avgMbps={trendStats.avgMbps}
+              chartTab={chartTab}
+              onChangeChartTab={setChartTab}
+              onClose={() => setShowTrendChart(false)}
+              trendSeries15m={trendSeries15m}
+            />
+          </Suspense>
         )}
 
         {/* Expandable Inline TG-to-TG Optical Loss & Fiber-Cut Meter Localization */}

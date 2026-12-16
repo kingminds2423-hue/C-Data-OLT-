@@ -383,6 +383,40 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidPowerLossDailyReport(data) {
+      return data.keys().hasAll([
+        'reportId', 'dateKey', 'dateLabel', 'timeLabel', 'generatedAt',
+        'trigger', 'status', 'thresholdDbm', 'totalFlagged', 'syncedCustomerCount',
+        'criticalCount', 'excessLossCount', 'losCount', 'reportText',
+        'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'reportId', 'dateKey', 'dateLabel', 'timeLabel', 'generatedAt',
+        'trigger', 'status', 'groupUrl', 'thresholdDbm', 'totalFlagged',
+        'syncedCustomerCount', 'criticalCount', 'excessLossCount', 'losCount',
+        'reportText', 'ownerUid', 'createdAt', 'updatedAt'
+      ])
+      && data.reportId is string && data.reportId.size() >= 1 && data.reportId.size() <= 128
+      && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^\\d{4}-\\d{2}-\\d{2}$')
+      && data.dateLabel is string && data.dateLabel.size() >= 1 && data.dateLabel.size() <= 24
+      && data.timeLabel is string && data.timeLabel.size() >= 1 && data.timeLabel.size() <= 24
+      && data.generatedAt is string && data.generatedAt.size() >= 4 && data.generatedAt.size() <= 64
+      && data.trigger is string && data.trigger in ['scheduled', 'auto-sync', 'manual'] && data.trigger.size() <= 16
+      && data.status is string && data.status in ['sent', 'prepared-auto', 'webhook-unconfigured', 'failed'] && data.status.size() <= 24
+      && (!data.keys().hasAny(['groupUrl']) || (data.groupUrl is string && data.groupUrl.size() <= 300))
+      && data.thresholdDbm is number && data.thresholdDbm >= -45 && data.thresholdDbm <= 0
+      && data.totalFlagged is int && data.totalFlagged >= 0 && data.totalFlagged <= 100000
+      && data.syncedCustomerCount is int && data.syncedCustomerCount >= 0 && data.syncedCustomerCount <= 100000
+      && data.criticalCount is int && data.criticalCount >= 0 && data.criticalCount <= 100000
+      && data.excessLossCount is int && data.excessLossCount >= 0 && data.excessLossCount <= 100000
+      && data.losCount is int && data.losCount >= 0 && data.losCount <= 100000
+      && data.reportText is string && data.reportText.size() <= 60000
+      && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+      && data.ownerUid == request.auth.uid
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -772,6 +806,37 @@ service cloud.firestore {
           )
         );
       allow delete: if isVerified() && isValidId(profileId) && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // 15. Daily High-Loss (<= -23 dBm) Billing+OLT Synchronized Reports
+    match /power_loss_daily_reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && (resource == null || existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(reportId)
+        && isValidPowerLossDailyReport(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(reportId)
+        && isValidPowerLossDailyReport(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().reportId == existing().reportId
+        && incoming().dateKey == existing().dateKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'dateLabel', 'timeLabel', 'generatedAt', 'trigger', 'status',
+              'groupUrl', 'thresholdDbm', 'totalFlagged', 'syncedCustomerCount',
+              'criticalCount', 'excessLossCount', 'losCount', 'reportText', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified() && isValidId(reportId) && (existing().ownerUid == request.auth.uid || isAdmin());
     }
   }
 }

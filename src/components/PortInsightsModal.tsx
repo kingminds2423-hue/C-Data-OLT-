@@ -422,8 +422,11 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
     if (!activeSummary.isFiber) {
       return { label: 'Copper UTP (Electrical)', tone: 'text-cyan-300', badge: 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35' };
     }
-    if (!activeSummary.isUp || activeSummary.rxPowerDbm === null) {
+    if (!activeSummary.isUp) {
       return { label: 'No Optical Signal / Down', tone: 'text-slate-300', badge: 'bg-slate-700/40 text-slate-300 border-slate-600/40' };
+    }
+    if (activeSummary.rxPowerDbm === null) {
+      return { label: 'Link Up (DOM N/A)', tone: 'text-cyan-300', badge: 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35' };
     }
     if (activeSummary.rxPowerDbm < -27) {
       return { label: 'Critical Low RX (LOS Risk)', tone: 'text-rose-300', badge: 'bg-rose-500/20 text-rose-200 border-rose-400/45' };
@@ -1149,6 +1152,9 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
                   </h3>
                   <p className="text-[11px] text-[#9E97C8]">
                     {activeSummary.tgPathSummary} ({activeSummary.lengthMeters} m)
+                    {activeSummary.tgPowerEstimated && (
+                      <span className="ml-1.5 text-amber-300/90">(Est. -3.0 dBm Ref)</span>
+                    )}
                   </p>
                 </div>
                 {onUpdatePort && (
@@ -1185,10 +1191,13 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#1D1646]">
-                      {activeSummary.tgBoxes.map((tj, idx) => (
+                      {activeSummary.tgBoxes.map((tj, idx) => {
+                        const peerLabel =
+                          activeSummary.peerName.length > 16 ? 'Company SFP' : activeSummary.peerName;
+                        return (
                         <tr key={tj.id}>
                           <td className="px-3 py-2 text-white">
-                            {idx === 0 ? `OLT ${port.label}` : `TG${idx}`} → {tj.name}
+                            {idx === 0 ? peerLabel : `TG${idx}`} → {tj.name}
                           </td>
                           <td className="px-3 py-2 text-right text-[#9E97C8]">
                             {tj.distanceMeters.toLocaleString()} m
@@ -1207,7 +1216,8 @@ export const PortInsightsModal: React.FC<PortInsightsModalProps> = React.memo(({
                             {tj.status}
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

@@ -13,6 +13,7 @@ import {
   GitBranch,
   Globe,
   KeyRound,
+  LayoutGrid,
   Layers,
   Link2,
   Lock,
@@ -27,6 +28,7 @@ import {
   Sliders,
   Sun,
   UserCheck,
+  Users,
   Wrench,
 } from 'lucide-react';
 import {
@@ -51,6 +53,12 @@ import { canProfileAccessTab } from '../utils/orgProfileStore';
 import type { AppTheme } from '../utils/theme';
 import { PWAInstallButton } from './PWAInstallButton';
 import type { PortalSectionKey } from './SynchronizedPortalsMatrix';
+import {
+  ERP_MODULE_THEMES,
+  PORTAL_BRAND_THEMES,
+  PortalBrandLogo,
+  getPortalForNavTab,
+} from './PortalLogos';
 
 interface ErpOrbitalHubProps {
   mode: 'login' | 'launcher';
@@ -183,6 +191,10 @@ const MODULE_DESCRIPTIONS: Record<NavTab, { en: string; bn: string }> = {
   'live-olt': {
     en: 'Synchronized multi-portal directory: Split view, OLT Web, Billing Web, and network tools.',
     bn: 'সব পোর্টাল হাব: স্প্লিট ভিউ, OLT ওয়েব, বিলিং ওয়েব ও নেটওয়ার্ক টুলস।',
+  },
+  'power-loss-portal': {
+    en: 'High optical loss (≤ -23 dBm) Billing + OLT customer sync & daily auto-updated WhatsApp dispatch.',
+    bn: '≤ -23 dBm অতিরিক্ত পাওয়ার লস ও বিলিং-OLT সমন্বিত কাস্টমার পোর্টাল এবং দৈনিক অটো WhatsApp রিপোর্ট।',
   },
 };
 
@@ -438,6 +450,16 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
     if (tab === 'cable-auditor' && auditorMetrics.failCount > 0) {
       return { count: auditorMetrics.failCount, tone: 'rose' };
     }
+    if (tab === 'power-loss-portal') {
+      const highLossCount = onus.filter(
+        (o) =>
+          o.status === 'LOS' ||
+          (o.rxPowerDbm !== null && Number.isFinite(o.rxPowerDbm) && o.rxPowerDbm <= -23)
+      ).length;
+      if (highLossCount > 0) {
+        return { count: highLossCount, tone: 'rose' };
+      }
+    }
     return null;
   };
 
@@ -470,32 +492,50 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
     const Icon = item.icon;
     const desc = MODULE_DESCRIPTIONS[item.id];
     const title = getErpNavLabel(item.id, lang);
+    const modTheme = ERP_MODULE_THEMES[item.id];
+    const portalLogoKey = getPortalForNavTab(item.id);
 
     return (
       <section
         aria-label={`${title} focused details`}
-        className="relative z-10 max-w-4xl mx-auto rounded-2xl bg-[#080F1E] border border-sky-500/35 p-4 sm:p-6 space-y-5"
+        className={`relative z-10 overflow-hidden max-w-4xl mx-auto rounded-2xl bg-[#080F1E] border ${modTheme.borderClass} p-4 sm:p-6 space-y-5 shadow-[0_24px_60px_-20px_rgba(14,165,233,0.28)]`}
       >
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-x-0 top-0 h-[2.5px] bg-gradient-to-r ${modTheme.gradientClass}`}
+        />
         {/* Exclusive Panel Header: Back to ERP Wheel + Open Full Workspace */}
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-800">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setFocusedTab(null)}
-              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F172A] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-cyan-300 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>{isBn ? 'ERP হাব (সব আইকন)' : 'All ERP Icons'}</span>
             </button>
 
-            <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/45 flex items-center justify-center shrink-0">
-              <Icon className="w-5 h-5 text-sky-300" />
-            </div>
+            {portalLogoKey ? (
+              <PortalBrandLogo portal={portalLogoKey} size="lg" />
+            ) : (
+              <div
+                className={`w-11 h-11 rounded-xl ${modTheme.iconBgClass} border ${modTheme.borderClass} flex items-center justify-center shrink-0`}
+                style={{ boxShadow: `0 0 22px -6px ${modTheme.glowRgba}` }}
+              >
+                <Icon className={`w-5 h-5 ${modTheme.iconTextClass}`} />
+              </div>
+            )}
 
             <div className="min-w-0">
-              <h2 className="font-display text-base sm:text-lg font-bold text-white truncate">
-                {title}
-              </h2>
+              <div className="flex items-center gap-2">
+                <h2 className="font-display text-base sm:text-lg font-bold text-white truncate">
+                  {title}
+                </h2>
+                <span className={`text-[10px] font-mono ${modTheme.badgeTextClass} shrink-0`}>
+                  · {modTheme.code}
+                </span>
+              </div>
               <p className="text-xs text-slate-400 truncate">
                 {isBn ? desc.bn : desc.en}
               </p>
@@ -505,7 +545,7 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
           <button
             type="button"
             onClick={() => onSelectSystem(item.id)}
-            className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors shadow-lg"
+            className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-400 hover:from-cyan-300 hover:to-sky-300 text-slate-950 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 transition-all shadow-lg"
           >
             <span>{isBn ? 'পুরো মডিউল খুলুন' : 'Open Full Module'}</span>
             <ArrowUpRight className="w-4 h-4" />
@@ -1346,18 +1386,18 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
               <button
                 type="button"
                 onClick={() => openPortal('split')}
-                className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                className={`min-h-[50px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border ${PORTAL_BRAND_THEMES.split.cardBorderClass} text-white font-semibold cursor-pointer transition-colors`}
               >
-                <Columns2 className="w-4 h-4 text-sky-300 shrink-0" />
+                <PortalBrandLogo portal="split" size="sm" />
                 <span>{isBn ? 'সার্চ ও স্প্লিট পোর্টাল' : 'Search & Split Portals'}</span>
               </button>
               {canSeePortal('olt') && (
                 <button
                   type="button"
                   onClick={() => openPortal('olt')}
-                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                  className={`min-h-[50px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border ${PORTAL_BRAND_THEMES.olt.cardBorderClass} text-white font-semibold cursor-pointer transition-colors`}
                 >
-                  <Server className="w-4 h-4 text-emerald-300 shrink-0" />
+                  <PortalBrandLogo portal="olt" size="sm" />
                   <span>{isBn ? 'OLT পোর্টাল' : 'OLT Portal'}</span>
                 </button>
               )}
@@ -1365,9 +1405,9 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                 <button
                   type="button"
                   onClick={() => openPortal('billing')}
-                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                  className={`min-h-[50px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border ${PORTAL_BRAND_THEMES.billing.cardBorderClass} text-white font-semibold cursor-pointer transition-colors`}
                 >
-                  <Receipt className="w-4 h-4 text-sky-300 shrink-0" />
+                  <PortalBrandLogo portal="billing" size="sm" />
                   <span>{isBn ? 'বিলিং পোর্টাল' : 'Billing Portal'}</span>
                 </button>
               )}
@@ -1375,9 +1415,9 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                 <button
                   type="button"
                   onClick={() => openPortal('auditor')}
-                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                  className={`min-h-[50px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border ${PORTAL_BRAND_THEMES.auditor.cardBorderClass} text-white font-semibold cursor-pointer transition-colors`}
                 >
-                  <Cable className="w-4 h-4 text-cyan-300 shrink-0" />
+                  <PortalBrandLogo portal="auditor" size="sm" />
                   <span>{isBn ? 'ফাইবার অডিটর ফিড' : 'Fiber Auditor Feed'}</span>
                 </button>
               )}
@@ -1385,9 +1425,9 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                 <button
                   type="button"
                   onClick={() => openPortal('complaints')}
-                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                  className={`min-h-[50px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border ${PORTAL_BRAND_THEMES.complaints.cardBorderClass} text-white font-semibold cursor-pointer transition-colors`}
                 >
-                  <MessageSquareWarning className="w-4 h-4 text-amber-300 shrink-0" />
+                  <PortalBrandLogo portal="complaints" size="sm" />
                   <span>{isBn ? 'কমপ্লেইন কিউ' : 'Complaint Queue'}</span>
                 </button>
               )}
@@ -1395,9 +1435,9 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                 <button
                   type="button"
                   onClick={() => openPortal('sfp')}
-                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                  className={`min-h-[50px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border ${PORTAL_BRAND_THEMES.sfp.cardBorderClass} text-white font-semibold cursor-pointer transition-colors`}
                 >
-                  <Activity className="w-4 h-4 text-teal-300 shrink-0" />
+                  <PortalBrandLogo portal="sfp" size="sm" />
                   <span>{isBn ? 'SFP DOM পোর্টাল' : 'SFP DOM Portal'}</span>
                 </button>
               )}
@@ -1405,9 +1445,9 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                 <button
                   type="button"
                   onClick={() => openPortal('other')}
-                  className="min-h-[44px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border border-slate-800 text-white font-semibold cursor-pointer"
+                  className={`min-h-[50px] flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#0D1426] hover:bg-slate-800 border ${PORTAL_BRAND_THEMES.other.cardBorderClass} text-white font-semibold cursor-pointer transition-colors`}
                 >
-                  <Layers className="w-4 h-4 text-indigo-300 shrink-0" />
+                  <PortalBrandLogo portal="other" size="sm" />
                   <span>{isBn ? 'অন্যান্য পোর্টাল ডিরেক্টরি' : 'Other Portals Directory'}</span>
                 </button>
               )}
@@ -1465,7 +1505,11 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
   };
 
   return (
-    <div className="rounded-2xl bg-[#0B1224]/95 border border-slate-800/90 shadow-[0_24px_60px_-15px_rgba(2,6,23,0.75)] p-4 sm:p-6 space-y-5 relative overflow-hidden">
+    <div className="rounded-2xl bg-[#0B1224]/95 border border-cyan-500/25 shadow-[0_24px_60px_-15px_rgba(6,182,212,0.22)] p-4 sm:p-6 space-y-5 relative overflow-hidden">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-emerald-400 via-cyan-400 to-violet-400"
+      />
       {/* Subtle architectural radial glow matching the circular ERP HUD aesthetic */}
       <div
         aria-hidden="true"
@@ -1478,14 +1522,19 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_48%,rgba(14,165,233,0.16),transparent_62%)]"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_48%,rgba(14,165,233,0.18),transparent_62%)]"
       />
 
       {/* Compact Top Hub Identity Bar */}
       <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 pb-3.5">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-[#0F172A] border border-sky-500/35 flex items-center justify-center shrink-0">
-            <Server className="w-4 h-4 text-sky-300" />
+          <div className="w-10 h-10 rounded-xl bg-[#070E20] border border-cyan-400/45 flex items-center justify-center shrink-0 overflow-hidden shadow-[0_0_20px_-6px_rgba(34,211,238,0.5)]">
+            <img
+              src="/icon-192.png"
+              alt="Dip Bhola Network ERP"
+              className="w-8 h-8 rounded-lg object-cover"
+              referrerPolicy="no-referrer"
+            />
           </div>
           <div className="min-w-0">
             <h1 className="font-display text-base sm:text-lg font-bold tracking-tight text-white truncate">
@@ -1498,6 +1547,16 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {mode === 'launcher' && !focusedItem && canProfileAccessTab(activeProfile, 'overview') && (
+            <button
+              type="button"
+              onClick={() => onSelectSystem('overview')}
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300"
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span>{isBn ? 'ড্যাশবোর্ড সামারি' : 'Dashboard Summary'}</span>
+            </button>
+          )}
           {focusedItem && (
             <button
               type="button"
@@ -1559,7 +1618,134 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
       {mode === 'launcher' && focusedItem ? (
         renderExclusiveDetailPanel(focusedItem)
       ) : (
-        <div className="relative z-10 space-y-3">
+        <div className="relative z-10 space-y-4">
+          {/* Responsive 4-Card Summary Widgets (Mobile 1-col -> Tablet 2-col -> Desktop 4-col) */}
+          {mode === 'launcher' && (
+            <section aria-label="Dashboard summary widgets" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+              {/* Widget 1: OLT & ONU Status */}
+              <button
+                type="button"
+                onClick={() => onSelectSystem(canProfileAccessTab(activeProfile, 'onu') ? 'onu' : 'overview')}
+                className="rounded-xl bg-[#0D1426] hover:bg-[#111B33] border border-slate-800 hover:border-emerald-500/45 p-3.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                  <span>{isBn ? 'অনলাইন ONU' : 'ONUs Online'}</span>
+                  <Server className="w-4 h-4 text-emerald-400 shrink-0" />
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between gap-2 tabular-nums">
+                  <span className="text-xl font-bold font-mono text-white">
+                    {oltMetrics.online}
+                    <span className="text-xs font-normal text-slate-400">/{oltMetrics.total}</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-emerald-400">
+                    PON {oltMetrics.ponUp}/{oltMetrics.ponTotal} Up
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                  {oltMetrics.los > 0
+                    ? `${oltMetrics.los} LOS · ${oltMetrics.offline} Offline`
+                    : `${oltMetrics.offline} Offline · ${oltMetrics.pendingAuth} Pending`}
+                </div>
+              </button>
+
+              {/* Widget 2: Subscribers & Billing */}
+              <button
+                type="button"
+                onClick={() => onSelectSystem(canProfileAccessTab(activeProfile, 'customers') ? 'customers' : 'overview')}
+                className="rounded-xl bg-[#0D1426] hover:bg-[#111B33] border border-slate-800 hover:border-sky-500/45 p-3.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                  <span>{isBn ? 'গ্রাহক ও বিলিং' : 'Active Subscribers'}</span>
+                  <Users className="w-4 h-4 text-sky-400 shrink-0" />
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between gap-2 tabular-nums">
+                  <span className="text-xl font-bold font-mono text-white">
+                    {billingMetrics.online}
+                    <span className="text-xs font-normal text-slate-400">/{billingMetrics.total}</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-sky-300">
+                    {billingMetrics.active} Active
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                  {canViewFinancials
+                    ? `${billingMetrics.due} Due · ৳${billingMetrics.collectionToday.toLocaleString()} Today`
+                    : `${billingMetrics.due} Due · ${billingMetrics.openTickets} Tickets`}
+                </div>
+              </button>
+
+              {/* Widget 3: Aggregate Traffic & Optical Health */}
+              <button
+                type="button"
+                onClick={() => onSelectSystem(canProfileAccessTab(activeProfile, 'bandwidth') ? 'bandwidth' : 'overview')}
+                className="rounded-xl bg-[#0D1426] hover:bg-[#111B33] border border-slate-800 hover:border-cyan-500/45 p-3.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                  <span>{isBn ? 'লাইভ ট্রাফিক' : 'Live Throughput'}</span>
+                  <Activity className="w-4 h-4 text-cyan-400 shrink-0" />
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between gap-2 tabular-nums">
+                  <span className="text-xl font-bold font-mono text-white">
+                    {(rxTrafficMbps + txTrafficMbps).toFixed(0)}
+                    <span className="text-xs font-normal text-slate-400"> Mbps</span>
+                  </span>
+                  <span className="text-[11px] font-mono text-cyan-300">
+                    SFP {sfpMetrics.upCount}/{sfpMetrics.total}
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                  ↓{rxTrafficMbps.toFixed(1)}M · ↑{txTrafficMbps.toFixed(1)}M ·{' '}
+                  {typeof temperatureC === 'number' && Number.isFinite(temperatureC)
+                    ? `${temperatureC.toFixed(1)}°C`
+                    : 'Normal'}
+                </div>
+              </button>
+
+              {/* Widget 4: Alarms & Field Operations */}
+              <button
+                type="button"
+                onClick={() =>
+                  onSelectSystem(
+                    canProfileAccessTab(activeProfile, 'field-staff') ? 'field-staff' : 'overview'
+                  )
+                }
+                className="rounded-xl bg-[#0D1426] hover:bg-[#111B33] border border-slate-800 hover:border-amber-500/45 p-3.5 text-left transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+                  <span>{isBn ? 'অ্যালার্ম ও ফিল্ড কাজ' : 'Alerts & Field Ops'}</span>
+                  <AlertTriangle
+                    className={`w-4 h-4 shrink-0 ${
+                      complaintMetrics.activeAlarms + complaintMetrics.activeFiberAlerts > 0
+                        ? 'text-amber-400'
+                        : 'text-emerald-400'
+                    }`}
+                  />
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between gap-2 tabular-nums">
+                  <span
+                    className={`text-xl font-bold font-mono ${
+                      complaintMetrics.activeAlarms + complaintMetrics.activeFiberAlerts > 0
+                        ? 'text-amber-300'
+                        : 'text-emerald-300'
+                    }`}
+                  >
+                    {complaintMetrics.activeAlarms + complaintMetrics.activeFiberAlerts}
+                    <span className="text-xs font-normal text-slate-400">
+                      {' '}
+                      {isBn ? 'অ্যালার্ম' : 'Alerts'}
+                    </span>
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-300">
+                    {complaintMetrics.openFieldCount} Open Tasks
+                  </span>
+                </div>
+                <div className="mt-1 text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                  Audit Fail {auditorMetrics.failCount} · Resolved {complaintMetrics.resolvedCount}
+                </div>
+              </button>
+            </section>
+          )}
+
           {/* Desktop & Tablet Precision Radial ERP Command Wheel */}
           <div
             className={`relative hidden sm:block mx-auto ${
@@ -1628,6 +1814,7 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                 const x2 = 200 + 152 * Math.cos(angleRad);
                 const y2 = 200 + 152 * Math.sin(angleRad);
                 const active = hoveredTab === item.id || selectedTab === item.id;
+                const modTheme = ERP_MODULE_THEMES[item.id];
                 return (
                   <line
                     key={item.id}
@@ -1635,18 +1822,32 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                     y1={y1}
                     x2={x2}
                     y2={y2}
-                    stroke={active ? 'rgba(56, 189, 248, 0.85)' : 'rgba(56, 189, 248, 0.16)'}
-                    strokeWidth={active ? '2' : '1'}
+                    stroke={active ? modTheme.accentHex : 'rgba(56, 189, 248, 0.22)'}
+                    strokeWidth={active ? '2.4' : '1.1'}
                   />
                 );
               })}
             </svg>
 
             {/* Center Glowing ERP Core */}
-            <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-40 h-40 sm:w-44 sm:h-44 rounded-full bg-gradient-to-b from-[#102042] to-[#070E1E] border-2 border-sky-400/65 shadow-[0_0_55px_rgba(14,165,233,0.28)] flex flex-col items-center justify-center text-center p-4 transition-all">
+            <div
+              className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-40 h-40 sm:w-44 sm:h-44 rounded-full bg-gradient-to-b from-[#0E2247] via-[#091530] to-[#060D1E] border-2 flex flex-col items-center justify-center text-center p-4 transition-all"
+              style={{
+                borderColor: hoveredItem
+                  ? ERP_MODULE_THEMES[hoveredItem.id].accentHex
+                  : 'rgba(56, 189, 248, 0.65)',
+                boxShadow: hoveredItem
+                  ? `0 0 58px ${ERP_MODULE_THEMES[hoveredItem.id].glowRgba}`
+                  : '0 0 55px rgba(14, 165, 233, 0.28)',
+              }}
+            >
               {hoveredItem ? (
                 <>
-                  <span className="text-[10px] font-mono tracking-[0.14em] text-cyan-300 uppercase">
+                  <span
+                    className={`text-[10px] font-mono tracking-[0.14em] uppercase ${
+                      ERP_MODULE_THEMES[hoveredItem.id].badgeTextClass
+                    }`}
+                  >
                     {isBn ? 'খুলতে চাপ দিন' : 'Tap to Open'}
                   </span>
                   <span className="font-display text-base font-bold text-white leading-snug mt-1 line-clamp-2">
@@ -1658,13 +1859,13 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                 </>
               ) : (
                 <>
-                  <span className="text-[10px] font-mono tracking-[0.18em] text-sky-300 uppercase">
+                  <span className="text-[10px] font-mono tracking-[0.18em] text-cyan-300 uppercase">
                     {hostname}
                   </span>
-                  <span className="font-display text-4xl font-extrabold tracking-tight text-white leading-none mt-1">
+                  <span className="font-display text-4xl font-extrabold tracking-tight bg-gradient-to-r from-cyan-300 via-sky-200 to-emerald-300 bg-clip-text text-transparent leading-none mt-1">
                     ERP
                   </span>
-                  <span className="text-[11px] font-semibold tracking-[0.12em] text-sky-300 uppercase mt-1">
+                  <span className="text-[11px] font-semibold tracking-[0.12em] text-emerald-300 uppercase mt-1">
                     OLT System
                   </span>
                   <span className="text-[10.5px] font-mono text-slate-400 tabular-nums mt-1.5">
@@ -1681,6 +1882,8 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
             {/* Radial Module Nodes Around the Ring */}
             {ringItems.map((item, idx) => {
               const Icon = item.icon;
+              const modTheme = ERP_MODULE_THEMES[item.id];
+              const portalLogoKey = getPortalForNavTab(item.id);
               const angleDeg = -90 + (idx * 360) / ringItems.length;
               const angleRad = (angleDeg * Math.PI) / 180;
               const cos = Math.cos(angleRad);
@@ -1721,15 +1924,24 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                   className="group absolute -translate-x-1/2 -translate-y-1/2 focus-visible:outline-none cursor-pointer"
                 >
                   <div
+                    style={
+                      isSelected
+                        ? { boxShadow: `0 0 26px ${modTheme.glowRgba}`, borderColor: modTheme.accentHex }
+                        : { boxShadow: `0 0 14px -4px ${modTheme.glowRgba}` }
+                    }
                     className={`relative w-12 h-12 rounded-2xl flex items-center justify-center border transition-transform duration-150 ${
                       isSelected
-                        ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-[0_0_24px_rgba(14,165,233,0.45)] scale-110'
+                        ? `${modTheme.iconBgClass} text-white scale-110`
                         : badge?.tone === 'rose'
                         ? 'bg-[#1F1226] text-rose-300 border-rose-400/70 group-hover:scale-105 group-hover:border-rose-300'
-                        : 'bg-[#0F172A] text-sky-300 border-slate-700/80 group-hover:scale-105 group-hover:border-sky-400/80 group-hover:bg-[#13203A] group-hover:text-white'
+                        : `${modTheme.iconBgClass} ${modTheme.iconTextClass} ${modTheme.borderClass} group-hover:scale-105`
                     }`}
                   >
-                    <Icon className="w-5 h-5" />
+                    {portalLogoKey ? (
+                      <PortalBrandLogo portal={portalLogoKey} size="sm" />
+                    ) : (
+                      <Icon className="w-5 h-5" />
+                    )}
                     {badge && (
                       <span
                         className={`absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-mono font-bold tabular-nums flex items-center justify-center ${
@@ -1748,8 +1960,8 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                   <span
                     className={`absolute whitespace-nowrap px-2.5 py-0.5 rounded-lg text-[11px] font-medium border transition-colors ${labelPositionClass} ${
                       isSelected
-                        ? 'bg-sky-500/20 border-sky-400 text-sky-100 font-semibold'
-                        : 'bg-[#080F1E]/95 border-slate-800 text-slate-200 group-hover:border-sky-400/60 group-hover:text-white'
+                        ? `bg-[#0C1933] ${modTheme.borderClass} ${modTheme.badgeTextClass} font-semibold`
+                        : 'bg-[#080F1E]/95 border-slate-800 text-slate-200 group-hover:border-cyan-400/60 group-hover:text-white'
                     }`}
                   >
                     {label}
@@ -1761,9 +1973,13 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
 
           {/* Mobile ERP Core + Clean 3-Column Tap Grid (< 640px) */}
           <div className="sm:hidden space-y-3.5">
-            <div className="rounded-2xl bg-gradient-to-r from-[#0F1B35] to-[#091224] border border-sky-500/40 px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-[#0E1E3D] via-[#0B1730] to-[#081226] border border-cyan-500/40 px-4 py-3.5 flex items-center justify-between gap-3">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-emerald-400 via-cyan-400 to-violet-400"
+              />
               <div className="min-w-0">
-                <div className="text-[10px] font-mono tracking-[0.16em] text-sky-300 uppercase">
+                <div className="text-[10px] font-mono tracking-[0.16em] text-cyan-300 uppercase">
                   {hostname}
                 </div>
                 <div className="font-display text-xl font-extrabold tracking-tight text-white mt-0.5">
@@ -1775,14 +1991,21 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                     : 'Tap any module to view only its details'}
                 </div>
               </div>
-              <div className="w-12 h-12 rounded-full bg-sky-500/15 border border-sky-400/55 flex items-center justify-center shrink-0">
-                <span className="font-display text-sm font-extrabold text-sky-300">ERP</span>
+              <div className="w-12 h-12 rounded-2xl bg-[#070E20] border border-cyan-400/55 flex items-center justify-center shrink-0 overflow-hidden shadow-[0_0_20px_-5px_rgba(34,211,238,0.55)]">
+                <img
+                  src="/icon-192.png"
+                  alt="ERP"
+                  className="w-10 h-10 rounded-xl object-cover"
+                  referrerPolicy="no-referrer"
+                />
               </div>
             </div>
 
             <div className="grid grid-cols-3 gap-2">
               {ringItems.map((item) => {
                 const Icon = item.icon;
+                const modTheme = ERP_MODULE_THEMES[item.id];
+                const portalLogoKey = getPortalForNavTab(item.id);
                 const isSelected = mode === 'login' && selectedTab === item.id;
                 const badge = getBadgeForTab(item.id);
                 const label = isBn ? item.shortBn : item.shortEn;
@@ -1792,14 +2015,18 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                     key={item.id}
                     type="button"
                     onClick={() => handleNodeTap(item.id)}
-                    className={`relative min-h-[82px] rounded-2xl border px-2 py-2.5 flex flex-col items-center justify-center gap-1.5 text-center transition-transform duration-150 active:scale-[0.97] cursor-pointer ${
+                    className={`relative overflow-hidden min-h-[86px] rounded-2xl border px-2 py-2.5 flex flex-col items-center justify-center gap-1.5 text-center transition-transform duration-150 active:scale-[0.97] cursor-pointer ${
                       isSelected
-                        ? 'bg-sky-500/20 border-sky-400 text-white'
+                        ? `${modTheme.iconBgClass} ${modTheme.borderClass} text-white`
                         : badge?.tone === 'rose'
                         ? 'bg-rose-500/10 border-rose-400/50 text-rose-200'
-                        : 'bg-[#080F1E] border-slate-800 text-slate-200 hover:border-sky-400/60'
+                        : `bg-[#080F1E] ${modTheme.borderClass} text-slate-200 hover:bg-[#0D162B]`
                     }`}
                   >
+                    <div
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${modTheme.gradientClass}`}
+                    />
                     {badge && (
                       <span
                         className={`absolute top-1.5 right-1.5 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-mono font-bold tabular-nums flex items-center justify-center ${
@@ -1813,15 +2040,15 @@ export const ErpOrbitalHub: React.FC<ErpOrbitalHubProps> = ({
                         {badge.count}
                       </span>
                     )}
-                    <div
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center border ${
-                        isSelected
-                          ? 'bg-sky-500 text-slate-950 border-sky-300'
-                          : 'bg-[#0F1A33] text-sky-300 border-slate-700/80'
-                      }`}
-                    >
-                      <Icon className="w-4 h-4" />
-                    </div>
+                    {portalLogoKey ? (
+                      <PortalBrandLogo portal={portalLogoKey} size="sm" className="w-9 h-9" />
+                    ) : (
+                      <div
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center border ${modTheme.iconBgClass} ${modTheme.iconTextClass} ${modTheme.borderClass}`}
+                      >
+                        <Icon className="w-4 h-4" />
+                      </div>
+                    )}
                     <span className="text-[11px] font-medium leading-tight truncate max-w-full">
                       {label}
                     </span>

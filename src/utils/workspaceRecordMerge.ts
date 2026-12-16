@@ -1,11 +1,14 @@
 import type {
   CustomerProfile,
+  CustomerRouterConfig,
   FiberCoreHop,
   OnuDevice,
   OnuFiberRouteConfig,
   OnuLanPort,
   OnuStatus,
+  RouterBrandKey,
 } from '../types/olt';
+import { inferPonTechnology } from './ponTechUtils';
 
 export const QUARANTINE_CHUNK_SEPARATOR = '\n<!--CHUNK-->\n';
 
@@ -261,9 +264,14 @@ export function normalizeOnuRecord(raw: Record<string, unknown>, fallbackIndex =
   };
 
   if (clientMacs && clientMacs.length > 0) result.clientMacs = clientMacs;
-  if (typeof raw.ponTechnology === 'string' && raw.ponTechnology.trim()) {
-    result.ponTechnology = raw.ponTechnology.trim();
-  }
+  result.ponTechnology = inferPonTechnology({
+    ponTechnology: typeof raw.ponTechnology === 'string' ? raw.ponTechnology : undefined,
+    model: result.model,
+    sn: result.sn,
+    ponPortLabel: result.ponPortId,
+    location: result.location,
+    lineProfile: result.lineProfile,
+  });
   if (typeof raw.offlineReason === 'string' && raw.offlineReason.trim()) {
     result.offlineReason = raw.offlineReason.trim();
   }
@@ -285,6 +293,84 @@ export function normalizeOnuRecord(raw: Record<string, unknown>, fallbackIndex =
   }
 
   return result;
+}
+
+const VALID_ROUTER_BRANDS = new Set<RouterBrandKey>([
+  'tp-link',
+  'tenda',
+  'mercusys',
+  'mikrotik',
+  'huawei',
+  'cdata',
+  'totolink',
+  'dlink',
+  'netis',
+  'other',
+]);
+
+function normalizeRemoteRouter(raw: unknown): CustomerRouterConfig | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const brandRaw = toCleanString(raw.brand, 'other').toLowerCase() as RouterBrandKey;
+  const brand: RouterBrandKey = VALID_ROUTER_BRANDS.has(brandRaw) ? brandRaw : 'other';
+  const protocol = toCleanString(raw.protocol).toLowerCase() === 'https' ? 'https' : 'http';
+  const portRaw = toFiniteNumber(raw.managementPort);
+  const managementPort =
+    portRaw !== null && portRaw >= 1 && portRaw <= 65535 ? Math.round(portRaw) : 8080;
+  const wanRaw = toCleanString(raw.wanMode);
+  const wanMode: CustomerRouterConfig['wanMode'] =
+    wanRaw === 'nat-isp-lan' ||
+    wanRaw === 'cgnat-mikrotik-nat' ||
+    wanRaw === 'bridge-onu' ||
+    wanRaw === 'public-pppoe'
+      ? wanRaw
+      : 'public-pppoe';
+  const setupRaw = toCleanString(raw.setupStatus);
+  const setupStatus: CustomerRouterConfig['setupStatus'] =
+    setupRaw === 'ready' || setupRaw === 'guide-pending' || setupRaw === 'not-configured'
+      ? setupRaw
+      : toCleanString(raw.accessHost)
+      ? 'guide-pending'
+      : 'not-configured';
+
+  const cfg: CustomerRouterConfig = {
+    brand,
+    protocol,
+    accessHost: toCleanString(raw.accessHost),
+    managementPort,
+    wanMode,
+    remoteMgmtEnabled: toBool(raw.remoteMgmtEnabled, false),
+    adminUsername: toCleanString(raw.adminUsername, 'admin') || 'admin',
+    setupStatus,
+  };
+
+  if (typeof raw.model === 'string' && raw.model.trim()) cfg.model = raw.model.trim();
+  if (raw.tr069Enabled !== undefined) cfg.tr069Enabled = toBool(raw.tr069Enabled, false);
+  if (typeof raw.passwordHint === 'string' && raw.passwordHint.trim()) {
+    cfg.passwordHint = raw.passwordHint.trim();
+  }
+  if (raw.hasSavedPassword !== undefined) {
+    cfg.hasSavedPassword = toBool(raw.hasSavedPassword, false);
+  }
+  if (typeof raw.wifiSsid === 'string' && raw.wifiSsid.trim()) {
+    cfg.wifiSsid = raw.wifiSsid.trim();
+  }
+  if (typeof raw.lanIp === 'string' && raw.lanIp.trim()) cfg.lanIp = raw.lanIp.trim();
+  if (typeof raw.lastProbedAt === 'string' && raw.lastProbedAt.trim()) {
+    cfg.lastProbedAt = raw.lastProbedAt.trim();
+  }
+  if (raw.lastReachable !== undefined) cfg.lastReachable = toBool(raw.lastReachable, false);
+  const latMs = toFiniteNumber(raw.lastLatencyMs);
+  if (latMs !== null && latMs >= 0) cfg.lastLatencyMs = Math.round(latMs);
+  if (typeof raw.lastDetectedTitle === 'string' && raw.lastDetectedTitle.trim()) {
+    cfg.lastDetectedTitle = raw.lastDetectedTitle.trim();
+  }
+  if (typeof raw.lastProbeMessage === 'string' && raw.lastProbeMessage.trim()) {
+    cfg.lastProbeMessage = raw.lastProbeMessage.trim();
+  }
+  if (typeof raw.notes === 'string' && raw.notes.trim()) cfg.notes = raw.notes.trim();
+  if (typeof raw.updatedAt === 'string' && raw.updatedAt.trim()) cfg.updatedAt = raw.updatedAt.trim();
+
+  return cfg;
 }
 
 export function normalizeCustomerRecord(
@@ -390,6 +476,9 @@ export function normalizeCustomerRecord(
   if (lat !== null && lat >= -90 && lat <= 90) result.latitude = lat;
   const lng = toFiniteNumber(raw.longitude);
   if (lng !== null && lng >= -180 && lng <= 180) result.longitude = lng;
+
+  const remoteRouter = normalizeRemoteRouter(raw.remoteRouter);
+  if (remoteRouter) result.remoteRouter = remoteRouter;
 
   return result;
 }
@@ -615,7 +704,7 @@ export function mergePlainRecordChunks(
       );
       continue;
     }
-    if (k === 'fiberRoute' && isPlainRecord(v)) {
+    if ((k === 'fiberRoute' || k === 'remoteRouter') && isPlainRecord(v)) {
       merged[k] = isPlainRecord(prev) ? mergePlainRecordChunks(prev, v) : v;
       continue;
     }

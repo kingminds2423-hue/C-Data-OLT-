@@ -20,7 +20,11 @@
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+    <noscript>
+      <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    </noscript>
     <script>
       (function () {
         try {
@@ -62,10 +66,13 @@
   <body class="antialiased selection:bg-sky-500/30 selection:text-white" style="background-color:var(--boot-bg);color:var(--boot-fg);margin:0;min-height:100vh;">
     <div id="root">
       <div id="olt-boot-shell" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;background:var(--boot-bg);color:var(--boot-fg);text-align:center;">
-        <div style="width:40px;height:40px;border-radius:9999px;border:3px solid rgba(56,189,248,0.22);border-top-color:#0ea5e9;animation:oltBootSpin 0.85s linear infinite;margin-bottom:16px;"></div>
-        <div style="font-size:15px;font-weight:700;letter-spacing:0.01em;color:var(--boot-fg);">DIP BHOLA NETWORK · C-DATA APP</div>
+        <div style="position:relative;width:64px;height:64px;display:flex;align-items:center;justify-content:center;margin-bottom:16px;">
+          <div style="position:absolute;inset:-4px;border-radius:9999px;border:2.5px solid rgba(56,189,248,0.2);border-top-color:#00D4FF;border-right-color:#10B981;animation:oltBootSpin 0.8s linear infinite;"></div>
+          <img src="/icon-192.png" alt="Dip Bhola Network" width="52" height="52" style="width:52px;height:52px;border-radius:14px;object-fit:cover;box-shadow:0 8px 24px rgba(0,212,255,0.25);" />
+        </div>
+        <div style="font-size:15px;font-weight:700;letter-spacing:0.02em;color:var(--boot-fg);">DIP BHOLA NETWORK · C-DATA ERP</div>
         <div id="olt-boot-status" style="font-size:12px;color:var(--boot-sub);margin-top:6px;max-width:320px;line-height:1.5;">
-          অ্যাপ চালু হচ্ছে... অনুগ্রহ করে অপেক্ষা করুন
+          সাথে সাথেই চালু হচ্ছে...
         </div>
         <div id="olt-boot-actions" style="display:none;margin-top:18px;gap:10px;flex-wrap:wrap;justify-content:center;">
           <button type="button" onclick="location.reload()" style="background:#2563eb;color:#ffffff;border:none;border-radius:10px;padding:10px 16px;font-size:12px;font-weight:600;cursor:pointer;">

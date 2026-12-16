@@ -19,6 +19,7 @@ import {
   buildOnuProvisioningQueue,
   ProvisioningCommandStep,
 } from '../utils/onuProvisioning';
+import { getPonTechBadgeClass, resolveOnuPonTechnology } from '../utils/ponTechUtils';
 
 interface CommandExecResult {
   step: number;
@@ -494,7 +495,7 @@ export const BulkReauthorizeModal: React.FC<BulkReauthorizeModalProps> = ({
             const { onu, commands, status, message, durationMs, transport, commandResults } =
               job;
             const isExpanded = expandedIds.has(onu.id);
-            const tech = (onu.ponTechnology || 'EPON').toUpperCase();
+            const tech = resolveOnuPonTechnology(onu);
 
             return (
               <div
@@ -527,13 +528,9 @@ export const BulkReauthorizeModal: React.FC<BulkReauthorizeModalProps> = ({
                     </span>
 
                     <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border ${
-                        tech === 'XPON'
-                          ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
-                          : tech === 'GPON'
-                          ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
-                          : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
-                      }`}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border ${getPonTechBadgeClass(
+                        tech
+                      )}`}
                     >
                       {tech}
                     </span>

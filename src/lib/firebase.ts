@@ -1,6 +1,8 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
+  disableNetwork,
+  enableNetwork,
   getFirestore,
   doc,
   getDocFromServer,
@@ -28,13 +30,13 @@ function hasValidFirebaseConfig(): boolean {
   );
 }
 
-// মোবাইল নেটওয়ার্ক বা প্রক্সিতে WebChannelConnection transport errored কমাতে Long Polling ব্যবহার
+// ওয়েবচ্যানেল/স্ট্রিমিং দ্রুত কাজ করতে এবং প্রক্সি-নেটওয়ার্কে অটো-ফলব্যাক পেতে AutoDetect Long Polling ব্যবহার
 function createFirestoreInstance() {
   try {
     return initializeFirestore(
       app,
       {
-        experimentalForceLongPolling: true,
+        experimentalAutoDetectLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -46,7 +48,7 @@ function createFirestoreInstance() {
       return initializeFirestore(
         app,
         {
-          experimentalForceLongPolling: true,
+          experimentalAutoDetectLongPolling: true,
           localCache: memoryLocalCache(),
         },
         firebaseConfig.firestoreDatabaseId
@@ -162,6 +164,36 @@ export function handleFirestoreError(
 
 let connectionTested = false;
 let onlineRetryRegistered = false;
+let networkPausedByProbe = false;
+let activeProbePromise: Promise<boolean> | null = null;
+const CONNECTION_PROBE_TIMEOUT_MS = 6500;
+
+function registerOnlineRecoveryListener(): void {
+  if (typeof window === 'undefined' || onlineRetryRegistered) return;
+  onlineRetryRegistered = true;
+  const retryWhenOnline = () => {
+    onlineRetryRegistered = false;
+    connectionTested = false;
+    void ensureFirestoreNetworkOnline().then(() => testConnection());
+  };
+  window.addEventListener('online', retryWhenOnline, { once: true });
+}
+
+export async function ensureFirestoreNetworkOnline(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  if (!networkPausedByProbe) {
+    return true;
+  }
+  try {
+    await enableNetwork(db);
+    networkPausedByProbe = false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function testConnection(): Promise<boolean> {
   if (!hasValidFirebaseConfig()) {
@@ -170,39 +202,71 @@ export async function testConnection(): Promise<boolean> {
   }
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    if (typeof window !== 'undefined' && !onlineRetryRegistered) {
-      onlineRetryRegistered = true;
-      window.addEventListener(
-        'online',
-        () => {
-          connectionTested = false;
-          void testConnection();
-        },
-        { once: true }
-      );
-    }
+    networkPausedByProbe = true;
+    void disableNetwork(db).catch(() => undefined);
+    registerOnlineRecoveryListener();
     return false;
   }
 
-  if (connectionTested) return true;
-  connectionTested = true;
+  if (connectionTested && !networkPausedByProbe) return true;
+  if (activeProbePromise) return activeProbePromise;
 
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (
-      msg.includes('the client is offline') ||
-      msg.includes('unavailable') ||
-      msg.includes('failed to get document') ||
-      msg.includes('network')
-    ) {
-      console.warn('Firestore backend unreachable right now; operating with local cache.');
-      return false;
+  activeProbePromise = (async () => {
+    connectionTested = true;
+    await ensureFirestoreNetworkOnline();
+
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+
+    try {
+      await Promise.race([
+        getDocFromServer(doc(db, 'test', 'connection')),
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            timedOut = true;
+            reject(new Error('firestore-probe-timeout'));
+          }, CONNECTION_PROBE_TIMEOUT_MS);
+        }),
+      ]);
+      networkPausedByProbe = false;
+      return true;
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '').toLowerCase()
+          : '';
+      const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+
+      // Permission denied proves the Cloud Firestore backend responded promptly
+      if (!timedOut && (code === 'permission-denied' || msg.includes('permission') || msg.includes('insufficient permissions'))) {
+        networkPausedByProbe = false;
+        return true;
+      }
+
+      if (
+        timedOut ||
+        msg.includes('the client is offline') ||
+        msg.includes('unavailable') ||
+        msg.includes('failed to get document') ||
+        msg.includes('network')
+      ) {
+        networkPausedByProbe = true;
+        void disableNetwork(db).catch(() => undefined);
+        registerOnlineRecoveryListener();
+        return false;
+      }
+
+      networkPausedByProbe = false;
+      return true;
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+      activeProbePromise = null;
     }
-    return true;
-  }
+  })();
+
+  return activeProbePromise;
 }
 
 void testConnection();

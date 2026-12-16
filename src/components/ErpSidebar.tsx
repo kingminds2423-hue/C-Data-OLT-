@@ -8,6 +8,7 @@ import {
   EyeOff,
   Home,
   KeyRound,
+  LayoutGrid,
   Lock,
   LogIn,
   LogOut,
@@ -15,8 +16,10 @@ import {
   MapPin,
   Phone,
   RotateCcw,
+  Search,
   Server,
   ShieldCheck,
+  Store,
   User,
   UserCheck,
   UserPlus,
@@ -24,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { FieldStaffRole, NavTab, TeamMemberProfile, UserAccountProfile } from '../types/olt';
+import { triggerOpenPlayStoreModal } from '../utils/appStoreLinks';
 import { ERP_NAV_ITEMS, getErpNavLabel } from '../utils/navItems';
 import { canProfileAccessTab } from '../utils/orgProfileStore';
 import {
@@ -86,7 +90,7 @@ const SIDEBAR_NAV_GROUPS: {
     id: 'operations',
     titleEn: 'Core Operations',
     titleBn: 'মূল অপারেশন',
-    tabs: ['overview', 'onu', 'customers', 'bandwidth', 'sfp-telemetry', 'field-staff'],
+    tabs: ['overview', 'onu', 'customers', 'power-loss-portal', 'bandwidth', 'sfp-telemetry', 'field-staff'],
   },
   {
     id: 'infrastructure',
@@ -181,6 +185,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [showSignedInForgot, setShowSignedInForgot] = useState(false);
   const [authPanelOpen, setAuthPanelOpen] = useState(false);
+  const [navSearch, setNavSearch] = useState('');
 
   useEffect(() => {
     if (requestedPanel) {
@@ -512,7 +517,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
 
   const renderForgotPasswordForm = () => (
     <div className="space-y-3">
-      <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#0D1330] border border-[#242F63] p-1 text-[11px]">
+      <div className="grid grid-cols-2 gap-1 rounded-lg bg-[#0F172A] border border-slate-700/80 p-1 text-[11px]">
         <button
           type="button"
           onClick={() => {
@@ -563,7 +568,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               value={resetIdentifier}
               onChange={(e) => setResetIdentifier(e.target.value)}
               placeholder="karim.isp / user@isp.net"
-              className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
             />
           </div>
 
@@ -579,7 +584,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               value={resetVerifyContact}
               onChange={(e) => setResetVerifyContact(e.target.value)}
               placeholder="017XXXXXXXX"
-              className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
             />
           </div>
 
@@ -594,7 +599,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               value={resetNewPassword}
               onChange={(e) => setResetNewPassword(e.target.value)}
               placeholder="••••••"
-              className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
             />
           </div>
 
@@ -609,7 +614,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               value={resetConfirmPassword}
               onChange={(e) => setResetConfirmPassword(e.target.value)}
               placeholder="••••••"
-              className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
             />
           </div>
 
@@ -648,7 +653,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               value={adminVerifyHost}
               onChange={(e) => setAdminVerifyHost(e.target.value)}
               placeholder={mgmtIp}
-              className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-400"
+              className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-400"
             />
           </div>
 
@@ -661,7 +666,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               required
               value={newAdminUser}
               onChange={(e) => setNewAdminUser(e.target.value)}
-              className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-violet-400"
+              className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white focus:outline-none focus:border-violet-400"
             />
           </div>
 
@@ -676,7 +681,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               value={newAdminPass}
               onChange={(e) => setNewAdminPass(e.target.value)}
               placeholder="••••"
-              className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-400"
+              className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-400"
             />
           </div>
 
@@ -691,7 +696,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               value={confirmAdminPass}
               onChange={(e) => setConfirmAdminPass(e.target.value)}
               placeholder="••••"
-              className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-400"
+              className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-400"
             />
           </div>
 
@@ -850,6 +855,16 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                   </button>
                 );
               })}
+
+              <button
+                type="button"
+                onClick={() => triggerOpenPlayStoreModal()}
+                title={lang === 'bn' ? 'প্লে স্টোর অ্যাপ সেন্টার' : 'Play Store App Center'}
+                aria-label={lang === 'bn' ? 'প্লে স্টোর অ্যাপ সেন্টার' : 'Play Store App Center'}
+                className="w-10 h-10 rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 flex items-center justify-center cursor-pointer transition-colors shrink-0"
+              >
+                <Store className="w-4 h-4" />
+              </button>
             </nav>
 
             {/* Bottom Account / Auth Rail Controls */}
@@ -913,8 +928,8 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
               aria-label="Sidebar navigation"
               className="flex-1 overflow-y-auto px-3 py-3 space-y-4"
             >
-              {/* ERP Home Hub Button */}
-              <div>
+              {/* ERP Home Hub & Dashboard Overview Shortcuts */}
+              <div className="space-y-1.5">
                 <button
                   type="button"
                   onClick={() => handleHomeClick(isDrawer)}
@@ -936,57 +951,158 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                     </span>
                   )}
                 </button>
+
+                {canProfileAccessTab(activeProfile, 'overview') && (
+                  <button
+                    type="button"
+                    onClick={() => handleNavClick('overview', isDrawer)}
+                    className={`w-full min-h-[40px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2.5 text-xs font-semibold cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                      !showErpHub && activeTab === 'overview'
+                        ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-300'
+                        : 'bg-[#0D1426] border-slate-800/90 text-slate-200 hover:bg-[#0F172A] hover:text-white'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <LayoutGrid className="w-4 h-4 shrink-0" />
+                      <span className="truncate">
+                        {lang === 'bn' ? 'ড্যাশবোর্ড সামারি' : 'Dashboard Summary'}
+                      </span>
+                    </span>
+                    {!showErpHub && activeTab === 'overview' && (
+                      <span className="text-[10px] font-mono uppercase tracking-wider text-cyan-300 shrink-0">
+                        {lang === 'bn' ? 'চালু' : 'Live'}
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                {/* Quick Module Search */}
+                <div className="relative pt-1">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-[calc(50%+2px)] -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={navSearch}
+                    onChange={(e) => setNavSearch(e.target.value)}
+                    aria-label={lang === 'bn' ? 'মডিউল খুঁজুন' : 'Filter navigation modules'}
+                    placeholder={lang === 'bn' ? 'মডিউল খুঁজুন...' : 'Filter modules...'}
+                    className="w-full min-h-[34px] rounded-lg bg-[#0D1426] border border-slate-800 pl-8 pr-7 py-1.5 text-[11.5px] text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                  {navSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setNavSearch('')}
+                      aria-label="Clear module filter"
+                      className="absolute right-2 top-[calc(50%+2px)] -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* Grouped ERP Modules */}
-              {SIDEBAR_NAV_GROUPS.map((group) => {
-                const items = group.tabs
-                  .filter((tabId) => canProfileAccessTab(activeProfile, tabId))
-                  .map((tabId) => ERP_NAV_ITEMS.find((i) => i.id === tabId))
-                  .filter((i): i is NonNullable<typeof i> => Boolean(i));
-                if (items.length === 0) return null;
+              {(() => {
+                const q = navSearch.trim().toLowerCase();
+                const renderedGroups = SIDEBAR_NAV_GROUPS.map((group) => {
+                  const items = group.tabs
+                    .filter((tabId) => canProfileAccessTab(activeProfile, tabId))
+                    .map((tabId) => ERP_NAV_ITEMS.find((i) => i.id === tabId))
+                    .filter((i): i is NonNullable<typeof i> => Boolean(i))
+                    .filter((item) => {
+                      if (!q) return true;
+                      return (
+                        item.labelEn.toLowerCase().includes(q) ||
+                        item.labelBn.toLowerCase().includes(q) ||
+                        item.shortEn.toLowerCase().includes(q) ||
+                        item.id.toLowerCase().includes(q)
+                      );
+                    });
+                  if (items.length === 0) return null;
 
-                return (
-                  <div key={group.id} className="space-y-1">
-                    <div className="px-2.5 text-[10px] font-mono uppercase tracking-[0.14em] text-slate-400 font-semibold">
-                      {lang === 'bn' ? group.titleBn : group.titleEn}
-                    </div>
-                    <div className="space-y-0.5">
-                      {items.map((item) => {
-                        const Icon = item.icon;
-                        const isActive = !showErpHub && activeTab === item.id;
-                        const badgeCount = getNavBadgeCount(item.id);
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            onClick={() => handleNavClick(item.id, isDrawer)}
-                            className={`w-full min-h-[40px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                              isActive
-                                ? 'bg-sky-500/15 border-sky-400/40 text-sky-300 font-semibold'
-                                : 'border-transparent text-slate-300 hover:bg-[#0F172A] hover:text-white'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2.5 min-w-0">
-                              <Icon
-                                className={`w-4 h-4 shrink-0 ${
-                                  isActive ? 'text-sky-300' : 'text-slate-400'
-                                }`}
-                              />
-                              <span className="truncate">{getErpNavLabel(item.id, lang)}</span>
-                            </span>
-                            {badgeCount > 0 && (
-                              <span className="text-[11px] font-mono font-semibold tabular-nums text-amber-300 shrink-0">
-                                {badgeCount}
+                  return (
+                    <div key={group.id} className="space-y-1">
+                      <div className="px-2.5 text-[10px] font-mono uppercase tracking-[0.14em] text-slate-400 font-semibold">
+                        {lang === 'bn' ? group.titleBn : group.titleEn}
+                      </div>
+                      <div className="space-y-0.5">
+                        {items.map((item) => {
+                          const Icon = item.icon;
+                          const isActive = !showErpHub && activeTab === item.id;
+                          const badgeCount = getNavBadgeCount(item.id);
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => handleNavClick(item.id, isDrawer)}
+                              className={`w-full min-h-[40px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-xs font-medium cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                                isActive
+                                  ? 'bg-sky-500/15 border-sky-400/40 text-sky-300 font-semibold'
+                                  : 'border-transparent text-slate-300 hover:bg-[#0F172A] hover:text-white'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2.5 min-w-0">
+                                <Icon
+                                  className={`w-4 h-4 shrink-0 ${
+                                    isActive ? 'text-sky-300' : 'text-slate-400'
+                                  }`}
+                                />
+                                <span className="truncate">{getErpNavLabel(item.id, lang)}</span>
                               </span>
-                            )}
-                          </button>
-                        );
-                      })}
+                              {badgeCount > 0 && (
+                                <span className="text-[11px] font-mono font-semibold tabular-nums text-amber-300 shrink-0">
+                                  {badgeCount}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                }).filter(Boolean);
+
+                if (renderedGroups.length === 0 && q) {
+                  return (
+                    <div className="rounded-xl bg-[#0D1426] border border-slate-800 px-3 py-4 text-center text-[11px] text-slate-400">
+                      {lang === 'bn' ? 'কোনো মডিউল পাওয়া যায়নি' : 'No matching module'}
+                    </div>
+                  );
+                }
+
+                return renderedGroups;
+              })()}
+
+              {/* Play Store App Center Row (Screenshot-Matched) */}
+              <div className="pt-2 border-t border-slate-800/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerOpenPlayStoreModal();
+                    if (isDrawer) onCloseMobile();
+                  }}
+                  className="w-full px-2.5 py-2 rounded-xl bg-[#0D1426] hover:bg-[#0F172A] border border-slate-800/90 flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-lg bg-white flex items-center justify-center shrink-0 shadow-sm">
+                      <svg viewBox="0 0 24 24" className="w-4 h-4" aria-hidden="true">
+                        <path fill="#4285F4" d="M3.6 2.3C3.2 2.7 3 3.3 3 4.1v15.8c0 .8.2 1.4.6 1.8l.1.1 8.8-8.8v-.2L3.7 2.2l-.1.1z" />
+                        <path fill="#34A853" d="M15.4 15.8l-2.9-2.9v-.2l2.9-2.9.1.1 3.5 2c1 .6 1 1.5 0 2.1l-3.5 2-.1-.2z" />
+                        <path fill="#FBBC05" d="M15.5 15.7l-3-3-8.9 8.9c.3.3.9.4 1.6 0l10.3-5.9z" />
+                        <path fill="#EA4335" d="M15.5 8.3L5.2 2.4c-.7-.4-1.3-.3-1.6 0l8.9 8.9 3-3z" />
+                      </svg>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white truncate">
+                        {lang === 'bn' ? 'প্লে স্টোর অ্যাপ সেন্টার' : 'Play Store App Center'}
+                      </div>
+                      <div className="text-[10.5px] text-slate-400 truncate">
+                        {lang === 'bn' ? 'অ্যাপ ইনস্টল, আপডেট ও লিঙ্ক' : 'Install, Update & Share Link'}
+                      </div>
                     </div>
                   </div>
-                );
-              })}
+                  <span className="text-[11px] font-mono text-slate-400 shrink-0">Store</span>
+                </button>
+              </div>
             </nav>
 
             {/* Compact Account / Login & Password Footer */}
@@ -1251,7 +1367,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                       value={regFullName}
                       onChange={(e) => setRegFullName(e.target.value)}
                       placeholder={lang === 'bn' ? 'পুরো নাম *' : 'Full Name *'}
-                      className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                      className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                     />
                     <input
                       type="text"
@@ -1261,7 +1377,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                       value={regUsername}
                       onChange={(e) => setRegUsername(e.target.value)}
                       placeholder={lang === 'bn' ? 'ইউজারনেম * (karim.isp)' : 'Username *'}
-                      className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                      className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                     />
                     <div className="relative">
                       <Mail className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -1270,7 +1386,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                         value={regEmail}
                         onChange={(e) => setRegEmail(e.target.value)}
                         placeholder={lang === 'bn' ? 'ইমেইল' : 'Email'}
-                        className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] pl-8 pr-2.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                        className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 pl-8 pr-2.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                       />
                     </div>
                     <div className="relative">
@@ -1280,14 +1396,14 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                         value={regPhone}
                         onChange={(e) => setRegPhone(e.target.value)}
                         placeholder={lang === 'bn' ? 'মোবাইল নম্বর' : 'Mobile Number'}
-                        className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] pl-8 pr-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                        className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 pl-8 pr-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                       />
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <select
                         value={regRole}
                         onChange={(e) => setRegRole(e.target.value)}
-                        className="rounded-lg bg-[#0D1330] border border-[#2C3770] px-2 py-2 text-xs text-white focus:outline-none focus:border-cyan-400"
+                        className="rounded-lg bg-[#0F172A] border border-slate-700/80 px-2 py-2 text-xs text-white focus:outline-none focus:border-cyan-400"
                       >
                         <option value="Operator">Operator</option>
                         <option value="Technician">Technician</option>
@@ -1300,7 +1416,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                         value={regAreaZone}
                         onChange={(e) => setRegAreaZone(e.target.value)}
                         placeholder="Area Zone"
-                        className="rounded-lg bg-[#0D1330] border border-[#2C3770] px-2 py-2 text-xs text-white focus:outline-none focus:border-cyan-400"
+                        className="rounded-lg bg-[#0F172A] border border-slate-700/80 px-2 py-2 text-xs text-white focus:outline-none focus:border-cyan-400"
                       />
                     </div>
                     <input
@@ -1310,7 +1426,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                       value={regPassword}
                       onChange={(e) => setRegPassword(e.target.value)}
                       placeholder={lang === 'bn' ? 'পাসওয়ার্ড (৬+ অক্ষর) *' : 'Password (6+ chars) *'}
-                      className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                      className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                     />
                     <input
                       type="password"
@@ -1319,7 +1435,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                       value={regConfirmPassword}
                       onChange={(e) => setRegConfirmPassword(e.target.value)}
                       placeholder={lang === 'bn' ? 'নিশ্চিত পাসওয়ার্ড *' : 'Confirm Password *'}
-                      className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                      className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                     />
                     <button
                       type="submit"
@@ -1350,7 +1466,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                       value={staffInviteCode}
                       onChange={(e) => setStaffInviteCode(e.target.value.toUpperCase())}
                       placeholder="Team Code (DIP-4829)"
-                      className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono uppercase text-cyan-300 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                      className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono uppercase text-cyan-300 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
                     />
                     <input
                       type="text"
@@ -1358,7 +1474,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                       value={staffName}
                       onChange={(e) => setStaffName(e.target.value)}
                       placeholder={lang === 'bn' ? 'আপনার নাম *' : 'Full Name *'}
-                      className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                      className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
                     />
                     <input
                       type="tel"
@@ -1366,13 +1482,13 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                       value={staffPhone}
                       onChange={(e) => setStaffPhone(e.target.value)}
                       placeholder={lang === 'bn' ? 'মোবাইল নম্বর *' : 'Mobile Number *'}
-                      className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                      className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 px-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
                     />
                     <div className="grid grid-cols-2 gap-2">
                       <select
                         value={staffRole}
                         onChange={(e) => setStaffRole(e.target.value as FieldStaffRole)}
-                        className="rounded-lg bg-[#0D1330] border border-[#2C3770] px-2 py-2 text-xs text-white focus:outline-none focus:border-emerald-400"
+                        className="rounded-lg bg-[#0F172A] border border-slate-700/80 px-2 py-2 text-xs text-white focus:outline-none focus:border-emerald-400"
                       >
                         <option value="Technician">Technician</option>
                         <option value="Splicer">Splicer</option>
@@ -1386,7 +1502,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                           value={staffZone}
                           onChange={(e) => setStaffZone(e.target.value)}
                           placeholder="Zone"
-                          className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] pl-6 pr-2 py-2 text-xs text-white focus:outline-none focus:border-emerald-400"
+                          className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 pl-6 pr-2 py-2 text-xs text-white focus:outline-none focus:border-emerald-400"
                         />
                       </div>
                     </div>
@@ -1417,7 +1533,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                           value={username}
                           onChange={(e) => setUsername(e.target.value)}
                           placeholder="admin"
-                          className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] pl-8 pr-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                          className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 pl-8 pr-2.5 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                         />
                       </div>
                     </div>
@@ -1446,7 +1562,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                           value={password}
                           onChange={(e) => setPassword(e.target.value)}
                           placeholder="••••••••"
-                          className="w-full rounded-lg bg-[#0D1330] border border-[#2C3770] pl-8 pr-8 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                          className="w-full rounded-lg bg-[#0F172A] border border-slate-700/80 pl-8 pr-8 py-2 text-xs font-mono text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
                         />
                         <button
                           type="button"
@@ -1469,7 +1585,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                           type="checkbox"
                           checked={rememberDevice}
                           onChange={(e) => setRememberDevice(e.target.checked)}
-                          className="rounded border-[#3B488C] bg-[#0D1330]"
+                          className="rounded border-[#3B488C] bg-[#0F172A]"
                         />
                         <span>
                           {lang === 'bn' ? 'এই ডিভাইসে মনে রাখুন' : 'Remember on this device'}
@@ -1480,7 +1596,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                           type="checkbox"
                           checked={verifyLiveOlt}
                           onChange={(e) => setVerifyLiveOlt(e.target.checked)}
-                          className="rounded border-[#3B488C] bg-[#0D1330]"
+                          className="rounded border-[#3B488C] bg-[#0F172A]"
                         />
                         <span className="truncate">
                           {lang === 'bn'
@@ -1507,7 +1623,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                       </span>
                     </button>
 
-                    <div className="rounded-lg bg-[#0D1330] border border-[#242F63] p-2.5 text-[11px] text-slate-300 space-y-2">
+                    <div className="rounded-lg bg-[#0F172A] border border-slate-700/80 p-2.5 text-[11px] text-slate-300 space-y-2">
                       {!customAuth ? (
                         <div>
                           <span className="text-cyan-300 font-semibold">
@@ -1524,7 +1640,7 @@ export const ErpSidebar: React.FC<ErpSidebarProps> = React.memo(({
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#1D2754]">
+                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800">
                         <button
                           type="button"
                           onClick={() => switchPanel('register')}

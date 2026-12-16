@@ -1,3 +1,5 @@
+import { inferPonTechnology } from './ponTechUtils.ts';
+
 export interface OnuProvisioningInput {
   id?: string;
   ponPortId?: string;
@@ -87,9 +89,13 @@ export function sanitizeOnuProvisioningSpec(
   const onuIndex =
     Number.isFinite(rawIdx) && rawIdx >= 1 ? Math.min(256, Math.floor(rawIdx)) : 1;
 
-  const rawTech = String(input.ponTechnology || 'EPON').trim().toUpperCase();
-  const tech: 'EPON' | 'GPON' | 'XPON' =
-    rawTech === 'GPON' ? 'GPON' : rawTech === 'XPON' ? 'XPON' : 'EPON';
+  const tech = inferPonTechnology({
+    ponTechnology: input.ponTechnology,
+    model: input.model,
+    sn: input.sn,
+    ponPortLabel: ponPortId,
+    lineProfile: input.lineProfile,
+  });
 
   const mac = sanitizeMacForOlt(input.mac);
   const sn = sanitizeSnForOlt(input.sn, mac);

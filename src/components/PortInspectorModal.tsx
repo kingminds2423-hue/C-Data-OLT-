@@ -214,36 +214,57 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                   <div className="text-sm font-mono font-semibold text-white tabular-nums mt-1">
                     {roadMetrics.sfpTxDbm !== null
                       ? `${roadMetrics.sfpTxDbm > 0 ? '+' : ''}${roadMetrics.sfpTxDbm.toFixed(2)} dBm`
+                      : roadMetrics.domUnavailableOnUpLink
+                      ? 'DOM N/A'
                       : 'N/A'}
                   </div>
+                  {roadMetrics.domUnavailableOnUpLink && (
+                    <div className="text-[10px] font-mono text-[#9E97C8] mt-0.5">
+                      Link Up (No DDM)
+                    </div>
+                  )}
                 </div>
                 <div className="rounded-lg bg-[#120D33] border border-cyan-500/45 p-3">
                   <div className="text-[11px] text-cyan-200">রোডে বের হয়েছে (Road Out)</div>
                   <div className="text-sm font-mono font-bold text-cyan-300 tabular-nums mt-1">
                     {roadMetrics.roadExitDbm !== null
                       ? `${roadMetrics.roadExitDbm > 0 ? '+' : ''}${roadMetrics.roadExitDbm.toFixed(2)} dBm`
+                      : roadMetrics.domUnavailableOnUpLink
+                      ? 'Optical Up'
                       : 'No Signal'}
                   </div>
-                  {roadMetrics.roadFirstTjDbm !== null && (
+                  {roadMetrics.roadFirstTjDbm !== null ? (
                     <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
                       ১ম TJ (~{roadMetrics.firstTjDistanceM}m): {roadMetrics.roadFirstTjDbm.toFixed(1)} dBm
                     </div>
-                  )}
+                  ) : roadMetrics.domUnavailableOnUpLink ? (
+                    <div className="text-[10px] font-mono text-[#9E97C8] mt-0.5">
+                      SFP DDM Unavailable
+                    </div>
+                  ) : null}
                 </div>
                 <div className="rounded-lg bg-[#120D33] border border-emerald-500/35 p-3">
                   <div className="text-[11px] text-emerald-200">OLT রিসিভ (RX)</div>
                   <div className="text-sm font-mono font-semibold text-emerald-300 tabular-nums mt-1">
-                    {roadMetrics.oltRxDbm !== null ? `${roadMetrics.oltRxDbm.toFixed(2)} dBm` : 'No Signal'}
+                    {roadMetrics.oltRxDbm !== null
+                      ? `${roadMetrics.oltRxDbm.toFixed(2)} dBm`
+                      : roadMetrics.domUnavailableOnUpLink
+                      ? 'Link Up'
+                      : 'No Signal'}
                   </div>
-                  {roadMetrics.roadBudgetLossDb !== null && (
+                  {roadMetrics.roadBudgetLossDb !== null ? (
                     <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
                       লিংক লস: -{roadMetrics.roadBudgetLossDb.toFixed(2)} dB
                     </div>
-                  )}
+                  ) : roadMetrics.domUnavailableOnUpLink ? (
+                    <div className="text-[10px] font-mono text-[#9E97C8] mt-0.5">
+                      Active Carrier
+                    </div>
+                  ) : null}
                 </div>
                 <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
                   <div className="text-[11px] text-[#9A92C6]">
-                    {port.group === 'PON' ? 'ONU রিসিভ (Avg/Min)' : 'SFP Temp'}
+                    {port.group === 'PON' ? 'ONU রিসিভ (Avg/Min)' : 'Link Capacity'}
                   </div>
                   {port.group === 'PON' ? (
                     <>
@@ -255,9 +276,14 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                       </div>
                     </>
                   ) : (
-                    <div className="text-sm font-mono font-semibold text-slate-100 tabular-nums mt-1">
-                      {port.temperatureC !== null ? `${port.temperatureC.toFixed(1)} °C` : 'N/A'}
-                    </div>
+                    <>
+                      <div className="text-sm font-mono font-semibold text-slate-100 tabular-nums mt-1">
+                        {port.speed} {port.duplex}
+                      </div>
+                      <div className="text-[10px] font-mono text-[#9E97C8] tabular-nums mt-0.5">
+                        Load {roadMetrics.utilizationPct}% · {port.status}
+                      </div>
+                    </>
                   )}
                 </div>
                 <div className="rounded-lg bg-[#120D33] border border-[#28205C] p-3">
@@ -406,6 +432,11 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-white">
                   Uplink TG-to-TG Path ({uplinkSummary.lengthMeters}m · Total Loss -{uplinkSummary.totalTgLossDb.toFixed(2)} dB)
+                  {uplinkSummary.tgPowerEstimated && (
+                    <span className="ml-1.5 text-[10px] font-mono font-normal text-amber-300/90">
+                      (Est. -3.0 dBm Ref)
+                    </span>
+                  )}
                 </span>
                 <span className="font-mono text-[11px] text-cyan-300">
                   {uplinkSummary.tgPathSummary}
@@ -423,10 +454,13 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1D1646]">
-                    {uplinkSummary.tgBoxes.map((tj, idx) => (
+                    {uplinkSummary.tgBoxes.map((tj, idx) => {
+                      const peerLabel =
+                        uplinkSummary.peerName.length > 16 ? 'Company SFP' : uplinkSummary.peerName;
+                      return (
                       <tr key={tj.id}>
                         <td className="px-2.5 py-1.5 text-white">
-                          {idx === 0 ? `OLT ${port.label}` : `TG${idx}`} → {tj.name}
+                          {idx === 0 ? peerLabel : `TG${idx}`} → {tj.name}
                         </td>
                         <td className="px-2.5 py-1.5 text-right text-[#9E97C8]">
                           {tj.distanceMeters} m
@@ -445,7 +479,8 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
                           {tj.status}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -478,9 +513,20 @@ export const PortInspectorModal: React.FC<PortInspectorModalProps> = React.memo(
             </div>
             {port.media === 'Fiber' && (
               <div>
-                <label className="block text-xs text-[#A59ED1] mb-1">
-                  Cable Length (m)
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs text-[#A59ED1]">
+                    Cable Length (m)
+                  </label>
+                  {!readOnly && measuredCableInput !== '' && (
+                    <button
+                      type="button"
+                      onClick={() => setMeasuredCableInput('')}
+                      className="text-[10.5px] font-mono text-rose-300 hover:text-rose-200 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
                 <input
                   type="number"
                   min={0}

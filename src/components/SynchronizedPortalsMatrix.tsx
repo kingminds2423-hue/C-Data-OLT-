@@ -19,6 +19,7 @@ import {
   Receipt,
   RefreshCw,
   Server,
+  ShieldAlert,
   Sliders,
   Sparkles,
   Users,
@@ -39,6 +40,7 @@ import {
 } from '../types/olt';
 import { auditCableInfrastructure } from '../utils/opticalCableAuditEngine';
 import { Lock } from 'lucide-react';
+import { PORTAL_BRAND_THEMES, PortalBrandLogo } from './PortalLogos';
 
 export type PortalSectionKey =
   | 'olt'
@@ -237,6 +239,14 @@ export const SynchronizedPortalsMatrix: React.FC<SynchronizedPortalsMatrixProps>
     };
   }, [ports]);
 
+  const highLossCount = useMemo(() => {
+    return onus.filter(
+      (o) =>
+        o.status === 'LOS' ||
+        (o.rxPowerDbm !== null && Number.isFinite(o.rxPowerDbm) && o.rxPowerDbm <= -23)
+    ).length;
+  }, [onus]);
+
   const openPortal = (section: PortalSectionKey) => {
     if (onOpenPortalSection) {
       onOpenPortalSection(section);
@@ -248,49 +258,56 @@ export const SynchronizedPortalsMatrix: React.FC<SynchronizedPortalsMatrixProps>
   return (
     <section
       aria-label="Synchronized Digital Portals Directory"
-      className="relative z-10 rounded-xl bg-[#080D1A] border border-slate-800 p-4 sm:p-5 space-y-4"
+      className="relative z-10 overflow-hidden rounded-2xl bg-[#080D1A] border border-cyan-500/25 p-4 sm:p-5 space-y-4 shadow-[0_20px_50px_-20px_rgba(6,182,212,0.22)]"
     >
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-emerald-400 via-cyan-400 to-indigo-400"
+      />
       {/* Unified Synchronized Telemetry Heartbeat Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3.5 border-b border-slate-800">
-        <div className="space-y-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="relative flex h-2.5 w-2.5 shrink-0">
-              {syncHealth.healthy && (
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75" />
-              )}
-              <span
-                className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
-                  autoSyncing
-                    ? 'bg-sky-400'
-                    : syncHealth.hasFailure
-                    ? 'bg-amber-400'
-                    : syncHealth.healthy
-                    ? 'bg-emerald-400'
-                    : 'bg-cyan-400'
-                }`}
-              />
-            </span>
-            <h2 className="font-display text-sm sm:text-base font-bold tracking-tight text-white">
-              {isBn
-                ? 'সিনক্রোনাইজড ডিজিটাল পোর্টাল কমান্ড সেন্টার'
-                : 'Synchronized Digital Portals Matrix'}
-            </h2>
-            <span className="text-[11px] font-mono text-cyan-300 tabular-nums">
-              {autoSyncing
-                ? isBn
-                  ? 'সিঙ্ক চলছে...'
-                  : 'SYNCING...'
-                : autoSyncEnabled
-                ? `AUTO-SYNC ${autoSyncIntervalSec}S`
-                : 'LIVE STATE'}
-            </span>
+        <div className="flex items-start gap-3 min-w-0">
+          <PortalBrandLogo portal="split" size="md" />
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                {syncHealth.healthy && (
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75" />
+                )}
+                <span
+                  className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                    autoSyncing
+                      ? 'bg-sky-400'
+                      : syncHealth.hasFailure
+                      ? 'bg-amber-400'
+                      : syncHealth.healthy
+                      ? 'bg-emerald-400'
+                      : 'bg-cyan-400'
+                  }`}
+                />
+              </span>
+              <h2 className="font-display text-sm sm:text-base font-bold tracking-tight text-white">
+                {isBn
+                  ? 'সিনক্রোনাইজড ডিজিটাল পোর্টাল কমান্ড সেন্টার'
+                  : 'Synchronized Digital Portals Matrix'}
+              </h2>
+              <span className="text-[11px] font-mono text-cyan-300 tabular-nums">
+                {autoSyncing
+                  ? isBn
+                    ? 'সিঙ্ক চলছে...'
+                    : 'SYNCING...'
+                  : autoSyncEnabled
+                  ? `AUTO-SYNC ${autoSyncIntervalSec}S`
+                  : 'LIVE STATE'}
+              </span>
+            </div>
+            <p className="text-[11px] font-mono text-slate-400 tabular-nums truncate">
+              OLT: {syncHealth.oltStatus.toUpperCase()} · Billing:{' '}
+              {syncHealth.billingStatus.toUpperCase()} · Fiber Audit: {auditorMetrics.totalLinks} links ·
+              Complaints: {complaintMetrics.openFieldCount + complaintMetrics.billingTickets} open ·
+              SFP: {sfpMetrics.upCount}/{sfpMetrics.total} up · Last: {syncHealth.lastSynced}
+            </p>
           </div>
-          <p className="text-[11px] font-mono text-slate-400 tabular-nums truncate">
-            OLT: {syncHealth.oltStatus.toUpperCase()} · Billing:{' '}
-            {syncHealth.billingStatus.toUpperCase()} · Fiber Audit: {auditorMetrics.totalLinks} links ·
-            Complaints: {complaintMetrics.openFieldCount + complaintMetrics.billingTickets} open ·
-            SFP: {sfpMetrics.upCount}/{sfpMetrics.total} up · Last: {syncHealth.lastSynced}
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -332,17 +349,52 @@ export const SynchronizedPortalsMatrix: React.FC<SynchronizedPortalsMatrixProps>
         </div>
       </div>
 
+      {/* High-Loss (<= -23 dBm) Billing + OLT Synced Portal & Daily WhatsApp Strip */}
+      {(canSee('olt') || canSee('billing') || canSee('fiberAuditor')) && (
+        <div className="rounded-xl bg-[#0D1426] border border-rose-500/35 px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-rose-500/15 border border-rose-500/35 flex items-center justify-center shrink-0">
+              <ShieldAlert className="w-4 h-4 text-rose-300" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs sm:text-sm font-semibold text-white">
+                  {isBn
+                    ? 'অতিরিক্ত পাওয়ার লস (≤ -23 dBm) · বিলিং + OLT সমন্বিত সমাধান ও দৈনিক WhatsApp পোর্টাল'
+                    : 'High-Loss (≤ -23 dBm) Billing + OLT Sync & Daily WhatsApp Portal'}
+                </h3>
+                <span className="text-[11px] font-mono font-semibold text-rose-300 tabular-nums">
+                  {highLossCount} {isBn ? 'টি লাইন শনাক্ত' : 'flagged'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {isBn
+                  ? 'প্রতিটি গ্রাহকের বিলিং ও OLT তথ্য আলাদাভাবে দেখুন এবং তারিখ ও সময়সহ সব তথ্য একত্রে অটো-আপডেট WhatsApp-এ পাঠান।'
+                  : 'Inspect matched Billing + OLT diagnostics per customer and dispatch date/time-stamped consolidated WhatsApp digests.'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onSelectTab('power-loss-portal')}
+            className="min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-bold cursor-pointer transition-colors whitespace-nowrap shrink-0"
+          >
+            <span>{isBn ? 'পাওয়ার লস পোর্টাল খুলুন' : 'Open High-Loss Portal'}</span>
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* 6 Separated Portal Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
         {/* 1. BILLING PORTAL */}
         {canSee('billing') && (
-        <article className="rounded-xl bg-[#0D1426] border border-sky-500/30 p-4 flex flex-col justify-between gap-3.5">
+        <article className={`relative overflow-hidden rounded-xl bg-[#0D1426] border ${PORTAL_BRAND_THEMES.billing.cardBorderClass} p-4 flex flex-col justify-between gap-3.5 transition-colors`}>
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.billing.topAccentBarClass}`} />
           <div className="space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-400/35 flex items-center justify-center shrink-0">
-                  <Receipt className="w-4 h-4 text-sky-300" />
-                </div>
+                <PortalBrandLogo portal="billing" size="md" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <h3 className="text-sm font-semibold text-white truncate">
@@ -432,13 +484,12 @@ export const SynchronizedPortalsMatrix: React.FC<SynchronizedPortalsMatrixProps>
 
         {/* 2. OLT PORTAL */}
         {canSee('olt') && (
-        <article className="rounded-xl bg-[#0D1426] border border-emerald-500/30 p-4 flex flex-col justify-between gap-3.5">
+        <article className={`relative overflow-hidden rounded-xl bg-[#0D1426] border ${PORTAL_BRAND_THEMES.olt.cardBorderClass} p-4 flex flex-col justify-between gap-3.5 transition-colors`}>
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.olt.topAccentBarClass}`} />
           <div className="space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center shrink-0">
-                  <Server className="w-4 h-4 text-emerald-300" />
-                </div>
+                <PortalBrandLogo portal="olt" size="md" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <h3 className="text-sm font-semibold text-white truncate">
@@ -528,13 +579,12 @@ export const SynchronizedPortalsMatrix: React.FC<SynchronizedPortalsMatrixProps>
 
         {/* 3. OPTICAL FIBER AUDITOR PORTAL */}
         {canSee('fiberAuditor') && (
-        <article className="rounded-xl bg-[#0D1426] border border-cyan-500/35 p-4 flex flex-col justify-between gap-3.5">
+        <article className={`relative overflow-hidden rounded-xl bg-[#0D1426] border ${PORTAL_BRAND_THEMES.auditor.cardBorderClass} p-4 flex flex-col justify-between gap-3.5 transition-colors`}>
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.auditor.topAccentBarClass}`} />
           <div className="space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center shrink-0">
-                  <Cable className="w-4 h-4 text-cyan-300" />
-                </div>
+                <PortalBrandLogo portal="auditor" size="md" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <h3 className="text-sm font-semibold text-white truncate">
@@ -623,13 +673,12 @@ export const SynchronizedPortalsMatrix: React.FC<SynchronizedPortalsMatrixProps>
 
         {/* 4. COMPLAINT SYSTEM PORTAL */}
         {canSee('complaints') && (
-        <article className="rounded-xl bg-[#0D1426] border border-amber-500/30 p-4 flex flex-col justify-between gap-3.5">
+        <article className={`relative overflow-hidden rounded-xl bg-[#0D1426] border ${PORTAL_BRAND_THEMES.complaints.cardBorderClass} p-4 flex flex-col justify-between gap-3.5 transition-colors`}>
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.complaints.topAccentBarClass}`} />
           <div className="space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-400/35 flex items-center justify-center shrink-0">
-                  <MessageSquareWarning className="w-4 h-4 text-amber-300" />
-                </div>
+                <PortalBrandLogo portal="complaints" size="md" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <h3 className="text-sm font-semibold text-white truncate">
@@ -726,13 +775,12 @@ export const SynchronizedPortalsMatrix: React.FC<SynchronizedPortalsMatrixProps>
 
         {/* 5. SFP OPTICAL TELEMETRY PORTAL */}
         {canSee('sfp') && (
-        <article className="rounded-xl bg-[#0D1426] border border-teal-500/30 p-4 flex flex-col justify-between gap-3.5">
+        <article className={`relative overflow-hidden rounded-xl bg-[#0D1426] border ${PORTAL_BRAND_THEMES.sfp.cardBorderClass} p-4 flex flex-col justify-between gap-3.5 transition-colors`}>
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.sfp.topAccentBarClass}`} />
           <div className="space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-teal-500/15 border border-teal-400/35 flex items-center justify-center shrink-0">
-                  <Activity className="w-4 h-4 text-teal-300" />
-                </div>
+                <PortalBrandLogo portal="sfp" size="md" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <h3 className="text-sm font-semibold text-white truncate">
@@ -820,13 +868,12 @@ export const SynchronizedPortalsMatrix: React.FC<SynchronizedPortalsMatrixProps>
 
         {/* 6. OTHER NETWORK & ADMIN PORTALS */}
         {canSee('otherPortals') && (
-        <article className="rounded-xl bg-[#0D1426] border border-indigo-500/30 p-4 flex flex-col justify-between gap-3.5">
+        <article className={`relative overflow-hidden rounded-xl bg-[#0D1426] border ${PORTAL_BRAND_THEMES.other.cardBorderClass} p-4 flex flex-col justify-between gap-3.5 transition-colors`}>
+          <div aria-hidden="true" className={`pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r ${PORTAL_BRAND_THEMES.other.topAccentBarClass}`} />
           <div className="space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-indigo-500/15 border border-indigo-400/35 flex items-center justify-center shrink-0">
-                  <Layers className="w-4 h-4 text-indigo-300" />
-                </div>
+                <PortalBrandLogo portal="other" size="md" />
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <h3 className="text-sm font-semibold text-white truncate">

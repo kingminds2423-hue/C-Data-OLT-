@@ -13,6 +13,7 @@ import {
   Network,
   PowerOff,
   RefreshCw,
+  Router,
   Search,
   ShieldCheck,
   Square,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   CustomerProfile,
+  CustomerRouterConfig,
   OltPort,
   OnuDevice,
   OnuStatus,
@@ -33,6 +35,8 @@ import { PonAttenuationChartModal } from './PonAttenuationChartModal';
 import { DEFAULT_PON_THRESHOLDS, getEffectivePonThreshold } from '../utils/ponThresholds';
 import { OnuGeographicOverlay, normalizeOnuLocation } from './OnuGeographicOverlay';
 import { BulkReauthorizeModal } from './BulkReauthorizeModal';
+import { RemoteRouterSetupModal } from './RemoteRouterSetupModal';
+import { getPonTechBadgeClass, resolveOnuPonTechnology } from '../utils/ponTechUtils';
 
 interface OnuViewProps {
   onus: OnuDevice[];
@@ -40,7 +44,7 @@ interface OnuViewProps {
   customers?: CustomerProfile[];
   vlans?: VlanEntry[];
   thresholds?: PonThresholdConfig;
-  initialFilter?: OnuStatus | 'All' | 'Alarm';
+  initialFilter?: OnuStatus | 'All' | 'Active' | 'Alarm';
   initialPonFilter?: string;
   initialInspectOnuId?: string | null;
   onConsumeInspectOnuId?: () => void;
@@ -52,6 +56,7 @@ interface OnuViewProps {
   onBatchMoveOnus?: (onuIds: string[], targetPonPortId: string, targetVlanId?: number) => void;
   onBatchRenameOnus?: (updates: Array<{ id: string; name: string }>) => void;
   onUpdateOnu: (onuId: string, patch: Partial<OnuDevice>) => void;
+  onUpdateCustomer?: (id: string, patch: Partial<CustomerProfile>) => void;
   onOpenFiberAudit: (onuId: string) => void;
   onInspectLine?: (onu: OnuDevice) => void;
   onOpenSyncModal?: () => void;
@@ -129,6 +134,7 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
   onBatchMoveOnus,
   onBatchRenameOnus,
   onUpdateOnu,
+  onUpdateCustomer,
   onOpenFiberAudit,
   onInspectLine,
   onOpenSyncModal,
@@ -150,6 +156,10 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
   const [attenuationModalOpen, setAttenuationModalOpen] = useState(false);
   const [geoViewOpen, setGeoViewOpen] = useState(false);
   const [locationFilter, setLocationFilter] = useState<string | null>(null);
+  const [remoteRouterTarget, setRemoteRouterTarget] = useState<{
+    customer: CustomerProfile;
+    onu: OnuDevice;
+  } | null>(null);
 
   // Bulk selection & batch operations state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -208,7 +218,7 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
   const baseFilteredOnus = useMemo(() => {
     return onus.filter((o) => {
       if (ponFilter !== 'All' && o.ponPortId !== ponFilter) return false;
-      const tech = (o.ponTechnology || 'EPON').toUpperCase();
+      const tech = resolveOnuPonTechnology(o);
       if (techFilter !== 'All' && tech !== techFilter) return false;
       if (statusFilter === 'Active') {
         if (!o.active) return false;
@@ -249,20 +259,28 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
     return filteredOnus.slice(start, start + effectivePageSize);
   }, [filteredOnus, safePage, effectivePageSize]);
 
-  const counts = useMemo(
-    () => ({
+  const counts = useMemo(() => {
+    let xpon = 0;
+    let epon = 0;
+    let gpon = 0;
+    for (const o of onus) {
+      const tech = resolveOnuPonTechnology(o);
+      if (tech === 'XPON') xpon++;
+      else if (tech === 'GPON') gpon++;
+      else epon++;
+    }
+    return {
       all: onus.length,
       active: onus.filter((o) => o.active).length,
       online: onus.filter((o) => o.status === 'Online').length,
       offline: onus.filter((o) => o.status !== 'Online').length,
       alarm: onus.filter((o) => o.hasAlarm || o.status === 'LOS' || o.status === 'Dying Gasp')
         .length,
-      xpon: onus.filter((o) => (o.ponTechnology || '').toUpperCase() === 'XPON').length,
-      epon: onus.filter((o) => (o.ponTechnology || 'EPON').toUpperCase() === 'EPON').length,
-      gpon: onus.filter((o) => (o.ponTechnology || '').toUpperCase() === 'GPON').length,
-    }),
-    [onus]
-  );
+      xpon,
+      epon,
+      gpon,
+    };
+  }, [onus]);
 
   const ponBreakdown = useMemo(
     () =>
@@ -274,15 +292,15 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
         const alarm = list.filter(
           (o) => o.hasAlarm || o.status === 'LOS' || o.status === 'Dying Gasp'
         ).length;
-        const xponCount = list.filter(
-          (o) => (o.ponTechnology || '').toUpperCase() === 'XPON'
-        ).length;
-        const eponCount = list.filter(
-          (o) => (o.ponTechnology || 'EPON').toUpperCase() === 'EPON'
-        ).length;
-        const gponCount = list.filter(
-          (o) => (o.ponTechnology || '').toUpperCase() === 'GPON'
-        ).length;
+        let xponCount = 0;
+        let eponCount = 0;
+        let gponCount = 0;
+        for (const o of list) {
+          const tech = resolveOnuPonTechnology(o);
+          if (tech === 'XPON') xponCount++;
+          else if (tech === 'GPON') gponCount++;
+          else eponCount++;
+        }
         const onlinePct = list.length > 0 ? (online / list.length) * 100 : 0;
         return {
           ponId,
@@ -406,7 +424,7 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
       const fmt = (n: number) => String(n).padStart(renamePadDigits, '0');
       const ponDigits = onu.ponPortId.replace(/\D/g, '') || '1';
       const mac4 = onu.mac.replace(/:/g, '').slice(-4);
-      const tech = (onu.ponTechnology || 'EPON').toUpperCase();
+      const tech = resolveOnuPonTechnology(onu);
 
       const newName = rawTemplate
         .replace(/\{pon\}/gi, onu.ponPortId)
@@ -578,7 +596,7 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
         return [
           o.ponPortId,
           o.onuIndex,
-          (o.ponTechnology || 'EPON').toUpperCase(),
+          resolveOnuPonTechnology(o),
           esc(o.name),
           o.mac,
           o.sn,
@@ -629,24 +647,24 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div>
             <h2 className="text-sm font-semibold text-white">
-              PON বাই PON Active, Online, Offline ও XPON / EPON তথ্য
+              PON বাই PON Active, Online, Offline ও EPON / GPON / XPON তথ্য
             </h2>
             <p className="text-[11px] text-[#9E97C8]">
-              প্রতিটি PON পোর্টের Active, Online, Offline অনু এবং XPON না EPON সকল বিস্তারিত (কার্ড চাপলে ফিল্টার হবে)
+              প্রতিটি PON পোর্টের Active, Online, Offline অনু এবং EPON, GPON ও XPON সকল বিস্তারিত (কার্ড চাপলে ফিল্টার হবে)
             </p>
           </div>
-          <div className="flex items-center gap-2 font-mono text-[11px]">
-            <span className="px-2 py-0.5 rounded bg-violet-500/20 text-violet-200 border border-violet-400/35">
-              XPON: {counts.xpon}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-400/35">
+          <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums">
+            <span className="text-emerald-300 font-semibold">
               EPON: {counts.epon}
             </span>
-            {counts.gpon > 0 && (
-              <span className="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-200 border border-cyan-400/35">
-                GPON: {counts.gpon}
-              </span>
-            )}
+            <span className="text-[#493E94]" aria-hidden="true">·</span>
+            <span className="text-cyan-300 font-semibold">
+              GPON: {counts.gpon}
+            </span>
+            <span className="text-[#493E94]" aria-hidden="true">·</span>
+            <span className="text-violet-300 font-semibold">
+              XPON: {counts.xpon}
+            </span>
           </div>
         </div>
 
@@ -689,14 +707,15 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
                   </div>
                 </div>
 
-                <div className="mt-2 flex items-center justify-between text-[10.5px] font-mono tabular-nums">
-                  <span className="text-violet-300 font-semibold">XPON: {pon.xponCount}</span>
-                  <span className="text-emerald-300 font-semibold">EPON: {pon.eponCount}</span>
-                  {pon.gponCount > 0 ? (
-                    <span className="text-cyan-300">GPON: {pon.gponCount}</span>
-                  ) : (
-                    <span className="text-[#9E97C8]">{pon.onlinePct.toFixed(0)}% Up</span>
-                  )}
+                <div className="mt-2 flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-emerald-300 font-semibold">EPON: {pon.eponCount}</span>
+                    <span className="text-[#564B9E]">·</span>
+                    <span className="text-cyan-300 font-semibold">GPON: {pon.gponCount}</span>
+                    <span className="text-[#564B9E]">·</span>
+                    <span className="text-violet-300 font-semibold">XPON: {pon.xponCount}</span>
+                  </div>
+                  <span className="text-[#9E97C8]">{pon.onlinePct.toFixed(0)}%</span>
                 </div>
 
                 <div className="mt-2 h-1.5 rounded-full bg-[#1C1548] overflow-hidden">
@@ -850,10 +869,10 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
             }}
             className="rounded-lg bg-[#110C2E] border border-[#342B75] px-3 py-1.5 text-xs font-mono text-cyan-200 focus:outline-none focus:border-violet-400"
           >
-            <option value="All">All Tech (XPON / EPON)</option>
-            <option value="XPON">XPON ({counts.xpon})</option>
+            <option value="All">All Tech (EPON / GPON / XPON)</option>
             <option value="EPON">EPON ({counts.epon})</option>
-            {counts.gpon > 0 && <option value="GPON">GPON ({counts.gpon})</option>}
+            <option value="GPON">GPON ({counts.gpon})</option>
+            <option value="XPON">XPON ({counts.xpon})</option>
           </select>
 
           <select
@@ -1422,17 +1441,18 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
                         <div>
                           {onu.ponPortId} / {onu.onuIndex} · <span className="text-[#9E97C8]">V{onu.vlanId}</span>
                         </div>
-                        <span
-                          className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9.5px] font-semibold border ${
-                            (onu.ponTechnology || 'EPON').toUpperCase() === 'XPON'
-                              ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
-                              : (onu.ponTechnology || 'EPON').toUpperCase() === 'GPON'
-                              ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
-                              : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
-                          }`}
-                        >
-                          {(onu.ponTechnology || 'EPON').toUpperCase()}
-                        </span>
+                        {(() => {
+                          const tech = resolveOnuPonTechnology(onu);
+                          return (
+                            <span
+                              className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9.5px] font-semibold border ${getPonTechBadgeClass(
+                                tech
+                              )}`}
+                            >
+                              {tech}
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td className="py-2.5 px-4">
                         <div className="flex items-center gap-1.5 font-medium text-white">
@@ -1527,6 +1547,19 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
                         className="py-2.5 px-4 text-right whitespace-nowrap space-x-2"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        {linkedCust && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRemoteRouterTarget({ customer: linkedCust, onu })
+                            }
+                            title="Remote Router Login & Setup (দূর থেকে কাস্টমারের রাউটারে লগইন ও সেট-আপ)"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 cursor-pointer"
+                          >
+                            <Router className="w-3 h-3" />
+                            <span>Router</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onOpenFiberAudit(onu.id)}
@@ -1593,15 +1626,18 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
                   <h3 className="text-base font-semibold text-white">
                     {selectedOnu.name} · {selectedOnu.model}
                   </h3>
-                  <span
-                    className={`px-2 py-0.5 rounded text-[10.5px] font-mono font-semibold border ${
-                      (selectedOnu.ponTechnology || 'EPON').toUpperCase() === 'XPON'
-                        ? 'bg-violet-500/20 text-violet-200 border-violet-400/40'
-                        : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
-                    }`}
-                  >
-                    {(selectedOnu.ponTechnology || 'EPON').toUpperCase()}
-                  </span>
+                  {(() => {
+                    const modalTech = resolveOnuPonTechnology(selectedOnu);
+                    return (
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10.5px] font-mono font-semibold border ${getPonTechBadgeClass(
+                          modalTech
+                        )}`}
+                      >
+                        {modalTech}
+                      </span>
+                    );
+                  })()}
                 </div>
                 <p className="text-xs font-mono text-[#9E97C8] tabular-nums mt-0.5">
                   {selectedOnu.ponPortId}/ONU {selectedOnu.onuIndex} · MAC {selectedOnu.mac} · IP{' '}
@@ -1813,6 +1849,32 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
                       <Activity className="w-3.5 h-3.5" />
                       <span>ONU MAC Path & Loss Audit</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const linked = customerByOnuId.get(selectedOnu.id);
+                        const fallbackCust: CustomerProfile = linked || {
+                          id: `temp-${selectedOnu.id}`,
+                          customerCode: `${selectedOnu.ponPortId}/#${selectedOnu.onuIndex}`,
+                          fullName: selectedOnu.name,
+                          phone: 'N/A',
+                          address: selectedOnu.location,
+                          areaZone: selectedOnu.location,
+                          packageName: `${selectedOnu.downLimitMbps || 40} Mbps Line`,
+                          monthlyFeeBdt: 0,
+                          billingStatus: selectedOnu.status === 'Online' ? 'Active' : 'Suspended',
+                          portalUrl: selectedOnu.customerWebUrl || '',
+                          linkedOnuId: selectedOnu.id,
+                          sessionIp: selectedOnu.ip || undefined,
+                          installationDate: new Date().toISOString().slice(0, 10),
+                        };
+                        setRemoteRouterTarget({ customer: fallbackCust, onu: selectedOnu });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 border border-sky-400/40 cursor-pointer"
+                    >
+                      <Router className="w-3.5 h-3.5" />
+                      <span>Remote Router Login</span>
+                    </button>
                     {!readOnly && (
                       <>
                         <button
@@ -1883,6 +1945,24 @@ export const OnuView: React.FC<OnuViewProps> = React.memo(({
           onRecordResult={onReauthorizeOnuResult}
           onBatchComplete={onReauthorizeBatchComplete}
           onClose={() => setReauthorizeModalOpen(false)}
+        />
+      )}
+
+      {/* Remote Customer Router Login & Setup Modal */}
+      {remoteRouterTarget && (
+        <RemoteRouterSetupModal
+          customer={
+            customers.find((c) => c.id === remoteRouterTarget.customer.id) ||
+            remoteRouterTarget.customer
+          }
+          linkedOnu={remoteRouterTarget.onu}
+          readOnly={readOnly}
+          onSaveRouterConfig={(customerId: string, config: CustomerRouterConfig) => {
+            if (!customerId.startsWith('temp-')) {
+              onUpdateCustomer?.(customerId, { remoteRouter: config });
+            }
+          }}
+          onClose={() => setRemoteRouterTarget(null)}
         />
       )}
     </div>

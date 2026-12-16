@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -17,8 +17,12 @@ import {
   ShieldCheck,
   Smartphone,
   Store,
+  Trash2,
+  UserCheck,
+  Users,
   X,
 } from 'lucide-react';
+import { TeamMemberProfile } from '../types/olt';
 import {
   PUBLISHED_APP_ORIGIN,
   PUBLISHED_PLAY_STORE_LINK,
@@ -38,7 +42,11 @@ interface PlayStoreAppModalProps {
   onClose?: () => void;
   isAdmin?: boolean;
   companyName?: string;
+  teamProfiles?: TeamMemberProfile[];
+  teamInviteCode?: string;
 }
+
+type ShareAudience = 'all' | 'staff' | 'share_partner';
 
 const LOCAL_PLAY_URL_KEY = 'olt_play_store_url_v1';
 
@@ -84,12 +92,31 @@ function writeLocalPlayStoreUrl(url: string): void {
   }
 }
 
+function formatWhatsappDigits(phone?: string): string {
+  if (!phone) return '';
+  const digits = phone.replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('01') && digits.length === 11) return `88${digits}`;
+  return digits;
+}
+
+const GooglePlayTriangleIcon: React.FC<{ className?: string }> = ({ className = 'w-5 h-5' }) => (
+  <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+    <path fill="#4285F4" d="M3.6 2.3C3.2 2.7 3 3.3 3 4.1v15.8c0 .8.2 1.4.6 1.8l.1.1 8.8-8.8v-.2L3.7 2.2l-.1.1z" />
+    <path fill="#34A853" d="M15.4 15.8l-2.9-2.9v-.2l2.9-2.9.1.1 3.5 2c1 .6 1 1.5 0 2.1l-3.5 2-.1-.2z" />
+    <path fill="#FBBC05" d="M15.5 15.7l-3-3-8.9 8.9c.3.3.9.4 1.6 0l10.3-5.9z" />
+    <path fill="#EA4335" d="M15.5 8.3L5.2 2.4c-.7-.4-1.3-.3-1.6 0l8.9 8.9 3-3z" />
+  </svg>
+);
+
 export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
   mode,
   onEnterApp,
   onClose,
   isAdmin = true,
   companyName = 'Dip Bhola Network',
+  teamProfiles = [],
+  teamInviteCode = 'DIP-4829',
 }) => {
   const {
     isInstallable,
@@ -108,6 +135,7 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
   const [shareToast, setShareToast] = useState<string | null>(null);
   const [showTwaSettings, setShowTwaSettings] = useState(false);
   const [editingPlayUrl, setEditingPlayUrl] = useState(false);
+  const [shareAudience, setShareAudience] = useState<ShareAudience>('all');
 
   const initialLocalPlayUrl = readLocalPlayStoreUrl();
   const [twaConfig, setTwaConfig] = useState<TwaConfigState>({
@@ -132,7 +160,7 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
       .then((data) => {
         if (!active || !data?.ok || !data.config) return;
         const cfg = data.config as TwaConfigState;
-        const resolvedPlayUrl = (cfg.playStoreUrl || '').trim() || readLocalPlayStoreUrl();
+        const resolvedPlayUrl = (cfg.playStoreUrl || '').trim();
         const mergedCfg: TwaConfigState = {
           ...cfg,
           playStoreUrl: resolvedPlayUrl,
@@ -141,9 +169,7 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
         setDraftPackage(cfg.packageName || 'com.dipbhola.oltsync');
         setDraftSha((cfg.sha256Fingerprints || []).join(', '));
         setDraftPlayUrl(resolvedPlayUrl);
-        if (cfg.playStoreUrl) {
-          writeLocalPlayStoreUrl(cfg.playStoreUrl);
-        }
+        writeLocalPlayStoreUrl(resolvedPlayUrl);
       })
       .catch(() => undefined);
     return () => {
@@ -151,10 +177,23 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
     };
   }, []);
 
+  // Only treat Google Play Store URL as live when Admin explicitly saved a published Play Store link.
+  // Never force an unpublished play.google.com URL as the default share/open link (which traps Android into the Play Store app with "Item not found").
   const savedPlayStoreUrl = twaConfig.playStoreUrl.trim();
-  const defaultPlayStoreUrl = buildPackagePlayStoreUrl(twaConfig.packageName);
-  const effectivePlayStoreUrl = savedPlayStoreUrl || defaultPlayStoreUrl;
+  const primaryWorkingAppLink = PUBLISHED_PLAY_STORE_LINK;
   const appTitle = `${companyName} — C-Data App`;
+  const staffJoinUrl = `${PUBLISHED_APP_ORIGIN}/?join=${encodeURIComponent(teamInviteCode || 'DIP-4829')}`;
+
+  const shareableMembers = useMemo(() => {
+    const activeMembers = teamProfiles.filter((m) => m.active !== false);
+    if (shareAudience === 'staff') {
+      return activeMembers.filter((m) => m.role === 'staff');
+    }
+    if (shareAudience === 'share_partner') {
+      return activeMembers.filter((m) => m.role === 'share_partner');
+    }
+    return activeMembers.filter((m) => m.role !== 'admin');
+  }, [teamProfiles, shareAudience]);
 
   const flashToast = (msg: string) => {
     setShareToast(msg);
@@ -188,11 +227,10 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
         flashToast('Shared successfully!');
         return;
       } catch (err) {
-        // Ignore user-cancelled share sheet; fall back to copy on real errors
         if (err instanceof Error && err.name === 'AbortError') return;
       }
     }
-    void copyValue(key, urlToShare, toastMessage);
+    void copyValue(key, shareText || urlToShare, toastMessage);
   };
 
   const persistTwaConfig = async (
@@ -213,10 +251,9 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
     return json as { ok: boolean; error?: string; config?: TwaConfigState };
   };
 
-  const handleSaveQuickPlayUrl = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveQuickPlayUrlValue = async (nextUrl: string) => {
     if (!isAdmin) return;
-    const cleanedUrl = draftPlayUrl.trim();
+    const cleanedUrl = nextUrl.trim();
     if (
       cleanedUrl &&
       !/^https:\/\/play\.google\.com\/store\/apps\/details\?/i.test(cleanedUrl)
@@ -246,22 +283,31 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
         setDraftPlayUrl(json.config.playStoreUrl || '');
         writeLocalPlayStoreUrl(json.config.playStoreUrl || '');
         setEditingPlayUrl(false);
-        flashToast('Google Play Store share link saved!');
+        flashToast(
+          cleanedUrl
+            ? 'Google Play Store link saved!'
+            : 'Cleared Play Store URL — using direct App Link!'
+        );
       }
     } catch {
-      // Fallback to localStorage persistence if server is offline
       const nextCfg: TwaConfigState = {
         ...twaConfig,
         playStoreUrl: cleanedUrl,
         updatedAt: new Date().toISOString(),
       };
       setTwaConfig(nextCfg);
+      setDraftPlayUrl(cleanedUrl);
       writeLocalPlayStoreUrl(cleanedUrl);
       setEditingPlayUrl(false);
-      flashToast('Saved locally in browser!');
+      flashToast(cleanedUrl ? 'Saved locally!' : 'Cleared Play Store URL!');
     } finally {
       setSavingTwa(false);
     }
+  };
+
+  const handleSaveQuickPlayUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveQuickPlayUrlValue(draftPlayUrl);
   };
 
   const handleSaveTwaConfig = async (e: React.FormEvent) => {
@@ -294,34 +340,69 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
     }
   };
 
+  const buildAudienceInviteMessage = (
+    audience: ShareAudience,
+    member?: TeamMemberProfile
+  ): string => {
+    const recipientTitle = member
+      ? `${member.fullName} (${member.role === 'share_partner' ? 'শেয়ার অংশীদার' : 'স্টাফ'})`
+      : audience === 'staff'
+      ? 'ফিল্ড স্টাফ / টেকনিশিয়ান'
+      : audience === 'share_partner'
+      ? 'শেয়ার অংশীদার'
+      : 'স্টাফ ও শেয়ার অংশীদার';
+
+    const lines = [
+      `${appTitle}`,
+      `প্রিয় ${recipientTitle}, সরাসরি অ্যাপ ওপেন ও ইনস্টল করার লিংক:`,
+      '',
+      `App Open & Install Link (Chrome / Mobile):`,
+      primaryWorkingAppLink,
+    ];
+
+    if (savedPlayStoreUrl) {
+      lines.push('', `Google Play Store Link:`, savedPlayStoreUrl);
+    }
+
+    if (audience === 'staff' || member?.role === 'staff') {
+      lines.push('', `ফিল্ড টিম জয়েন লিংক (Code: ${teamInviteCode}):`, staffJoinUrl);
+    } else if (audience === 'share_partner' || member?.role === 'share_partner') {
+      lines.push('', `পোর্টাল ড্যাশবোর্ড লিংক:`, PUBLISHED_APP_ORIGIN);
+    }
+
+    if (member?.username) {
+      lines.push('', `আপনার প্রোফাইল ইউজারনেম: @${member.username}`);
+    }
+    return lines.join('\n');
+  };
+
   const isDevOrBlocked = isInIframe || isDevPreviewHost || publicManifestReachable === false;
 
-  const playStoreInviteText =
-    `${appTitle}\nGoogle Play Store ডাউনলোড লিংক:\n${effectivePlayStoreUrl}`;
-
-  const combinedInviteText =
-    `${appTitle}\n\nGoogle Play Store:\n${effectivePlayStoreUrl}\n\nDirect Browser / App Install:\n${PUBLISHED_PLAY_STORE_LINK}`;
-
-  const whatsappPlayShareUrl = `https://wa.me/?text=${encodeURIComponent(playStoreInviteText)}`;
-  const whatsappCombinedShareUrl = `https://wa.me/?text=${encodeURIComponent(combinedInviteText)}`;
+  const audienceMessage = buildAudienceInviteMessage(shareAudience);
   const whatsappDirectShareUrl = `https://wa.me/?text=${encodeURIComponent(
-    `${appTitle} — Direct Install Link:\n${PUBLISHED_PLAY_STORE_LINK}`
+    `${appTitle} — সরাসরি অ্যাপ ইনস্টল ও ওপেন লিংক:\n${primaryWorkingAppLink}`
   )}`;
+  const whatsappAudienceShareUrl = `https://wa.me/?text=${encodeURIComponent(audienceMessage)}`;
+  const whatsappSavedPlayShareUrl = savedPlayStoreUrl
+    ? `https://wa.me/?text=${encodeURIComponent(
+        `${appTitle}\nGoogle Play Store লিংক:\n${savedPlayStoreUrl}`
+      )}`
+    : '';
 
   const cardContent = (
     <div className="w-full max-w-3xl rounded-2xl bg-[#0D1426] border border-slate-800 shadow-2xl overflow-hidden text-slate-100">
       {/* Top Store Navigation Bar */}
       <div className="px-5 py-3.5 bg-[#080D1A] border-b border-slate-800 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/50 flex items-center justify-center shrink-0">
-            <Store className="w-4 h-4 text-emerald-400" />
+          <div className="w-8 h-8 rounded-lg bg-white flex items-center justify-center shrink-0 shadow-sm">
+            <GooglePlayTriangleIcon className="w-4 h-4" />
           </div>
           <div className="min-w-0">
             <div className="text-xs font-bold text-white truncate">
-              App Store &amp; Google Play Share Hub
+              প্লে স্টোর অ্যাপ সেন্টার · App Install &amp; Share Hub
             </div>
             <div className="text-[11px] font-mono text-slate-400 truncate">
-              {PUBLISHED_APP_ORIGIN.replace('https://', '')}
+              অ্যাপ ইনস্টল, সরাসরি ওপেন ও স্টাফ/শেয়ার অংশীদার লিংক শেয়ার
             </div>
           </div>
         </div>
@@ -381,7 +462,7 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
             <div className="grid grid-cols-3 divide-x divide-slate-800 rounded-xl bg-[#0A101F] border border-slate-800 py-2.5 text-center">
               <div className="px-2">
                 <div className="text-xs font-semibold text-white">Android · iOS</div>
-                <div className="text-[10.5px] text-slate-400 mt-0.5">Play &amp; PWA</div>
+                <div className="text-[10.5px] text-slate-400 mt-0.5">Browser &amp; WebAPK</div>
               </div>
               <div className="px-2">
                 <div className="text-xs font-semibold text-white font-mono tabular-nums">
@@ -405,18 +486,18 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-1 min-w-0">
               <div className="font-semibold text-amber-200">
-                সরাসরি Android Chrome-এ Published Store Link খুলুন
+                সরাসরি Android Chrome-এ Published App Link খুলুন
               </div>
               <p className="text-[11.5px] text-amber-200/85 leading-relaxed">
                 {isInIframe
-                  ? 'এখন অ্যাপটি প্রিভিউ ফ্রেমের ভেতরে খোলা আছে। Chrome-এ Play Store-এর মতো 1-Tap Install পেতে নিচের "Open Published Store Link" বাটনে চাপ দিয়ে সরাসরি ব্রাউজারে খুলুন।'
-                  : 'অস্থায়ী Dev Preview (ais-dev) ডোমেইনে Chrome WebAPK ইনস্টল ব্লক করে। স্থায়ী Play Store-স্টাইল অ্যাপ ইনস্টলের জন্য নিচের Published Store Link সরাসরি Chrome-এ ওপেন করুন।'}
+                  ? 'এখন অ্যাপটি প্রিভিউ ফ্রেমের ভেতরে খোলা আছে। Chrome-এ Play Store-এর মতো 1-Tap Install পেতে নিচের "Open App Store Link" বাটনে চাপ দিয়ে সরাসরি ব্রাউজারে খুলুন।'
+                  : 'অস্থায়ী Dev Preview (ais-dev) ডোমেইনে Chrome WebAPK ইনস্টল ব্লক করে। স্থায়ী Play Store-স্টাইল অ্যাপ ইনস্টলের জন্য নিচের Published App Link সরাসরি Chrome-এ ওপেন করুন।'}
               </p>
             </div>
           </div>
         )}
 
-        {/* Primary Google Play Emerald Install CTA + Secondary Actions */}
+        {/* Primary Emerald Install CTA + Secondary Actions */}
         <div className="flex flex-wrap items-center gap-2.5">
           {isInstalled ? (
             <button
@@ -429,13 +510,13 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
             </button>
           ) : isDevOrBlocked ? (
             <a
-              href={PUBLISHED_PLAY_STORE_LINK}
+              href={primaryWorkingAppLink}
               target="_blank"
               rel="noopener noreferrer"
               className="flex-1 min-w-[220px] inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[42px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold shadow-lg transition-colors"
             >
               <ExternalLink className="w-4 h-4" />
-              <span>Open Published Store Link in Chrome</span>
+              <span>Open App Store Link in Chrome</span>
             </a>
           ) : isIOS ? (
             <button
@@ -457,15 +538,17 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
             </button>
           )}
 
-          <a
-            href={effectivePlayStoreUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#0A101F] hover:bg-slate-800 border border-emerald-500/45 text-emerald-300 text-xs font-semibold whitespace-nowrap shrink-0"
-          >
-            <Store className="w-4 h-4 text-emerald-400" />
-            <span>Open Google Play</span>
-          </a>
+          {savedPlayStoreUrl && (
+            <a
+              href={savedPlayStoreUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-[#0A101F] hover:bg-slate-800 border border-emerald-500/45 text-emerald-300 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              <Store className="w-4 h-4 text-emerald-400" />
+              <span>Open Google Play</span>
+            </a>
+          )}
 
           <button
             type="button"
@@ -477,51 +560,315 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
           </button>
         </div>
 
-        {/* Dedicated Google Play Store Share Link Section */}
-        <div className="rounded-xl bg-[#0A101F] border border-emerald-500/35 p-4 space-y-3">
+        {/* PRIMARY WORKING APP LINK: Direct App Store & WebAPK Link (Always works in Chrome / Mobile — never traps into broken Play Store app) */}
+        <div className="rounded-xl bg-[#0A101F] border border-emerald-500/40 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center shrink-0">
-                <Store className="w-3.5 h-3.5 text-emerald-400" />
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center shrink-0">
+                <Link2 className="w-4 h-4 text-emerald-400" />
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-bold text-white">
-                  Google Play Store Share Link
+                  সরাসরি অ্যাপ ওপেন ও ইনস্টল লিংক (Live App Store Link)
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  {savedPlayStoreUrl
-                    ? 'Saved Google Play Store URL · শেয়ার বা কপি করতে নিচের বাটন ব্যবহার করুন'
-                    : `Package ID (${twaConfig.packageName || 'com.dipbhola.oltsync'}) থেকে তৈরি Play Store লিংক`}
+                  এই লিংকে চাপ দিলে Google Play Store অ্যাপে না গিয়ে সরাসরি আপনার ব্রাউজার/মোবাইলে অ্যাপ খুলবে ও ইনস্টল হবে
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <span
-                className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
-                  savedPlayStoreUrl
-                    ? 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10'
-                    : 'text-cyan-300 border-cyan-500/35 bg-cyan-500/10'
-                }`}
-              >
-                {savedPlayStoreUrl ? 'Play Store Linked' : 'Package Link'}
-              </span>
+            <span className="text-[11px] font-mono text-emerald-300 whitespace-nowrap">
+              Active Now
+            </span>
+          </div>
 
-              {isAdmin && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex-1 min-w-[210px] rounded-lg bg-[#080D1A] border border-slate-800 px-3 py-2 font-mono text-xs text-emerald-300 truncate select-all">
+              {primaryWorkingAppLink}
+            </div>
+
+            <a
+              href={primaryWorkingAppLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-[#11192E] hover:bg-slate-800 border border-emerald-500/45 text-emerald-300 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Open Link</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={() =>
+                void handleNativeShare(
+                  'store-link',
+                  primaryWorkingAppLink,
+                  `${appTitle} — সরাসরি অ্যাপ ইনস্টল ও ওপেন লিংক:\n${primaryWorkingAppLink}`,
+                  'Live App link copied!'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span>Share</span>
+            </button>
+
+            <a
+              href={whatsappDirectShareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>WhatsApp</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={() =>
+                void copyValue('store-link', primaryWorkingAppLink, 'App link copied!')
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-[#11192E] hover:bg-slate-800 border border-slate-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {copiedKey === 'store-link' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Copied!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Dedicated Staff & Share Partner Link Share Center */}
+        <div className="rounded-xl bg-[#0A101F] border border-cyan-500/35 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center shrink-0">
+                <Users className="w-3.5 h-3.5 text-cyan-300" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white">
+                  স্টাফ ও শেয়ার অংশীদার লিংক শেয়ার (Staff &amp; Share Partner Invite)
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  অ্যাপ ওপেন লিংক{savedPlayStoreUrl ? ', Play Store লিংক' : ''} ও টিম অ্যাক্সেস একসাথে পাঠান
+                </div>
+              </div>
+            </div>
+
+            {/* Segmented Audience Filter Tabs */}
+            <div className="flex items-center gap-1 p-1 rounded-lg bg-[#080D1A] border border-slate-800">
+              {(
+                [
+                  { id: 'all', label: 'সবাই (All)' },
+                  { id: 'staff', label: 'স্টাফ (Staff)' },
+                  { id: 'share_partner', label: 'শেয়ার অংশীদার' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setShareAudience(tab.id)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    shareAudience === tab.id
+                      ? 'bg-cyan-600 text-white'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Quick Action Buttons for Selected Audience */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                void handleNativeShare(
+                  'audience-invite',
+                  primaryWorkingAppLink,
+                  audienceMessage,
+                  'Team app invite copied!'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+              <span>Share Team Invite</span>
+            </button>
+
+            <a
+              href={whatsappAudienceShareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>WhatsApp Group / Broadcast</span>
+            </a>
+
+            <button
+              type="button"
+              onClick={() =>
+                void copyValue(
+                  'audience-invite',
+                  audienceMessage,
+                  'Team app invite copied!'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-[#11192E] hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              {copiedKey === 'audience-invite' ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Copied!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5 text-cyan-300" />
+                  <span>Copy Full Message</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Saved Staff & Share Partners Directory Quick-Share */}
+          {shareableMembers.length > 0 && (
+            <div className="rounded-lg bg-[#080D1A] border border-slate-800 divide-y divide-slate-800/80">
+              {shareableMembers.map((member) => {
+                const msg = buildAudienceInviteMessage(
+                  member.role === 'share_partner' ? 'share_partner' : 'staff',
+                  member
+                );
+                const digits = formatWhatsappDigits(member.phone);
+                const memberWaUrl = digits
+                  ? `https://wa.me/${digits}?text=${encodeURIComponent(msg)}`
+                  : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+                const copyId = `member-${member.id}`;
+
+                return (
+                  <div
+                    key={member.id}
+                    className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-7 h-7 rounded-lg bg-[#0D1426] border border-slate-700 flex items-center justify-center shrink-0">
+                        <UserCheck className="w-3.5 h-3.5 text-cyan-300" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white truncate">
+                          {member.fullName}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-400 truncate">
+                          {member.role === 'share_partner' ? 'শেয়ার অংশীদার' : 'স্টাফ'} · @{member.username}
+                          {member.phone ? ` · ${member.phone}` : ''}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <a
+                        href={memberWaUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/45 text-emerald-300 text-[11px] font-semibold whitespace-nowrap"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>WhatsApp পাঠান</span>
+                      </a>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyValue(
+                            copyId,
+                            msg,
+                            `${member.fullName}-এর জন্য অ্যাপ লিংক কপি হয়েছে!`
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#11192E] hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                      >
+                        {copiedKey === copyId ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-400" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Official Google Play Console Store Link (Only active when Admin saves a published Play Store URL) */}
+        <div className="rounded-xl bg-[#0A101F] border border-slate-800 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-white flex items-center justify-center shrink-0">
+                <GooglePlayTriangleIcon className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white">
+                  Google Play Store Link (Play Console-এ পাবলিশ করা হলে)
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  {savedPlayStoreUrl
+                    ? 'অফিশিয়াল Play Store লিংক যুক্ত আছে — নিচ থেকে ওপেন বা শেয়ার করতে পারেন'
+                    : 'অ্যাপটি এখনো Google Play Console-এ পাবলিশ করা না থাকায় উপরের Direct App Link দিয়েই সবাই ব্যবহার করতে পারবেন'}
+                </div>
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                {savedPlayStoreUrl && (
+                  <button
+                    type="button"
+                    disabled={savingTwa}
+                    onClick={() => void saveQuickPlayUrlValue('')}
+                    title="Remove Play Store URL"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-[11px] font-semibold text-rose-300 cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Clear</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setEditingPlayUrl((v) => !v);
                     setPlayEditFeedback(null);
-                    setDraftPlayUrl(savedPlayStoreUrl || defaultPlayStoreUrl);
+                    setDraftPlayUrl(savedPlayStoreUrl);
                   }}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#11192E] hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 cursor-pointer whitespace-nowrap"
                 >
                   <Pencil className="w-3 h-3 text-cyan-400" />
-                  <span>{editingPlayUrl ? 'Cancel' : 'Edit Play Link'}</span>
+                  <span>
+                    {editingPlayUrl
+                      ? 'Cancel'
+                      : savedPlayStoreUrl
+                      ? 'Edit Play Link'
+                      : 'Add Play Store Link'}
+                  </span>
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
 
           {editingPlayUrl && isAdmin && (
@@ -530,7 +877,7 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
               className="rounded-lg bg-[#080D1A] border border-slate-800 p-3 space-y-2.5"
             >
               <label className="block text-[11px] font-medium text-slate-300">
-                Google Play Store App URL (Play Console থেকে পাওয়া লিংক পেস্ট করুন)
+                Google Play Console Live App URL (শুধুমাত্র Play Console-এ পাবলিশ করার পর এই লিংক দিন)
               </label>
               <div className="flex flex-wrap items-center gap-2">
                 <input
@@ -542,7 +889,9 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
                 />
                 <button
                   type="button"
-                  onClick={() => setDraftPlayUrl(defaultPlayStoreUrl)}
+                  onClick={() =>
+                    setDraftPlayUrl(buildPackagePlayStoreUrl(twaConfig.packageName))
+                  }
                   className="px-2.5 py-2 rounded-lg bg-[#0D1426] hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-cyan-300 cursor-pointer whitespace-nowrap"
                 >
                   Use Package ID
@@ -568,164 +917,59 @@ export const PlayStoreAppModal: React.FC<PlayStoreAppModalProps> = ({
             </form>
           )}
 
-          {/* Live Google Play Store URL + Share Buttons */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex-1 min-w-[210px] rounded-lg bg-[#080D1A] border border-slate-800 px-3 py-2 font-mono text-xs text-emerald-300 truncate select-all">
-              {effectivePlayStoreUrl}
-            </div>
-
-            <button
-              type="button"
-              onClick={() =>
-                void handleNativeShare(
-                  'play-link',
-                  effectivePlayStoreUrl,
-                  playStoreInviteText,
-                  'Google Play Store link copied!'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Share2 className="w-3.5 h-3.5" />
-              <span>Share Play Link</span>
-            </button>
-
-            <a
-              href={whatsappPlayShareUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>WhatsApp</span>
-            </a>
-
-            <button
-              type="button"
-              onClick={() =>
-                void copyValue('play-link', effectivePlayStoreUrl, 'Google Play Store link copied!')
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-[#11192E] hover:bg-slate-800 border border-slate-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
-            >
-              {copiedKey === 'play-link' ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Copied!</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          {/* Combined Invite Bar (Play Store + Direct Install together) */}
-          <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span className="text-slate-400">
-              গ্রাহক বা টিম মেম্বারকে Play Store ও Direct Install দুটি লিংক একসাথে পাঠাতে পারেন:
-            </span>
+          {savedPlayStoreUrl && (
             <div className="flex flex-wrap items-center gap-2">
+              <div className="flex-1 min-w-[210px] rounded-lg bg-[#080D1A] border border-slate-800 px-3 py-2 font-mono text-xs text-emerald-300 truncate select-all">
+                {savedPlayStoreUrl}
+              </div>
+
               <button
                 type="button"
                 onClick={() =>
-                  void copyValue(
-                    'combined-invite',
-                    combinedInviteText,
-                    'Play Store + Direct App invite copied!'
+                  void handleNativeShare(
+                    'play-link',
+                    savedPlayStoreUrl,
+                    `${appTitle}\nGoogle Play Store ডাউনলোড লিংক:\n${savedPlayStoreUrl}`,
+                    'Google Play Store link copied!'
                   )
                 }
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#080D1A] hover:bg-slate-800 border border-slate-700 text-slate-200 font-semibold cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
               >
-                {copiedKey === 'combined-invite' ? (
-                  <>
-                    <Check className="w-3 h-3 text-emerald-400" />
-                    <span>Invite Copied!</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3 h-3 text-cyan-400" />
-                    <span>Copy Both Links</span>
-                  </>
-                )}
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share Play</span>
               </button>
 
               <a
-                href={whatsappCombinedShareUrl}
+                href={whatsappSavedPlayShareUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-semibold whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap shrink-0"
               >
-                <Send className="w-3 h-3" />
-                <span>WhatsApp Both</span>
+                <Send className="w-3.5 h-3.5" />
+                <span>WhatsApp</span>
               </a>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void copyValue('play-link', savedPlayStoreUrl, 'Google Play Store link copied!')
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-[#11192E] hover:bg-slate-800 border border-slate-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {copiedKey === 'play-link' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Copied!</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy</span>
+                  </>
+                )}
+              </button>
             </div>
-          </div>
-        </div>
-
-        {/* Direct WebAPK / Published Browser App Link Box */}
-        <div className="rounded-xl bg-[#0A101F] border border-slate-800 p-3.5 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-              <Link2 className="w-3.5 h-3.5 text-cyan-400" />
-              Direct App Install Link (Chrome / Safari WebAPK — Play Store ছাড়াও সরাসরি ইনস্টল)
-            </span>
-            <span className="text-[11px] font-mono text-cyan-300 whitespace-nowrap">
-              Direct WebAPK
-            </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex-1 min-w-[200px] rounded-lg bg-[#080D1A] border border-slate-800 px-3 py-2 font-mono text-xs text-cyan-300 truncate select-all">
-              {PUBLISHED_PLAY_STORE_LINK}
-            </div>
-
-            <button
-              type="button"
-              onClick={() =>
-                void handleNativeShare(
-                  'store-link',
-                  PUBLISHED_PLAY_STORE_LINK,
-                  `Install ${appTitle} on Android, iOS or Desktop`,
-                  'Direct app link copied!'
-                )
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-cyan-600/85 hover:bg-cyan-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Share2 className="w-3.5 h-3.5" />
-              <span>Share</span>
-            </button>
-
-            <a
-              href={whatsappDirectShareUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/45 text-emerald-300 text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              <span>WhatsApp</span>
-            </a>
-
-            <button
-              type="button"
-              onClick={() =>
-                void copyValue('store-link', PUBLISHED_PLAY_STORE_LINK, 'Direct app link copied!')
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-lg bg-[#11192E] hover:bg-slate-800 border border-slate-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
-            >
-              {copiedKey === 'store-link' ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Copied!</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy</span>
-                </>
-              )}
-            </button>
-          </div>
+          )}
         </div>
 
         {/* About This App */}

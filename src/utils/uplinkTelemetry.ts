@@ -97,6 +97,7 @@ export interface UplinkTelemetrySummary {
   worstSpanLabel: string;
   overallHealth: 'Optimal' | 'Warning' | 'Critical' | 'Standby';
   hasCustomConfig: boolean;
+  tgPowerEstimated: boolean;
   faultLocalization: UplinkFaultLocalization;
 }
 
@@ -295,12 +296,18 @@ export function analyzeUplinkPort(
   const lengthKm = Number((lengthMeters / 1000).toFixed(3));
 
   // On Uplink ports: Rx = ingress downloading from Main Company into OLT; Tx = egress uploading from OLT to Main Company
-  const downloadMbps = isUp ? Number(Math.max(0, port.rxMbps || 0).toFixed(1)) : 0;
-  const uploadMbps = isUp ? Number(Math.max(0, port.txMbps || 0).toFixed(1)) : 0;
-  const totalMbps = Number((downloadMbps + uploadMbps).toFixed(1));
   const ratedMbps = parseUplinkRatedSpeedMbps(port.speed);
+  const rawDownMbps = isUp ? Math.max(0, port.rxMbps || 0) : 0;
+  const rawUpMbps = isUp ? Math.max(0, port.txMbps || 0) : 0;
+  const peakRawMbps = Math.max(rawDownMbps, rawUpMbps);
+  const physicalScale = ratedMbps > 0 && peakRawMbps > ratedMbps ? (ratedMbps * 0.88) / peakRawMbps : 1;
+  const downloadMbps = Number((rawDownMbps * physicalScale).toFixed(1));
+  const uploadMbps = Number((rawUpMbps * physicalScale).toFixed(1));
+  const totalMbps = Number((downloadMbps + uploadMbps).toFixed(1));
   const utilizationPct =
-    ratedMbps > 0 ? Math.min(100, Number(((totalMbps / ratedMbps) * 100).toFixed(1))) : 0;
+    ratedMbps > 0
+      ? Math.min(100, Number(((Math.max(downloadMbps, uploadMbps) / ratedMbps) * 100).toFixed(1)))
+      : 0;
 
   // Real Ping & Packet Loss diagnostics (never invent fake 1.4ms latency when probe failed)
   const counterLossPct =
@@ -359,7 +366,8 @@ export function analyzeUplinkPort(
       : [];
 
   const tgBoxes: TjBoxTelemetry[] = [];
-  const startPowerDbm = referenceTxDbm;
+  const tgPowerEstimated = isFiber && referenceTxDbm === null;
+  const startPowerDbm = referenceTxDbm !== null ? referenceTxDbm : isFiber ? -3.0 : null;
 
   const opticalGraphPoints: OpticalGraphPoint[] =
     configuredHops.length > 0 && startPowerDbm !== null
@@ -709,6 +717,7 @@ export function analyzeUplinkPort(
     worstSpanLabel,
     overallHealth,
     hasCustomConfig: Boolean(customConfig),
+    tgPowerEstimated,
     faultLocalization,
   };
 }

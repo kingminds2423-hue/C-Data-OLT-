@@ -519,7 +519,7 @@ export const INITIAL_ONUS: OnuDevice[] = [
     ],
     lastSeen: '2026-11-14 09:44:11',
     location: 'Poranganj Bazar',
-    ponTechnology: 'XPON',
+    ponTechnology: 'GPON',
   },
   {
     id: 'onu-4',
@@ -658,7 +658,7 @@ export const INITIAL_ONUS: OnuDevice[] = [
     lanPorts: [{ port: 1, link: 'Up', speed: '1000M' }],
     lastSeen: '2026-11-14 09:44:10',
     location: 'Gazipur Road',
-    ponTechnology: 'XPON',
+    ponTechnology: 'GPON',
   },
   {
     id: 'onu-8',
@@ -921,7 +921,10 @@ function buildRemainingOnus(): OnuDevice[] {
         name: `${area.split(' ')[0]}-${person}-${String(idx).padStart(2, '0')}`,
         model,
         mac: `E0:67:B3:${ponNum}${b4[1]}:${b5}:${b6}`,
-        sn: `CDTC${ponNum}${b4}${b5}${b6}`,
+        sn:
+          model === 'F660V5.0'
+            ? `ZTEG${ponNum}${b4}${b5}${b6}`
+            : `CDTC${ponNum}${b4}${b5}${b6}`,
         ip: `192.168.${80 + Number(ponNum)}.${10 + idx}`,
         status,
         active: trafficActive,
@@ -962,7 +965,8 @@ function buildRemainingOnus(): OnuDevice[] {
         ],
         lastSeen: '2026-11-14 09:44:15',
         location: area,
-        ponTechnology: model === 'FD511G-X' || model === 'F660V5.0' ? 'XPON' : 'EPON',
+        ponTechnology:
+          model === 'FD511G-X' ? 'XPON' : model === 'F660V5.0' ? 'GPON' : 'EPON',
         offlineReason:
           status === 'Dying Gasp'
             ? 'dying-gasp'

@@ -295,9 +295,38 @@ html[data-theme="light"] .text-rose-300 {
   color: #be123c !important;
 }
 
+html[data-theme="light"] .text-violet-100,
 html[data-theme="light"] .text-violet-200,
-html[data-theme="light"] .text-violet-300 {
+html[data-theme="light"] .text-violet-300,
+html[data-theme="light"] .text-indigo-100,
+html[data-theme="light"] .text-indigo-200,
+html[data-theme="light"] .text-indigo-300,
+html[data-theme="light"] .text-purple-200,
+html[data-theme="light"] .text-purple-300 {
   color: #4338ca !important;
+}
+
+html[data-theme="light"] .text-teal-100,
+html[data-theme="light"] .text-teal-200,
+html[data-theme="light"] .text-teal-300,
+html[data-theme="light"] .text-green-200,
+html[data-theme="light"] .text-green-300 {
+  color: #0f766e !important;
+}
+
+html[data-theme="light"] .text-pink-200,
+html[data-theme="light"] .text-pink-300 {
+  color: #be185d !important;
+}
+
+html[data-theme="light"] .text-orange-200,
+html[data-theme="light"] .text-orange-300 {
+  color: #c2410c !important;
+}
+
+html[data-theme="light"] .text-blue-200,
+html[data-theme="light"] .text-blue-300 {
+  color: #1d4ed8 !important;
 }
 
 html[data-theme="light"] .bg-cyan-500\/18,

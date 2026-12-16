@@ -1,10 +1,12 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { lazyWithRetry } from './utils/lazyWithRetry';
+import { inferPonTechnology } from './utils/ponTechUtils';
 import {
   ArrowLeft,
   AlertTriangle,
   CheckCircle2,
   Home,
+  LayoutGrid,
   Lock,
   Mail,
   MapPin,
@@ -12,6 +14,7 @@ import {
   Moon,
   Pencil,
   Phone,
+  Radio,
   ShieldCheck,
   Smartphone,
   Sun,
@@ -88,6 +91,7 @@ import {
   saveCompanyProfileToFirestore,
   saveFiberHealthAlertToFirestore,
   saveFieldWorkOrderToFirestore,
+  savePowerLossDailyReportToFirestore,
   saveSpeedTestResultToFirestore,
   saveTeamProfilesToFirestore,
   saveWarmRebootScheduleToFirestore,
@@ -117,12 +121,23 @@ import {
   SWUpdateToast,
 } from './components/PWAInstallButton';
 import { recordAppDiagnosticLog } from './utils/storageIntegrityCheck';
-import { OltChassis } from './components/OltChassis';
-import { OverviewView } from './components/OverviewView';
+const OltChassis = lazyWithRetry(() =>
+  import('./components/OltChassis').then((m) => ({ default: m.OltChassis }))
+);
+const OverviewView = lazyWithRetry(() =>
+  import('./components/OverviewView').then((m) => ({ default: m.OverviewView }))
+);
 import { UplinkSfpBar } from './components/UplinkSfpBar';
-import { isUplinkPort, loadUplinkConfigs, saveUplinkConfig } from './utils/uplinkTelemetry';
+import {
+  isUplinkPort,
+  loadUplinkConfigs,
+  parseUplinkRatedSpeedMbps,
+  saveUplinkConfig,
+} from './utils/uplinkTelemetry';
 import type { OltBackupPayload } from './components/GoogleDriveBackupCard';
-import { DeploymentView } from './components/DeploymentView';
+const DeploymentView = lazyWithRetry(() =>
+  import('./components/DeploymentView').then((m) => ({ default: m.DeploymentView }))
+);
 const BandwidthView = lazyWithRetry(() =>
   import('./components/BandwidthView').then((m) => ({ default: m.BandwidthView }))
 );
@@ -161,6 +176,11 @@ const FieldStaffView = lazyWithRetry(() =>
 const OpticalCableAuditorView = lazyWithRetry(() =>
   import('./components/OpticalCableAuditorView').then((m) => ({
     default: m.OpticalCableAuditorView,
+  }))
+);
+const PowerLossSyncPortalView = lazyWithRetry(() =>
+  import('./components/PowerLossSyncPortalView').then((m) => ({
+    default: m.PowerLossSyncPortalView,
   }))
 );
 const AiIntelligenceView = lazyWithRetry(() =>
@@ -630,6 +650,7 @@ export default function App() {
         'home-systems',
         'deployment',
         'cable-auditor',
+        'power-loss-portal',
         'onu',
         'configuration',
         'statistics',
@@ -734,20 +755,49 @@ export default function App() {
         const parsedPorts = JSON.parse(savedPortsRaw) as unknown;
         if (Array.isArray(parsedPorts) && parsedPorts.length > 0) {
           return (parsedPorts as OltPort[]).map((p) => {
+            const rawTotalBw = (Number(p.rxMbps) || 0) + (Number(p.txMbps) || 0);
             const savedLen = savedUplinkCfgs[p.id]?.cableLengthMeters;
-            const resolvedLen =
+            const candidateLen =
               flag !== 'cleared' && typeof savedLen === 'number' && savedLen > 0
                 ? Math.round(savedLen)
                 : p.measuredCableLengthMeters ?? null;
+            const isPollutedLen =
+              typeof candidateLen === 'number' &&
+              candidateLen > 2000 &&
+              rawTotalBw > 2000 &&
+              Math.abs(candidateLen - Math.round(rawTotalBw)) <= 2;
+            const resolvedLen = isPollutedLen ? null : candidateLen;
+            if (isPollutedLen && savedLen === candidateLen) {
+              const cfg = savedUplinkCfgs[p.id];
+              if (cfg) {
+                saveUplinkConfig(p.id, { ...cfg, cableLengthMeters: undefined, tgHops: undefined });
+              }
+            }
+            const capMbps =
+              p.group === 'PON'
+                ? (p.speed || '').includes('2.5G')
+                  ? 2500
+                  : 1250
+                : isUplinkPort(p)
+                ? parseUplinkRatedSpeedMbps(p.speed)
+                : 1000;
+            const peakRate = Math.max(Number(p.rxMbps) || 0, Number(p.txMbps) || 0);
+            const rateScale = capMbps > 0 && peakRate > capMbps ? (capMbps * 0.86) / peakRate : 1;
+            const safeRx = Number(((Number(p.rxMbps) || 0) * rateScale).toFixed(1));
+            const safeTx = Number(((Number(p.txMbps) || 0) * rateScale).toFixed(1));
             return p.group === 'PON'
               ? {
                   ...p,
+                  rxMbps: safeRx,
+                  txMbps: safeTx,
                   cableCoreCount:
                     savedCores[p.id] ?? p.cableCoreCount ?? DEFAULT_FIBER_CABLE_CORES,
                   measuredCableLengthMeters: resolvedLen,
                 }
               : {
                   ...p,
+                  rxMbps: safeRx,
+                  txMbps: safeTx,
                   measuredCableLengthMeters: resolvedLen,
                 };
           });
@@ -1093,7 +1143,7 @@ export default function App() {
   const [highlightedStatus, setHighlightedStatus] = useState<PortStatus | null>(null);
 
   // Cross-tab deep linking state
-  const [onuFilter, setOnuFilter] = useState<OnuStatus | 'All' | 'Alarm'>('All');
+  const [onuFilter, setOnuFilter] = useState<OnuStatus | 'All' | 'Active' | 'Alarm'>('All');
   const [onuPonFilter, setOnuPonFilter] = useState<string>('All');
   const [pendingInspectOnuId, setPendingInspectOnuId] = useState<string | null>(null);
   const [deploymentSubTab, setDeploymentSubTab] = useState<
@@ -1456,7 +1506,47 @@ export default function App() {
             if (forceResync) clearPendingServerResync();
 
             if (Array.isArray(st.ports) && st.ports.length > 0) {
-              const restoredPorts = st.ports as OltPort[];
+              const savedUplinkCfgs = loadUplinkConfigs();
+              const restoredPorts = (st.ports as OltPort[]).map((p) => {
+                const rawTotalBw = (Number(p.rxMbps) || 0) + (Number(p.txMbps) || 0);
+                const savedLen = savedUplinkCfgs[p.id]?.cableLengthMeters;
+                const candidateLen =
+                  typeof savedLen === 'number' && savedLen > 0
+                    ? Math.round(savedLen)
+                    : p.measuredCableLengthMeters ?? null;
+                const isPollutedLen =
+                  typeof candidateLen === 'number' &&
+                  candidateLen > 2000 &&
+                  rawTotalBw > 2000 &&
+                  Math.abs(candidateLen - Math.round(rawTotalBw)) <= 2;
+                const resolvedLen = isPollutedLen ? null : candidateLen;
+                if (isPollutedLen && savedLen === candidateLen) {
+                  const cfg = savedUplinkCfgs[p.id];
+                  if (cfg) {
+                    saveUplinkConfig(p.id, {
+                      ...cfg,
+                      cableLengthMeters: undefined,
+                      tgHops: undefined,
+                    });
+                  }
+                }
+                const capMbps =
+                  p.group === 'PON'
+                    ? (p.speed || '').includes('2.5G')
+                      ? 2500
+                      : 1250
+                    : isUplinkPort(p)
+                    ? parseUplinkRatedSpeedMbps(p.speed)
+                    : 1000;
+                const peakRate = Math.max(Number(p.rxMbps) || 0, Number(p.txMbps) || 0);
+                const rateScale = capMbps > 0 && peakRate > capMbps ? (capMbps * 0.86) / peakRate : 1;
+                return {
+                  ...p,
+                  rxMbps: Number(((Number(p.rxMbps) || 0) * rateScale).toFixed(1)),
+                  txMbps: Number(((Number(p.txMbps) || 0) * rateScale).toFixed(1)),
+                  measuredCableLengthMeters: resolvedLen,
+                };
+              });
               setPorts(restoredPorts);
               try {
                 localStorage.setItem('olt_custom_ports_v1', JSON.stringify(restoredPorts));
@@ -1847,6 +1937,26 @@ export default function App() {
             incomingLen ??
             (typeof savedCfgLen === 'number' && savedCfgLen > 0 ? Math.round(savedCfgLen) : undefined) ??
             p.measuredCableLengthMeters;
+          const capMbps =
+            p.group === 'PON'
+              ? (patch.speed || p.speed || '').includes('2.5G')
+                ? 2500
+                : 1250
+              : isUplinkPort(p)
+              ? parseUplinkRatedSpeedMbps(patch.speed || p.speed)
+              : 1000;
+          const rawRx = typeof patch.rxMbps === 'number' ? patch.rxMbps : p.rxMbps;
+          const rawTx = typeof patch.txMbps === 'number' ? patch.txMbps : p.txMbps;
+          const peakR = Math.max(rawRx || 0, rawTx || 0);
+          const rScale = capMbps > 0 && peakR > capMbps ? (capMbps * 0.88) / peakR : 1;
+          if (
+            p.group !== 'PON' &&
+            typeof patch.rxMbps === 'number' &&
+            typeof patch.txMbps === 'number' &&
+            (patch.rxMbps > 0 || patch.txMbps > 0)
+          ) {
+            liveUplinkRatesAtRef.current[p.id.toUpperCase()] = nowMs;
+          }
           return {
             ...p,
             ...patch,
@@ -1854,6 +1964,8 @@ export default function App() {
             label: p.label,
             slotPort: p.slotPort,
             alias: p.alias,
+            rxMbps: Number(((rawRx || 0) * rScale).toFixed(1)),
+            txMbps: Number(((rawTx || 0) * rScale).toFixed(1)),
             txPowerDbm:
               patch.txPowerDbm !== undefined && patch.txPowerDbm !== null
                 ? patch.txPowerDbm
@@ -1943,20 +2055,31 @@ export default function App() {
           return { ...p, rxMbps: 0, txMbps: 0 };
         }
         if (activeUplinkIds.has(p.id)) {
+          const ratedMbps = parseUplinkRatedSpeedMbps(p.speed);
+          const rawDown = totalRx / divisor;
+          const rawUp = totalTx / divisor;
+          const peakRaw = Math.max(rawDown, rawUp);
+          const scale =
+            ratedMbps > 0 && peakRaw > ratedMbps * 0.86 ? (ratedMbps * 0.84) / peakRaw : 1;
           return {
             ...p,
-            rxMbps: Number((totalRx / divisor).toFixed(1)),
-            txMbps: Number((totalTx / divisor).toFixed(1)),
+            rxMbps: Number((rawDown * scale).toFixed(1)),
+            txMbps: Number((rawUp * scale).toFixed(1)),
           };
         }
         return p;
       }
       const st = ponStats.get(p.id);
+      const maxPonMbps = (p.speed || '').includes('2.5G') ? 2500 : 1250;
+      const rawPonRx = st ? st.tx : 0;
+      const rawPonTx = st ? st.rx : 0;
+      const peakPon = Math.max(rawPonRx, rawPonTx);
+      const ponScale = peakPon > maxPonMbps * 0.94 ? (maxPonMbps * 0.92) / peakPon : 1;
       return {
         ...p,
         status: st && st.online > 0 ? ('Up' as const) : p.status,
-        rxMbps: st ? Number(st.tx.toFixed(1)) : 0,
-        txMbps: st ? Number(st.rx.toFixed(1)) : 0,
+        rxMbps: Number((rawPonRx * ponScale).toFixed(1)),
+        txMbps: Number((rawPonTx * ponScale).toFixed(1)),
       };
     });
 
@@ -2567,6 +2690,13 @@ export default function App() {
       lanPorts: [{ port: 1, link: 'Up', speed: '1000M' }],
       lastSeen: new Date().toISOString().slice(0, 19).replace('T', ' '),
       location: config.location,
+      ponTechnology: inferPonTechnology({
+        model: disc.model,
+        sn: disc.sn,
+        ponPortLabel: disc.ponPortId,
+        lineProfile: config.lineProfile,
+        oltModel: systemInfo.model,
+      }),
       ...(disc.oltIp ? { oltHost: disc.oltIp } : {}),
     };
     persistOnus([newOnu, ...onus]);
@@ -3704,6 +3834,26 @@ export default function App() {
           incomingLen ??
           (typeof savedCfgLen === 'number' && savedCfgLen > 0 ? Math.round(savedCfgLen) : undefined) ??
           basePort.measuredCableLengthMeters;
+        const capMbps =
+          p.group === 'PON'
+            ? (patch.speed || basePort.speed || '').includes('2.5G')
+              ? 2500
+              : 1250
+            : isUplinkPort(p)
+            ? parseUplinkRatedSpeedMbps(patch.speed || basePort.speed)
+            : 1000;
+        const rawRx = typeof patch.rxMbps === 'number' ? patch.rxMbps : basePort.rxMbps;
+        const rawTx = typeof patch.txMbps === 'number' ? patch.txMbps : basePort.txMbps;
+        const peakR = Math.max(rawRx || 0, rawTx || 0);
+        const rScale = capMbps > 0 && peakR > capMbps ? (capMbps * 0.88) / peakR : 1;
+        if (
+          p.group !== 'PON' &&
+          typeof patch.rxMbps === 'number' &&
+          typeof patch.txMbps === 'number' &&
+          (patch.rxMbps > 0 || patch.txMbps > 0)
+        ) {
+          liveUplinkRatesAtRef.current[p.id.toUpperCase()] = nowMs;
+        }
         return {
           ...basePort,
           ...patch,
@@ -3711,6 +3861,8 @@ export default function App() {
           label: p.label,
           slotPort: p.slotPort,
           alias: p.alias,
+          rxMbps: Number(((rawRx || 0) * rScale).toFixed(1)),
+          txMbps: Number(((rawTx || 0) * rScale).toFixed(1)),
           txPowerDbm:
             patch.txPowerDbm !== undefined && patch.txPowerDbm !== null
               ? patch.txPowerDbm
@@ -5403,7 +5555,7 @@ export default function App() {
     (status: PortStatus | null) => setHighlightedStatus(status),
     []
   );
-  const handleNavigateToOnus = useCallback((filter?: OnuStatus | 'All' | 'Alarm') => {
+  const handleNavigateToOnus = useCallback((filter?: OnuStatus | 'All' | 'Active' | 'Alarm') => {
     setOnuFilter(filter || 'All');
     setOnuPonFilter('All');
     setActiveTab('onu');
@@ -5740,7 +5892,7 @@ export default function App() {
                   className="w-4 h-4 rounded object-cover"
                 />
                 <Smartphone className="w-3 h-3 text-cyan-400 hidden sm:inline" />
-                <span>Apps</span>
+                <span>Apps · Play Store</span>
               </button>
 
               {isAdminProfile && (
@@ -5758,9 +5910,9 @@ export default function App() {
         </div>
 
         {/* Responsive 3-Zone Top Header */}
-        <header className="sticky top-0 z-30 min-h-[56px] py-1.5 bg-[#080D1A]/90 backdrop-blur-xl border-b border-slate-800/80 px-3 sm:px-6 flex items-center justify-between gap-2.5 lg:gap-4">
-          {/* Zone 1: Mobile Drawer Toggle & Brand / Active View Title */}
-          <div className="flex items-center gap-2.5 min-w-0">
+        <header className="sticky top-0 z-30 min-h-[56px] py-1.5 bg-[#080D1A]/90 backdrop-blur-xl border-b border-slate-800/80 px-3 sm:px-6 flex items-center justify-between gap-2 lg:gap-4">
+          {/* Zone 1: Mobile Drawer Toggle & Contextual Breadcrumb / Title */}
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 shrink-0 sm:shrink">
             <button
               type="button"
               onClick={handleOpenMobileSidebar}
@@ -5776,11 +5928,11 @@ export default function App() {
                 onClick={handleOpenErpHub}
                 className="font-display text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
               >
-                <span className="sm:hidden">ERP OLT</span>
+                <span className="sm:hidden">ERP Hub</span>
                 <span className="hidden sm:inline">ERP OLT SYSTEM</span>
               </button>
             ) : (
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                 <button
                   type="button"
                   onClick={handleOpenErpHub}
@@ -5789,6 +5941,9 @@ export default function App() {
                   <ArrowLeft className="w-3.5 h-3.5 text-sky-400" />
                   <span>{lang === 'bn' ? 'ERP হাব' : 'ERP Hub'}</span>
                 </button>
+                <span className="hidden lg:inline text-slate-600 text-xs" aria-hidden="true">
+                  /
+                </span>
                 <span className="font-display text-sm sm:text-base font-bold tracking-tight text-white truncate">
                   {getErpNavLabel(activeTab, lang)}
                 </span>
@@ -5796,16 +5951,18 @@ export default function App() {
             )}
           </div>
 
-          {/* Zone 2: Tablet & Desktop Quick Navigation Links (RBAC filtered) */}
+          {/* Zone 2: Tablet & Desktop Quick Navigation Links (RBAC filtered, scrollable on medium screens) */}
           <nav
             aria-label="Primary quick navigation"
-            className="hidden xl:flex items-center gap-4 text-xs font-medium text-slate-400"
+            className="hidden md:flex items-center gap-3.5 xl:gap-5 text-xs font-medium text-slate-400 overflow-x-auto max-w-[42vw] xl:max-w-none"
           >
             {(
               [
-                { id: 'overview', en: 'Overview', bn: 'ওভারভিউ' },
+                { id: 'overview', en: 'Dashboard', bn: 'ড্যাশবোর্ড' },
                 { id: 'onu', en: 'ONUs', bn: 'ONU' },
                 { id: 'customers', en: 'Customers', bn: 'কাস্টমার' },
+                { id: 'power-loss-portal', en: 'Loss ≤-23', bn: 'লস ≤-২৩' },
+                { id: 'bandwidth', en: 'Bandwidth', bn: 'ব্যান্ডউইথ' },
                 { id: 'sfp-telemetry', en: 'SFP Uplinks', bn: 'SFP' },
                 { id: 'deployment', en: 'Deployment', bn: 'ডিপ্লয়মেন্ট' },
               ] as const
@@ -5830,13 +5987,13 @@ export default function App() {
               })}
           </nav>
 
-          {/* Zone 3: Screenshot-Matched Active Profile + Cyan Profile Settings Pill + Theme Toggle */}
-          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          {/* Zone 3: Active Profile + Profile Settings + Theme Toggle + Sync OLT */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => handleOpenProfileSettings('my-profile')}
               title={`${activeProfile.fullName} — ${activeProfile.designationBn}`}
-              className="flex items-center gap-2 min-w-0 rounded-xl px-1.5 py-1 hover:bg-white/[0.04] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              className="flex items-center gap-2 min-w-0 rounded-xl px-1 sm:px-1.5 py-1 hover:bg-white/[0.04] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
             >
               <div className="relative shrink-0">
                 {activeProfile.avatarDataUrl ? (
@@ -5869,9 +6026,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => handleOpenProfileSettings('my-profile')}
-              className="min-h-[36px] px-3 sm:px-3.5 py-1.5 rounded-full text-xs font-bold bg-[#00D4FF] hover:bg-[#3CE0FF] text-[#05101F] shadow-[0_0_14px_rgba(0,212,255,0.28)] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+              className="min-h-[36px] px-2.5 sm:px-3.5 py-1.5 rounded-full text-[11px] sm:text-xs font-bold bg-[#00D4FF] hover:bg-[#3CE0FF] text-[#05101F] shadow-[0_0_14px_rgba(0,212,255,0.28)] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
             >
-              প্রোফাইল সেটিংস
+              <span className="sm:hidden">প্রোফাইল</span>
+              <span className="hidden sm:inline">প্রোফাইল সেটিংস</span>
             </button>
 
             <button
@@ -5888,7 +6046,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleOpenSyncModal}
-                className="hidden md:inline-flex items-center min-h-[36px] px-3 py-1.5 rounded-full text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                className="hidden sm:inline-flex items-center min-h-[36px] px-3 py-1.5 rounded-full text-xs font-semibold bg-sky-500 hover:bg-sky-400 text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
               >
                 {lang === 'bn' ? 'সিঙ্ক OLT' : 'Sync OLT'}
               </button>
@@ -5907,6 +6065,30 @@ export default function App() {
           onUpdatePort={handleUpdatePort}
           onOpenPortInsights={handleOpenPortInsights}
           onOpenSfpDisplay={() => handleSelectTab('sfp-telemetry')}
+          activeOnuCount={onus.filter((o) => o.active).length}
+          offlineOnuCount={onus.filter((o) => o.status !== 'Online').length}
+          totalOnuCount={onus.length}
+          activeOnuFilter={!showErpHub && activeTab === 'onu' ? onuFilter : null}
+          onQuickFilterOnus={
+            canProfileAccessTab(activeProfile, 'onu')
+              ? (filter) => handleNavigateToOnus(filter)
+              : undefined
+          }
+          chassisHealth={{
+            temperatureC: systemInfo.temperatureC,
+            cpuPercent: systemInfo.cpuPercent,
+            memoryPercent: systemInfo.memoryPercent,
+            powerState: systemInfo.powerState,
+            fanState: systemInfo.fanState,
+            activeAlarmCount: alarms.filter((a) => !a.acknowledged).length,
+            ponUpCount: ports.filter((p) => p.group === 'PON' && p.status === 'Up').length,
+            ponTotalCount: ports.filter((p) => p.group === 'PON').length,
+          }}
+          onOpenChassisHealth={
+            canProfileAccessTab(activeProfile, 'overview')
+              ? () => handleSelectTab('overview')
+              : undefined
+          }
         />
 
         {healthCheckReport?.hasDiscrepancies && !healthPromptDismissed && (
@@ -6024,73 +6206,73 @@ export default function App() {
             />
           ) : (
             <>
-              {/* Hardware Chassis Panel on Overview */}
-              {activeTab === 'overview' && (
-          <OltChassis
-            ports={ports}
-            onus={onus}
-            systemInfo={chassisSystemInfo}
-            thresholds={ponThresholds}
-            selectedPortId={selectedPortId}
-            onSelectPort={handleSelectPort}
-            onInspectOnu={handleInspectLine}
-            highlightedStatus={highlightedStatus}
-            onToggleLegendStatus={handleToggleLegendStatus}
-            hasActiveAlarms={alarms.length > 0}
-            onOpenStatisticsThresholds={handleOpenStatisticsThresholds}
-            onOpenPortInsights={handleOpenPortInsights}
-          />
-        )}
+              <Suspense
+                fallback={
+                  <div className="rounded-xl bg-[#0D1426] border border-cyan-500/25 p-8 text-center text-xs font-mono text-cyan-300">
+                    Loading workspace module...
+                  </div>
+                }
+              >
+                {/* Hardware Chassis Panel on Overview */}
+                {activeTab === 'overview' && (
+                  <OltChassis
+                    ports={ports}
+                    onus={onus}
+                    systemInfo={chassisSystemInfo}
+                    thresholds={ponThresholds}
+                    selectedPortId={selectedPortId}
+                    onSelectPort={handleSelectPort}
+                    onInspectOnu={handleInspectLine}
+                    highlightedStatus={highlightedStatus}
+                    onToggleLegendStatus={handleToggleLegendStatus}
+                    hasActiveAlarms={alarms.length > 0}
+                    onOpenStatisticsThresholds={handleOpenStatisticsThresholds}
+                    onOpenPortInsights={handleOpenPortInsights}
+                  />
+                )}
 
-        {activeTab === 'overview' && (
-          <OverviewView
-            systemInfo={systemInfo}
-            ports={ports}
-            onus={onus}
-            customers={customers}
-            billingSummary={billingSummary}
-            primaryCustomerUrl={primaryCustomerUrl}
-            thresholds={ponThresholds}
-            alarms={alarms}
-            fiberHealthAlerts={fiberHealthAlerts}
-            trafficSeries={trafficSeries}
-            alarmTrend={alarmTrend}
-            lang={lang}
-            onNavigateToOnus={handleNavigateToOnus}
-            onSelectPort={handleSelectPort}
-            onOpenThresholdSettings={handleOpenStatisticsThresholds}
-            onAcknowledgeAlarm={handleAcknowledgeAlarm}
-            onClearAlarm={handleClearAlarm}
-            onAcknowledgeFiberAlert={handleAcknowledgeFiberAlert}
-            onSaveSpeedTestResult={handleSaveSpeedTestResult}
-            onUpdateCustomerSpeedLink={handleUpdateCustomerSpeedLink}
-            onAuditOnu={handleAuditOnu}
-            onInspectLine={handleInspectLine}
-            onOpenHomeSystems={handleOpenHomeSystems}
-            onOpenCustomers={handleOpenCustomers}
-            onOpenSyncModal={handleOpenSyncModal}
-            onTriggerSyncNow={() => setManualSyncTick((t) => t + 1)}
-            onOpenDualPortals={handleOpenDualPortals}
-            onRequestClearAllData={handleRequestClearAllData}
-            onAutoImportCustomersFromOnus={handleAutoImportCustomersFromOnus}
-            onOpenBandwidthTab={handleOpenBandwidthTab}
-            onOpenSfpTelemetryTab={() => handleSelectTab('sfp-telemetry')}
-            onOpenPortInsights={handleOpenPortInsights}
-            oltPortalUrl={oltPortalUrl}
-            autoSyncStatus={autoSyncStatus}
-            isDemoDataset={datasetState === 'demo'}
-            readOnly={isReadOnlyProfile}
-            canViewFinancials={canViewFinancials}
-          />
-        )}
-
-        <Suspense
-          fallback={
-            <div className="rounded-xl bg-[#181242] border border-[#2C2366] p-8 text-center text-xs font-mono text-[#9E97C8]">
-              Loading module...
-            </div>
-          }
-        >
+                {activeTab === 'overview' && (
+                  <OverviewView
+                    systemInfo={systemInfo}
+                    ports={ports}
+                    onus={onus}
+                    customers={customers}
+                    billingSummary={billingSummary}
+                    primaryCustomerUrl={primaryCustomerUrl}
+                    thresholds={ponThresholds}
+                    alarms={alarms}
+                    fiberHealthAlerts={fiberHealthAlerts}
+                    trafficSeries={trafficSeries}
+                    alarmTrend={alarmTrend}
+                    lang={lang}
+                    onNavigateToOnus={handleNavigateToOnus}
+                    onSelectPort={handleSelectPort}
+                    onOpenThresholdSettings={handleOpenStatisticsThresholds}
+                    onAcknowledgeAlarm={handleAcknowledgeAlarm}
+                    onClearAlarm={handleClearAlarm}
+                    onAcknowledgeFiberAlert={handleAcknowledgeFiberAlert}
+                    onSaveSpeedTestResult={handleSaveSpeedTestResult}
+                    onUpdateCustomer={handleUpdateCustomer}
+                    onUpdateCustomerSpeedLink={handleUpdateCustomerSpeedLink}
+                    onAuditOnu={handleAuditOnu}
+                    onInspectLine={handleInspectLine}
+                    onOpenHomeSystems={handleOpenHomeSystems}
+                    onOpenCustomers={handleOpenCustomers}
+                    onOpenSyncModal={handleOpenSyncModal}
+                    onTriggerSyncNow={() => setManualSyncTick((t) => t + 1)}
+                    onOpenDualPortals={handleOpenDualPortals}
+                    onRequestClearAllData={handleRequestClearAllData}
+                    onAutoImportCustomersFromOnus={handleAutoImportCustomersFromOnus}
+                    onOpenBandwidthTab={handleOpenBandwidthTab}
+                    onOpenSfpTelemetryTab={() => handleSelectTab('sfp-telemetry')}
+                    onOpenPortInsights={handleOpenPortInsights}
+                    oltPortalUrl={oltPortalUrl}
+                    autoSyncStatus={autoSyncStatus}
+                    isDemoDataset={datasetState === 'demo'}
+                    readOnly={isReadOnlyProfile}
+                    canViewFinancials={canViewFinancials}
+                  />
+                )}
           {activeTab === 'my-dashboard' && (
             <PersonalWorkDashboardView
               lang={lang}
@@ -6311,6 +6493,35 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'power-loss-portal' && (
+            <PowerLossSyncPortalView
+              lang={lang}
+              systemInfo={systemInfo}
+              ports={ports}
+              onus={onus}
+              customers={customers}
+              fiberHealthAlerts={fiberHealthAlerts}
+              fieldTasks={fieldHubState.tasks}
+              autoSyncConfig={autoSyncConfig}
+              autoSyncing={autoSyncing}
+              primaryCustomerUrl={primaryCustomerUrl}
+              oltPortalUrl={oltPortalUrl}
+              readOnly={isReadOnlyProfile}
+              canViewFinancials={activeProfile.canViewFinancials}
+              onTriggerSyncNow={() => setManualSyncTick((t) => t + 1)}
+              onOpenSyncModal={handleOpenSyncModal}
+              onInspectLine={handleInspectLine}
+              onOpenFiberAudit={(onu) => handleAuditOnu(onu.id)}
+              onDispatchToFieldStaff={handleDispatchToFieldStaff}
+              onUpdateCustomer={handleUpdateCustomer}
+              onSelectTab={handleSelectTab}
+              onSaveDailyLogToCloud={(entry) => {
+                void savePowerLossDailyReportToFirestore(entry).catch(() => undefined);
+              }}
+              onNotify={notify}
+            />
+          )}
+
           {activeTab === 'onu' && (
             <OnuView
               key={`${onuFilter}-${onuPonFilter}`}
@@ -6331,6 +6542,7 @@ export default function App() {
               onBatchMoveOnus={handleBatchMoveOnus}
               onBatchRenameOnus={handleBatchRenameOnus}
               onUpdateOnu={handleUpdateOnu}
+              onUpdateCustomer={handleUpdateCustomer}
               onOpenFiberAudit={handleAuditOnu}
               onInspectLine={handleInspectLine}
               onOpenSyncModal={handleOpenSyncModal}
@@ -6502,6 +6714,10 @@ export default function App() {
                   lanPorts: [{ port: 1, link: 'Up', speed: '1000M' }],
                   lastSeen: new Date().toISOString().slice(0, 19).replace('T', ' '),
                   location: 'Live OLT Entry',
+                  ponTechnology: inferPonTechnology({
+                    ponPortLabel: entry.ponPortId,
+                    oltModel: systemInfo.model,
+                  }),
                 };
                 persistOnus([newOnu, ...onus]);
                 notify(`${entry.name} (${entry.cableLengthMeters} m · ${entry.rxPowerDbm} dBm) যুক্ত হয়েছে।`);
@@ -6732,6 +6948,8 @@ export default function App() {
             mode="modal"
             isAdmin={isAdminProfile}
             companyName={companySettings.companyName}
+            teamProfiles={teamProfiles}
+            teamInviteCode={fieldHubState.teamInviteCode}
             onEnterApp={() => setStoreModalOpen(false)}
             onClose={() => setStoreModalOpen(false)}
           />
@@ -6859,42 +7077,141 @@ export default function App() {
         </div>
       )}
 
-      {/* Persistent Bottom Home & Back Bar */}
+      {/* Persistent Responsive Bottom Navigation Bar (Mobile 5-Slot Dock + Desktop Back/Home Bar) */}
       <nav
-        aria-label="Home and Back navigation"
+        aria-label="Mobile and Desktop Bottom Navigation"
         className={`fixed bottom-0 right-0 left-0 ${
           sidebarCollapsed ? 'lg:left-[58px]' : 'lg:left-72'
         } z-40 bg-[#080D1A]/92 backdrop-blur-xl border-t border-slate-800/80 shadow-[0_-8px_30px_rgba(2,6,23,0.55)] pb-[env(safe-area-inset-bottom)]`}
       >
-        <div className="max-w-[1440px] mx-auto h-14 px-3 sm:px-6 flex items-center justify-between gap-3">
-          {(() => {
-            const canGoBack =
-              navHistory.length > 0 ||
-              !showErpHub ||
-              mobileSidebarOpen ||
-              syncModalOpen ||
-              webLinksModalOpen ||
-              portInsightsPortId !== null ||
-              opticalDiagnosticPortId !== null ||
-              selectedPortId !== null ||
-              inspectedLineOnu !== null ||
-              storeModalOpen ||
-              clearConfirmOpen ||
-              (rebootModalOpen && rebootingProgress === null);
-            const currentLocationLabel = showErpHub
-              ? lang === 'bn'
-                ? 'ERP হোম'
-                : 'ERP Home'
-              : getErpNavLabel(activeTab, lang);
+        {(() => {
+          const canGoBack =
+            navHistory.length > 0 ||
+            !showErpHub ||
+            mobileSidebarOpen ||
+            syncModalOpen ||
+            webLinksModalOpen ||
+            portInsightsPortId !== null ||
+            opticalDiagnosticPortId !== null ||
+            selectedPortId !== null ||
+            inspectedLineOnu !== null ||
+            storeModalOpen ||
+            clearConfirmOpen ||
+            (rebootModalOpen && rebootingProgress === null);
+          const currentLocationLabel = showErpHub
+            ? lang === 'bn'
+              ? 'ERP হোম'
+              : 'ERP Home'
+            : getErpNavLabel(activeTab, lang);
 
-            return (
-              <>
+          return (
+            <>
+              {/* Mobile & Tablet (< lg) 5-Slot Quick Navigation Dock */}
+              <div className="lg:hidden grid grid-cols-5 items-center h-14 px-1.5 gap-1">
                 <button
                   type="button"
                   onClick={handleGoBack}
                   disabled={!canGoBack}
                   aria-label={lang === 'bn' ? 'পিছনে যান' : 'Go Back'}
-                  className={`min-h-[44px] px-4 py-2 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                  className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                    canGoBack
+                      ? 'text-slate-200 hover:bg-slate-800/80 cursor-pointer'
+                      : 'text-slate-500 opacity-45 cursor-not-allowed'
+                  }`}
+                >
+                  <ArrowLeft className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'bn' ? 'ব্যাক' : 'Back'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleGoHomeBar}
+                  aria-label={lang === 'bn' ? 'হোম হাব' : 'Home Hub'}
+                  className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                    showErpHub
+                      ? 'bg-sky-500/15 text-sky-300'
+                      : 'text-slate-300 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Home className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'bn' ? 'হাব' : 'Hub'}</span>
+                </button>
+
+                {canProfileAccessTab(activeProfile, 'overview') ? (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('overview')}
+                    className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                      !showErpHub && activeTab === 'overview'
+                        ? 'bg-cyan-500/15 text-cyan-300'
+                        : 'text-slate-300 hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <LayoutGrid className="w-4 h-4 shrink-0" />
+                    <span>{lang === 'bn' ? 'ড্যাশবোর্ড' : 'Dashboard'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('my-dashboard')}
+                    className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      !showErpHub && activeTab === 'my-dashboard'
+                        ? 'bg-cyan-500/15 text-cyan-300'
+                        : 'text-slate-300 hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <LayoutGrid className="w-4 h-4 shrink-0" />
+                    <span>{lang === 'bn' ? 'আমার কাজ' : 'My Work'}</span>
+                  </button>
+                )}
+
+                {canProfileAccessTab(activeProfile, 'onu') ? (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('onu')}
+                    className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                      !showErpHub && activeTab === 'onu'
+                        ? 'bg-sky-500/15 text-sky-300'
+                        : 'text-slate-300 hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <Radio className="w-4 h-4 shrink-0" />
+                    <span>{lang === 'bn' ? 'ONU' : 'ONUs'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTab('field-staff')}
+                    className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      !showErpHub && activeTab === 'field-staff'
+                        ? 'bg-sky-500/15 text-sky-300'
+                        : 'text-slate-300 hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <Radio className="w-4 h-4 shrink-0" />
+                    <span>{lang === 'bn' ? 'কাজ' : 'Tasks'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleOpenMobileSidebar}
+                  aria-label={lang === 'bn' ? 'সব মেনু খুলুন' : 'Open all modules menu'}
+                  className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold text-slate-200 hover:bg-slate-800/80 transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                >
+                  <Menu className="w-4 h-4 shrink-0 text-sky-400" />
+                  <span>{lang === 'bn' ? 'মেনু' : 'Menu'}</span>
+                </button>
+              </div>
+
+              {/* Desktop (>= lg) Contextual Back / Location / Home Strip */}
+              <div className="hidden lg:flex max-w-[1440px] mx-auto h-14 px-6 items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={handleGoBack}
+                  disabled={!canGoBack}
+                  aria-label={lang === 'bn' ? 'পিছনে যান' : 'Go Back'}
+                  className={`min-h-[40px] px-4 py-1.5 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                     canGoBack
                       ? 'bg-[#0F172A] hover:bg-slate-800 border-slate-700/80 text-white cursor-pointer active:scale-[0.98]'
                       : 'bg-[#0B1120] border-slate-800 text-slate-500 opacity-50 cursor-not-allowed'
@@ -6914,7 +7231,7 @@ export default function App() {
                   type="button"
                   onClick={handleGoHomeBar}
                   aria-label={lang === 'bn' ? 'হোম স্ক্রিনে যান' : 'Go to Home'}
-                  className={`min-h-[44px] px-4 py-2 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                  className={`min-h-[40px] px-4 py-1.5 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                     showErpHub
                       ? 'bg-sky-500 hover:bg-sky-400 border-sky-400 text-slate-950 font-bold shadow-sm'
                       : 'bg-[#0F172A] hover:bg-slate-800 border-sky-500/40 text-sky-300'
@@ -6923,10 +7240,10 @@ export default function App() {
                   <Home className="w-4 h-4 shrink-0" />
                   <span>{lang === 'bn' ? 'হোম' : 'Home'}</span>
                 </button>
-              </>
-            );
-          })()}
-        </div>
+              </div>
+            </>
+          );
+        })()}
       </nav>
 
       {/* Subtle Toast Notification */}

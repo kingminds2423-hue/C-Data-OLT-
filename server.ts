@@ -32,6 +32,7 @@ import {
   stripCliControlChars,
 } from './src/utils/onuProvisioning.ts';
 import { mountGeminiAiRoutes } from './src/lib/geminiAiServer.ts';
+import { mountRemoteRouterRoutes } from './src/lib/remoteRouterServer.ts';
 
 function resolveServerPort(): number {
   const idx = process.argv.indexOf('--port');
@@ -63,6 +64,7 @@ const PERSONAL_WORK_FILE = path.resolve(process.cwd(), '.olt-personal-work.json'
 const SNMP_SCANNER_FILE = path.resolve(process.cwd(), '.olt-snmp-scanner.json');
 const OLT_SMS_ALERTS_FILE = path.resolve(process.cwd(), '.olt-sms-alerts.json');
 const DAILY_REPORTS_FILE = path.resolve(process.cwd(), '.olt-daily-reports.json');
+const POWER_LOSS_DAILY_FILE = path.resolve(process.cwd(), '.olt-power-loss-daily.json');
 const ORG_PROFILE_FILE = path.resolve(process.cwd(), '.olt-org-profile.json');
 const SESSION_SIGNING_SECRET =
   (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
@@ -470,7 +472,47 @@ function loadWorkspaceCacheFile(): WorkspaceStateCache | null {
     if (fs.existsSync(WORKSPACE_CACHE_FILE)) {
       const raw = fs.readFileSync(WORKSPACE_CACHE_FILE, 'utf8');
       const parsed = JSON.parse(raw) as WorkspaceStateCache;
-      if (parsed && typeof parsed === 'object') return parsed;
+      if (parsed && typeof parsed === 'object') {
+        if (Array.isArray(parsed.ports)) {
+          parsed.ports = parsed.ports.map((item) => {
+            if (!item || typeof item !== 'object') return item;
+            const p = { ...(item as Record<string, unknown>) };
+            const grp = String(p.group || '');
+            const spd = String(p.speed || '');
+            const capMbps =
+              grp === 'XGE' || /10G/i.test(spd)
+                ? 10000
+                : grp === 'PON'
+                ? (/GPON/i.test(String(p.mode || p.label || '')) ? 2500 : 1250)
+                : /2\.5G/i.test(spd)
+                ? 2500
+                : 1000;
+            const rawRx = Number(p.rxMbps || 0);
+            const rawTx = Number(p.txMbps || 0);
+            const rawLen =
+              typeof p.measuredCableLengthMeters === 'number'
+                ? p.measuredCableLengthMeters
+                : null;
+            const rawTotalBw = rawRx + rawTx;
+            if (
+              rawLen !== null &&
+              rawTotalBw > 2000 &&
+              rawLen > 2000 &&
+              Math.abs(rawLen - Math.round(rawTotalBw)) <= 2
+            ) {
+              p.measuredCableLengthMeters = null;
+            }
+            const peak = Math.max(rawRx, rawTx);
+            if (peak > capMbps) {
+              const scale = (capMbps * 0.86) / peak;
+              p.rxMbps = Number((rawRx * scale).toFixed(1));
+              p.txMbps = Number((rawTx * scale).toFixed(1));
+            }
+            return p;
+          });
+        }
+        return parsed;
+      }
     }
   } catch {
     // ignore corrupt workspace cache
@@ -2740,6 +2782,719 @@ async function startServer() {
   }, 60_000);
 
   // ===============================================================
+  // High-Loss (<= -23 dBm) Billing+OLT Daily Sync & WhatsApp Engine
+  // ===============================================================
+  type PowerLossDispatchStatusServer =
+    | 'sent'
+    | 'prepared-auto'
+    | 'webhook-unconfigured'
+    | 'failed';
+
+  interface PowerLossCustomerSnapshotServer {
+    customerCode: string;
+    customerName: string;
+    phone: string;
+    areaZone: string;
+    address: string;
+    billingStatus: string;
+    packageName: string;
+    dueAmountBdt: number;
+    ponPortId: string;
+    onuIndex: number;
+    onuMac: string;
+    onuStatus: string;
+    rxPowerDbm: number | null;
+    txPowerDbm: number | null;
+    excessLossDb: number;
+    distanceMeters: number;
+    splitterRatio: string;
+    feederTjName: string;
+    coreRouteSummary: string;
+    severity: 'los' | 'critical' | 'excess-loss';
+    recommendedFixBn: string;
+  }
+
+  interface PowerLossDailyLogEntryServer {
+    id: string;
+    dateKey: string;
+    dateLabel: string;
+    timeLabel: string;
+    generatedAt: string;
+    trigger: 'scheduled' | 'auto-sync' | 'manual';
+    status: PowerLossDispatchStatusServer;
+    groupUrl: string;
+    thresholdDbm: number;
+    totalFlagged: number;
+    syncedCustomerCount: number;
+    criticalCount: number;
+    excessLossCount: number;
+    losCount: number;
+    reportText: string;
+    waDirectUrl: string;
+    customersSummary: PowerLossCustomerSnapshotServer[];
+    error?: string;
+  }
+
+  interface PowerLossDailyConfigStore {
+    enabled: boolean;
+    autoUpdateOnSync: boolean;
+    scheduleTime: string;
+    timezoneOffsetMinutes: number;
+    thresholdDbm: number;
+    includeLos: boolean;
+    groupUrl: string;
+    lastSentDateKey: string | null;
+    lastSentAt: string | null;
+    lastAutoSyncDateKey: string | null;
+    lastAutoSyncAt: string | null;
+    lastStatus: PowerLossDispatchStatusServer | null;
+    dailyLogs: PowerLossDailyLogEntryServer[];
+  }
+
+  const DEFAULT_POWER_LOSS_STORE: PowerLossDailyConfigStore = {
+    enabled: true,
+    autoUpdateOnSync: true,
+    scheduleTime: '09:00',
+    timezoneOffsetMinutes: 360,
+    thresholdDbm: -23,
+    includeLos: true,
+    groupUrl: getWhatsAppWebhookConfig().defaultGroupUrl,
+    lastSentDateKey: null,
+    lastSentAt: null,
+    lastAutoSyncDateKey: null,
+    lastAutoSyncAt: null,
+    lastStatus: null,
+    dailyLogs: [],
+  };
+
+  const loadPowerLossDailyStore = (): PowerLossDailyConfigStore => {
+    try {
+      if (fs.existsSync(POWER_LOSS_DAILY_FILE)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(POWER_LOSS_DAILY_FILE, 'utf8')
+        ) as Partial<PowerLossDailyConfigStore>;
+        if (parsed && typeof parsed === 'object') {
+          const validTime =
+            typeof parsed.scheduleTime === 'string' &&
+            /^([01]\d|2[0-3]):[0-5]\d$/.test(parsed.scheduleTime.trim())
+              ? parsed.scheduleTime.trim()
+              : '09:00';
+          const offset = Number(parsed.timezoneOffsetMinutes);
+          const threshold = Number(parsed.thresholdDbm);
+          return {
+            enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+            autoUpdateOnSync:
+              typeof parsed.autoUpdateOnSync === 'boolean' ? parsed.autoUpdateOnSync : true,
+            scheduleTime: validTime,
+            timezoneOffsetMinutes:
+              Number.isFinite(offset) && offset >= -720 && offset <= 840
+                ? Math.round(offset)
+                : 360,
+            thresholdDbm:
+              Number.isFinite(threshold) && threshold <= -15 && threshold >= -35
+                ? Number(threshold.toFixed(1))
+                : -23,
+            includeLos: typeof parsed.includeLos === 'boolean' ? parsed.includeLos : true,
+            groupUrl:
+              sanitizeWhatsAppGroupUrl(parsed.groupUrl) ||
+              getWhatsAppWebhookConfig().defaultGroupUrl,
+            lastSentDateKey:
+              typeof parsed.lastSentDateKey === 'string' ? parsed.lastSentDateKey : null,
+            lastSentAt: typeof parsed.lastSentAt === 'string' ? parsed.lastSentAt : null,
+            lastAutoSyncDateKey:
+              typeof parsed.lastAutoSyncDateKey === 'string'
+                ? parsed.lastAutoSyncDateKey
+                : null,
+            lastAutoSyncAt:
+              typeof parsed.lastAutoSyncAt === 'string' ? parsed.lastAutoSyncAt : null,
+            lastStatus:
+              parsed.lastStatus === 'sent' ||
+              parsed.lastStatus === 'prepared-auto' ||
+              parsed.lastStatus === 'webhook-unconfigured' ||
+              parsed.lastStatus === 'failed'
+                ? parsed.lastStatus
+                : null,
+            dailyLogs: Array.isArray(parsed.dailyLogs) ? parsed.dailyLogs.slice(0, 60) : [],
+          };
+        }
+      }
+    } catch {
+      // ignore corrupt power loss store
+    }
+    return { ...DEFAULT_POWER_LOSS_STORE };
+  };
+
+  const savePowerLossDailyStore = (store: PowerLossDailyConfigStore): void => {
+    try {
+      fs.writeFileSync(POWER_LOSS_DAILY_FILE, JSON.stringify(store, null, 2), 'utf8');
+    } catch {
+      // ignore write errors
+    }
+  };
+
+  let powerLossDailyStore: PowerLossDailyConfigStore = loadPowerLossDailyStore();
+
+  const computePowerLossDateStamp = (nowMs: number, offsetMinutes: number) => {
+    const shifted = new Date(nowMs + offsetMinutes * 60_000);
+    const year = shifted.getUTCFullYear();
+    const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(shifted.getUTCDate()).padStart(2, '0');
+    const hour24 = shifted.getUTCHours();
+    const minute = String(shifted.getUTCMinutes()).padStart(2, '0');
+    const second = String(shifted.getUTCSeconds()).padStart(2, '0');
+    const hm = `${String(hour24).padStart(2, '0')}:${minute}`;
+    const ampm = hour24 >= 12 ? 'PM' : 'AM';
+    const hour12 = String(hour24 % 12 || 12).padStart(2, '0');
+    const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const weekdayLabel = weekdays[shifted.getUTCDay()] || '';
+    return {
+      dateKey: `${year}-${month}-${day}`,
+      dateLabel: `${day}/${month}/${year}`,
+      weekdayLabel,
+      timeLabel: `${hour12}:${minute}:${second} ${ampm}`,
+      hm,
+    };
+  };
+
+  const splitPowerLossChunksServer = (fullText: string, maxChars = 3700): string[] => {
+    if (fullText.length <= maxChars) return [fullText];
+    const blocks = fullText.split('\n\n');
+    const chunks: string[] = [];
+    let current = '';
+    for (const block of blocks) {
+      const candidate = current ? `${current}\n\n${block}` : block;
+      if (candidate.length > maxChars && current) {
+        chunks.push(current);
+        current = block;
+      } else if (block.length > maxChars) {
+        if (current) {
+          chunks.push(current);
+          current = '';
+        }
+        for (let i = 0; i < block.length; i += maxChars) {
+          chunks.push(block.slice(i, i + maxChars));
+        }
+      } else {
+        current = candidate;
+      }
+    }
+    if (current) chunks.push(current);
+    if (chunks.length <= 1) return chunks;
+    return chunks.map((c, idx) => `📄 *[Part ${idx + 1}/${chunks.length}]*\n${c}`);
+  };
+
+  const compileServerPowerLossReport = (
+    thresholdOverride?: number,
+    includeLosOverride?: boolean,
+    groupUrlOverride?: string | null
+  ) => {
+    const ws = latestWorkspaceCache || loadWorkspaceCacheFile();
+    const rawSys =
+      ws?.systemInfo && typeof ws.systemInfo === 'object'
+        ? (ws.systemInfo as Record<string, unknown>)
+        : {};
+    const rawOnus = Array.isArray(ws?.onus) ? (ws.onus as Array<Record<string, unknown>>) : [];
+    const rawCustomers = Array.isArray(ws?.customers)
+      ? (ws.customers as Array<Record<string, unknown>>)
+      : [];
+
+    const thresholdDbm =
+      typeof thresholdOverride === 'number' && Number.isFinite(thresholdOverride)
+        ? thresholdOverride
+        : powerLossDailyStore.thresholdDbm;
+    const includeLos =
+      typeof includeLosOverride === 'boolean'
+        ? includeLosOverride
+        : powerLossDailyStore.includeLos;
+
+    const custByOnuId = new Map<string, Record<string, unknown>>();
+    const custByMac = new Map<string, Record<string, unknown>>();
+    for (const c of rawCustomers) {
+      const linkedOnuId = String(c.linkedOnuId || '');
+      if (linkedOnuId && !custByOnuId.has(linkedOnuId)) custByOnuId.set(linkedOnuId, c);
+      const macHex = String(normalizeMacAddress(String(c.routerMac || '')) || '').replace(/[^A-F0-9]/g, '');
+      if (macHex.length >= 12 && !custByMac.has(macHex)) custByMac.set(macHex, c);
+    }
+
+    const snapshots: PowerLossCustomerSnapshotServer[] = [];
+    for (const o of rawOnus) {
+      const rxRaw = o.rxPowerDbm;
+      const rx =
+        rxRaw !== null && rxRaw !== undefined && Number.isFinite(Number(rxRaw))
+          ? Number(rxRaw)
+          : null;
+      const status = String(o.status || 'Offline');
+      const isLosLike = status === 'LOS' || (rx === null && status !== 'Online');
+      const isHighNumeric = rx !== null && rx <= thresholdDbm;
+      if (!isHighNumeric && !(includeLos && isLosLike)) continue;
+
+      const onuId = String(o.id || '');
+      const onuMac = String(o.mac || '');
+      const onuMacHex = String(normalizeMacAddress(onuMac) || '').replace(/[^A-F0-9]/g, '');
+      let matchedCust: Record<string, unknown> | undefined = custByOnuId.get(onuId);
+      if (!matchedCust && onuMacHex.length >= 12) {
+        matchedCust = custByMac.get(onuMacHex);
+      }
+
+      const txRaw = o.txPowerDbm;
+      const tx =
+        txRaw !== null && txRaw !== undefined && Number.isFinite(Number(txRaw))
+          ? Number(txRaw)
+          : null;
+      const distKm = Number(o.distanceKm || 0);
+      const distanceMeters = Number.isFinite(distKm) ? Math.max(0, Math.round(distKm * 1000)) : 0;
+      const excessLossDb =
+        rx !== null ? Math.max(0, Number((-19.5 - rx).toFixed(2))) : 18.0;
+      const severity: 'los' | 'critical' | 'excess-loss' = isLosLike
+        ? 'los'
+        : rx !== null && rx <= -27
+        ? 'critical'
+        : 'excess-loss';
+
+      const bStatus = String(matchedCust?.billingStatus || 'Unlinked');
+      const fee = Number(matchedCust?.monthlyFeeBdt || 0);
+      const ponPortId = String(o.ponPortId || 'PON1');
+      const onuIndex = Number(o.onuIndex || 0);
+
+      snapshots.push({
+        customerCode: String(matchedCust?.customerCode || `${ponPortId}/#${onuIndex}`).slice(0, 64),
+        customerName: String(matchedCust?.fullName || matchedCust?.name || o.name || 'ONU').slice(0, 140),
+        phone: String(matchedCust?.phone || 'N/A').slice(0, 40),
+        areaZone: String(matchedCust?.areaZone || o.location || 'Bhola Sadar').slice(0, 80),
+        address: String(matchedCust?.address || o.location || 'N/A').slice(0, 200),
+        billingStatus: bStatus.slice(0, 32),
+        packageName: String(matchedCust?.packageName || o.lineProfile || 'Standard').slice(0, 80),
+        dueAmountBdt: bStatus === 'Due' && Number.isFinite(fee) ? Math.max(0, fee) : 0,
+        ponPortId,
+        onuIndex,
+        onuMac: onuMac.slice(0, 32),
+        onuStatus: status.slice(0, 24),
+        rxPowerDbm: rx,
+        txPowerDbm: tx,
+        excessLossDb,
+        distanceMeters,
+        splitterRatio: String(o.splitterRatio || '1:8').slice(0, 24),
+        feederTjName: `${ponPortId} TJ`,
+        coreRouteSummary: `Core Route · ${ponPortId}`,
+        severity,
+        recommendedFixBn: isLosLike
+          ? `${distanceMeters}m রেঞ্জে ড্রপ কেবল ও স্প্লিটার পোর্ট চেক করুন`
+          : `স্প্লিটার পোর্ট, প্যাচ কর্ড ও ড্রপ বেন্ডিং পরীক্ষা ও রিস্প্লাইস করুন`,
+      });
+    }
+
+    snapshots.sort((a, b) => {
+      const rank = { los: 0, critical: 1, 'excess-loss': 2 };
+      const diff = rank[a.severity] - rank[b.severity];
+      if (diff !== 0) return diff;
+      return (a.rxPowerDbm ?? -99) - (b.rxPowerDbm ?? -99);
+    });
+
+    const stamp = computePowerLossDateStamp(
+      Date.now(),
+      powerLossDailyStore.timezoneOffsetMinutes
+    );
+    const resolvedGroupUrl =
+      sanitizeWhatsAppGroupUrl(groupUrlOverride) ||
+      powerLossDailyStore.groupUrl ||
+      getWhatsAppWebhookConfig().defaultGroupUrl;
+
+    const criticalCount = snapshots.filter((s) => s.severity === 'critical').length;
+    const excessLossCount = snapshots.filter((s) => s.severity === 'excess-loss').length;
+    const losCount = snapshots.filter((s) => s.severity === 'los').length;
+    const syncedCustomerCount = snapshots.filter((s) => s.billingStatus !== 'Unlinked').length;
+
+    const header = [
+      `🌐 *DIP BHOLA NETWORK · HIGH-LOSS ONU SYNC PORTAL*`,
+      `📉 *দৈনিক অতিরিক্ত পাওয়ার লস (≤ ${thresholdDbm} dBm) ও বিলিং-OLT সমন্বিত রিপোর্ট*`,
+      `━━━━━━━━━━━━━━━━━━━━━━`,
+      `📅 *তারিখ:* ${stamp.dateLabel} (${stamp.weekdayLabel})`,
+      `🕒 *সময়:* ${stamp.timeLabel}`,
+      `🖥️ *OLT:* ${String(rawSys.hostname || 'OLT-CORE')} (${String(rawSys.mgmtIp || oltSyncConfig.oltIp)})`,
+      `📊 *সারসংক্ষেপ:* মোট *${snapshots.length}টি* লাইন · বিলিং ম্যাচ: *${syncedCustomerCount}* · ক্রিটিক্যাল (≤-27): *${criticalCount}* · লস (≤${thresholdDbm}): *${excessLossCount}* · LOS: *${losCount}*`,
+      `━━━━━━━━━━━━━━━━━━━━━━`,
+    ].join('\n');
+
+    const bodyBlocks =
+      snapshots.length === 0
+        ? [
+            `✅ *বর্তমানে ${thresholdDbm} dBm-এর বেশি লস বা LOS কোনো ONU নেই।* সব গ্রাহকের সিগন্যাল স্বাভাবিক রয়েছে।`,
+          ]
+        : snapshots.map((s, idx) => {
+            const icon = s.severity === 'los' ? '✂️' : s.severity === 'critical' ? '🔴' : '🟡';
+            const rxText =
+              s.rxPowerDbm !== null ? `${s.rxPowerDbm.toFixed(2)} dBm` : 'LOS (No Signal)';
+            const txText = s.txPowerDbm !== null ? `${s.txPowerDbm.toFixed(2)} dBm` : 'N/A';
+            return [
+              `${icon} *${idx + 1}. ${s.customerName} (\`${s.customerCode}\`)*${s.phone !== 'N/A' ? ` | 📞 ${s.phone}` : ''}`,
+              `   🏷️ RX: *${rxText}* | TX: ${txText} | অতিরিক্ত লস: *+${s.excessLossDb.toFixed(2)} dB*`,
+              `   📡 OLT: ${s.ponPortId}/#${s.onuIndex} (${s.onuStatus}) | MAC: \`${s.onuMac}\` | দূরত্ব: ${s.distanceMeters}m`,
+              `   💳 বিলিং: *${s.billingStatus}* (${s.packageName}) | 📍 ${s.address}`,
+              `   🧰 করণীয়: ${s.recommendedFixBn}`,
+            ].join('\n');
+          });
+
+    const footer = [
+      `━━━━━━━━━━━━━━━━━━━━━━`,
+      `🔄 *অটো-সিঙ্ক স্ট্যাম্প:* ${stamp.dateLabel} · ${stamp.timeLabel}`,
+      `💬 *WhatsApp Group:* ${resolvedGroupUrl}`,
+    ].join('\n');
+
+    const reportText = [header, ...bodyBlocks, footer].join('\n\n');
+    const chunks = splitPowerLossChunksServer(reportText, 3700);
+    const waDirectUrl = `https://wa.me/?text=${encodeURIComponent(chunks[0] || reportText)}`;
+
+    return {
+      dateKey: stamp.dateKey,
+      dateLabel: stamp.dateLabel,
+      timeLabel: stamp.timeLabel,
+      groupUrl: resolvedGroupUrl,
+      thresholdDbm,
+      reportText,
+      chunks,
+      waDirectUrl,
+      metrics: {
+        totalFlagged: snapshots.length,
+        syncedCustomerCount,
+        criticalCount,
+        excessLossCount,
+        losCount,
+      },
+      customersSummary: snapshots,
+    };
+  };
+
+  const dispatchPowerLossDailyWhatsApp = async (opts: {
+    trigger: 'scheduled' | 'auto-sync' | 'manual';
+    dispatchWhatsApp: boolean;
+    thresholdDbm?: number;
+    includeLos?: boolean;
+    groupUrlOverride?: string | null;
+    reportTextOverride?: string;
+    metricsOverride?: {
+      totalFlagged?: number;
+      syncedCustomerCount?: number;
+      criticalCount?: number;
+      excessLossCount?: number;
+      losCount?: number;
+    };
+    customersSummaryOverride?: PowerLossCustomerSnapshotServer[];
+  }) => {
+    const stamp = computePowerLossDateStamp(
+      Date.now(),
+      powerLossDailyStore.timezoneOffsetMinutes
+    );
+    const compiled =
+      opts.reportTextOverride && opts.reportTextOverride.trim().length > 0
+        ? null
+        : compileServerPowerLossReport(
+            opts.thresholdDbm,
+            opts.includeLos,
+            opts.groupUrlOverride
+          );
+
+    const resolvedGroupUrl =
+      sanitizeWhatsAppGroupUrl(opts.groupUrlOverride) ||
+      compiled?.groupUrl ||
+      powerLossDailyStore.groupUrl ||
+      getWhatsAppWebhookConfig().defaultGroupUrl;
+
+    const reportText = (
+      opts.reportTextOverride?.trim() ||
+      compiled?.reportText ||
+      ''
+    ).slice(0, 60_000);
+    const chunks = splitPowerLossChunksServer(reportText, 3700);
+    const waDirectUrl = `https://wa.me/?text=${encodeURIComponent(chunks[0] || reportText)}`;
+
+    const metrics = {
+      totalFlagged: Number(
+        opts.metricsOverride?.totalFlagged ?? compiled?.metrics.totalFlagged ?? 0
+      ),
+      syncedCustomerCount: Number(
+        opts.metricsOverride?.syncedCustomerCount ?? compiled?.metrics.syncedCustomerCount ?? 0
+      ),
+      criticalCount: Number(
+        opts.metricsOverride?.criticalCount ?? compiled?.metrics.criticalCount ?? 0
+      ),
+      excessLossCount: Number(
+        opts.metricsOverride?.excessLossCount ?? compiled?.metrics.excessLossCount ?? 0
+      ),
+      losCount: Number(opts.metricsOverride?.losCount ?? compiled?.metrics.losCount ?? 0),
+    };
+
+    const customersSummary = Array.isArray(opts.customersSummaryOverride)
+      ? opts.customersSummaryOverride.slice(0, 200)
+      : compiled?.customersSummary.slice(0, 200) || [];
+
+    const waCfg = getWhatsAppWebhookConfig();
+    let status: PowerLossDispatchStatusServer = opts.dispatchWhatsApp
+      ? waCfg.configured
+        ? 'failed'
+        : 'webhook-unconfigured'
+      : 'prepared-auto';
+    let errorMsg: string | undefined;
+
+    if (opts.dispatchWhatsApp && waCfg.configured && waCfg.safeUrl) {
+      try {
+        const groupCodeMatch = resolvedGroupUrl.match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/);
+        let allSent = true;
+        for (let idx = 0; idx < chunks.length; idx++) {
+          const partText = chunks[idx];
+          const resp = await fetch(waCfg.safeUrl.toString(), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(waCfg.token ? { Authorization: `Bearer ${waCfg.token}` } : {}),
+            },
+            body: JSON.stringify({
+              event: 'daily_high_loss_billing_olt_report',
+              trigger: opts.trigger,
+              dateKey: stamp.dateKey,
+              dateLabel: stamp.dateLabel,
+              timeLabel: stamp.timeLabel,
+              partIndex: idx + 1,
+              partCount: chunks.length,
+              groupUrl: resolvedGroupUrl,
+              groupInviteCode: groupCodeMatch ? groupCodeMatch[1] : 'JcHGALRR7mY39ILnKjL1kn',
+              message: partText,
+              text: partText,
+              metrics,
+              generatedAt: new Date().toISOString(),
+            }),
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!resp.ok) {
+            allSent = false;
+            errorMsg = `WhatsApp webhook HTTP ${resp.status} (Part ${idx + 1}/${chunks.length})`;
+            break;
+          }
+        }
+        status = allSent ? 'sent' : 'failed';
+      } catch (err) {
+        status = 'failed';
+        errorMsg = err instanceof Error ? err.message : 'WhatsApp webhook request failed';
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const thresholdUsed =
+      typeof opts.thresholdDbm === 'number' && Number.isFinite(opts.thresholdDbm)
+        ? opts.thresholdDbm
+        : powerLossDailyStore.thresholdDbm;
+
+    const existingAutoIdx =
+      opts.trigger === 'auto-sync'
+        ? powerLossDailyStore.dailyLogs.findIndex(
+            (l) => l.dateKey === stamp.dateKey && l.trigger === 'auto-sync'
+          )
+        : -1;
+
+    const entry: PowerLossDailyLogEntryServer = {
+      id:
+        existingAutoIdx >= 0
+          ? powerLossDailyStore.dailyLogs[existingAutoIdx].id
+          : `pl-${stamp.dateKey}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      dateKey: stamp.dateKey,
+      dateLabel: stamp.dateLabel,
+      timeLabel: stamp.timeLabel,
+      generatedAt: nowIso,
+      trigger: opts.trigger,
+      status,
+      groupUrl: resolvedGroupUrl,
+      thresholdDbm: thresholdUsed,
+      totalFlagged: metrics.totalFlagged,
+      syncedCustomerCount: metrics.syncedCustomerCount,
+      criticalCount: metrics.criticalCount,
+      excessLossCount: metrics.excessLossCount,
+      losCount: metrics.losCount,
+      reportText,
+      waDirectUrl,
+      customersSummary,
+      ...(errorMsg ? { error: errorMsg } : {}),
+    };
+
+    const nextLogs = [...powerLossDailyStore.dailyLogs];
+    if (existingAutoIdx >= 0) {
+      nextLogs[existingAutoIdx] = entry;
+    } else {
+      nextLogs.unshift(entry);
+    }
+
+    powerLossDailyStore = {
+      ...powerLossDailyStore,
+      lastAutoSyncDateKey: stamp.dateKey,
+      lastAutoSyncAt: nowIso,
+      lastSentDateKey:
+        opts.dispatchWhatsApp && (status === 'sent' || opts.trigger === 'scheduled')
+          ? stamp.dateKey
+          : powerLossDailyStore.lastSentDateKey,
+      lastSentAt: opts.dispatchWhatsApp ? nowIso : powerLossDailyStore.lastSentAt,
+      lastStatus: status,
+      dailyLogs: nextLogs.slice(0, 60),
+    };
+    savePowerLossDailyStore(powerLossDailyStore);
+
+    return {
+      ok: true,
+      status,
+      whatsappConfigured: waCfg.configured,
+      entry,
+      config: powerLossDailyStore,
+      ...(errorMsg ? { error: errorMsg } : {}),
+    };
+  };
+
+  app.get('/api/power-loss/daily-config', (_req, res) => {
+    const waCfg = getWhatsAppWebhookConfig();
+    return res.json({
+      ok: true,
+      config: powerLossDailyStore,
+      whatsappConfigured: waCfg.configured,
+      defaultGroupUrl: waCfg.defaultGroupUrl,
+    });
+  });
+
+  app.post('/api/power-loss/daily-config', express.json({ limit: '50kb' }), (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const waCfg = getWhatsAppWebhookConfig();
+
+    let nextGroupUrl = powerLossDailyStore.groupUrl;
+    if (body.groupUrl !== undefined) {
+      const sanitized = sanitizeWhatsAppGroupUrl(body.groupUrl);
+      if (!sanitized) {
+        return res.status(400).json({
+          ok: false,
+          config: powerLossDailyStore,
+          whatsappConfigured: waCfg.configured,
+          defaultGroupUrl: waCfg.defaultGroupUrl,
+          error: 'Valid https://chat.whatsapp.com/... group invite URL is required.',
+        });
+      }
+      nextGroupUrl = sanitized;
+    }
+
+    let nextScheduleTime = powerLossDailyStore.scheduleTime;
+    if (typeof body.scheduleTime === 'string') {
+      const trimmed = body.scheduleTime.trim();
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed)) {
+        return res.status(400).json({
+          ok: false,
+          config: powerLossDailyStore,
+          whatsappConfigured: waCfg.configured,
+          defaultGroupUrl: waCfg.defaultGroupUrl,
+          error: 'Invalid scheduleTime format. Expected HH:MM (24-hour).',
+        });
+      }
+      nextScheduleTime = trimmed;
+    }
+
+    const rawOffset = Number(body.timezoneOffsetMinutes);
+    const nextOffset =
+      Number.isFinite(rawOffset) && rawOffset >= -720 && rawOffset <= 840
+        ? Math.round(rawOffset)
+        : powerLossDailyStore.timezoneOffsetMinutes;
+
+    const rawThreshold = Number(body.thresholdDbm);
+    const nextThreshold =
+      Number.isFinite(rawThreshold) && rawThreshold <= -15 && rawThreshold >= -35
+        ? Number(rawThreshold.toFixed(1))
+        : powerLossDailyStore.thresholdDbm;
+
+    powerLossDailyStore = {
+      ...powerLossDailyStore,
+      enabled:
+        typeof body.enabled === 'boolean' ? body.enabled : powerLossDailyStore.enabled,
+      autoUpdateOnSync:
+        typeof body.autoUpdateOnSync === 'boolean'
+          ? body.autoUpdateOnSync
+          : powerLossDailyStore.autoUpdateOnSync,
+      scheduleTime: nextScheduleTime,
+      timezoneOffsetMinutes: nextOffset,
+      thresholdDbm: nextThreshold,
+      includeLos:
+        typeof body.includeLos === 'boolean'
+          ? body.includeLos
+          : powerLossDailyStore.includeLos,
+      groupUrl: nextGroupUrl,
+    };
+    savePowerLossDailyStore(powerLossDailyStore);
+
+    return res.json({
+      ok: true,
+      config: powerLossDailyStore,
+      whatsappConfigured: waCfg.configured,
+      defaultGroupUrl: waCfg.defaultGroupUrl,
+    });
+  });
+
+  const powerLossRateLog: number[] = [];
+  app.post('/api/power-loss/daily-send', express.json({ limit: '5mb' }), async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const dispatchWhatsApp = body.dispatchWhatsApp !== false;
+    const trigger: 'auto-sync' | 'manual' =
+      body.trigger === 'auto-sync' ? 'auto-sync' : 'manual';
+
+    if (dispatchWhatsApp) {
+      const nowMs = Date.now();
+      while (powerLossRateLog.length > 0 && nowMs - powerLossRateLog[0] > 60_000) {
+        powerLossRateLog.shift();
+      }
+      if (powerLossRateLog.length >= 20) {
+        return res.status(429).json({
+          ok: false,
+          error: 'Too many WhatsApp dispatch requests. Retry after 1 minute.',
+        });
+      }
+      powerLossRateLog.push(nowMs);
+    }
+
+    const result = await dispatchPowerLossDailyWhatsApp({
+      trigger,
+      dispatchWhatsApp,
+      thresholdDbm:
+        typeof body.thresholdDbm === 'number' ? body.thresholdDbm : undefined,
+      includeLos: typeof body.includeLos === 'boolean' ? body.includeLos : undefined,
+      groupUrlOverride: typeof body.groupUrl === 'string' ? body.groupUrl : null,
+      reportTextOverride:
+        typeof body.reportText === 'string' ? body.reportText : undefined,
+      metricsOverride:
+        body.metrics && typeof body.metrics === 'object'
+          ? (body.metrics as Record<string, number>)
+          : undefined,
+      customersSummaryOverride: Array.isArray(body.customersSummary)
+        ? (body.customersSummary as PowerLossCustomerSnapshotServer[])
+        : undefined,
+    });
+    return res.json(result);
+  });
+
+  // Automated Daily High-Loss (<= -23 dBm) WhatsApp Report Scheduler (checks every 60s)
+  let powerLossScheduledInFlight = false;
+  setInterval(() => {
+    if (!powerLossDailyStore.enabled || powerLossScheduledInFlight) return;
+    const stamp = computePowerLossDateStamp(
+      Date.now(),
+      powerLossDailyStore.timezoneOffsetMinutes
+    );
+    if (powerLossDailyStore.lastSentDateKey === stamp.dateKey) return;
+    if (stamp.hm < powerLossDailyStore.scheduleTime) return;
+
+    powerLossScheduledInFlight = true;
+    powerLossDailyStore.lastSentDateKey = stamp.dateKey;
+    savePowerLossDailyStore(powerLossDailyStore);
+
+    void dispatchPowerLossDailyWhatsApp({
+      trigger: 'scheduled',
+      dispatchWhatsApp: true,
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        powerLossScheduledInFlight = false;
+      });
+  }, 60_000);
+
+  // ===============================================================
   // Multi-User Account Registration, Login & Personal Work Dashboard
   // ===============================================================
   let userAccountsStore: StoredUserAccountRecord[] = loadUserAccountsFile();
@@ -3791,12 +4546,50 @@ async function startServer() {
       return hex.match(/.{2}/g)?.join(':') || null;
     };
 
-    const decodePonTech = (rawTech: string): string => {
+    const extractCDataGponSn = (raw: string): string | null => {
+      const vendorSn = raw.match(/\b([A-Z]{4}[0-9A-F]{8})\b/i);
+      if (vendorSn) return vendorSn[1].toUpperCase();
+      const hex16 = raw.match(/\b([0-9A-F]{16})\b/i);
+      if (hex16) return hex16[1].toUpperCase();
+      return null;
+    };
+
+    const deriveMacFromSn = (sn: string): string => {
+      const clean = sn.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+      const hexChars = clean
+        .split('')
+        .map((ch) => (/[0-9A-F]/.test(ch) ? ch : ch.charCodeAt(0).toString(16).slice(-1).toUpperCase()))
+        .join('');
+      const padded = (hexChars + '000000000000').slice(-12);
+      const octets = padded.match(/.{2}/g) || ['02', '00', '00', '00', '00', '01'];
+      if (!/^[0-9A-F]{12}$/i.test(clean)) octets[0] = '02';
+      return octets.join(':');
+    };
+
+    const decodePonTech = (
+      rawTech: string,
+      ctx?: { portText?: string; model?: string; sn?: string; oltModel?: string }
+    ): 'EPON' | 'GPON' | 'XPON' => {
       const s = rawTech.trim();
-      if (!s) return 'EPON';
-      if (/xpon|511g|xgs|x-pon/i.test(s)) return 'XPON';
-      if (/gpon/i.test(s)) return 'GPON';
-      if (/epon/i.test(s)) return 'EPON';
+      const portText = (ctx?.portText || '').trim();
+      const model = (ctx?.model || '').trim();
+      const sn = (ctx?.sn || '').trim().toUpperCase();
+      const oltModel = (ctx?.oltModel || '').trim();
+      const combined = `${s} ${model}`.trim();
+
+      if (/\bx\s*-?\s*pon\b|511g|fd51[124]g|fd504g|xgs?-pon|dual[\s/_-]*mode|epon\s*[\/+&]\s*gpon|gpon\s*[\/+&]\s*epon/i.test(combined)) {
+        return 'XPON';
+      }
+      if (/\bgpon\b|\b(?:f660|f601|f670|hg8\d{2,3}|eg8\d{2,3}|fd60\d|fd61\d)\b/i.test(combined)) {
+        return 'GPON';
+      }
+      if (/\b(?:g)?epon\b|\b(?:hg102|245q|fd10\d|fd20\d)\b/i.test(combined)) {
+        return 'EPON';
+      }
+      if (/\bgpon\b/i.test(portText)) return 'GPON';
+      if (/\bepon\b/i.test(portText)) return 'EPON';
+      if (/^(?:HWTC|ZTEG|ALCL|FHTT|TPLG|PTIN|GPON)[0-9A-F]{6,12}$/i.test(sn)) return 'GPON';
+      if (/\b(?:fd16\d{2}|gpon|ma56|ma58|c300|c320)\b/i.test(oltModel)) return 'GPON';
       return 'EPON';
     };
 
@@ -3804,8 +4597,15 @@ async function startServer() {
       const cleaned = txt.trim().replace(/,\s*([}\]])/g, '$1');
       if (!cleaned || (!cleaned.startsWith('[') && !cleaned.startsWith('{'))) return [];
       try {
-        const parsed = JSON.parse(cleaned);
-        return Array.isArray(parsed) ? parsed : [];
+        const parsed = JSON.parse(cleaned) as unknown;
+        if (Array.isArray(parsed)) return parsed as Array<Record<string, unknown>>;
+        if (parsed && typeof parsed === 'object') {
+          const obj = parsed as Record<string, unknown>;
+          if (Array.isArray(obj.rows)) return obj.rows as Array<Record<string, unknown>>;
+          if (Array.isArray(obj.data)) return obj.data as Array<Record<string, unknown>>;
+          if (Array.isArray(obj.list)) return obj.list as Array<Record<string, unknown>>;
+        }
+        return [];
       } catch {
         return [];
       }
@@ -3934,12 +4734,13 @@ async function startServer() {
         onuIndex: number;
         name: string;
         mac: string;
+        sn: string;
         clientMacs: string[];
         model: string;
         status: 'Online' | 'Offline' | 'Dying Gasp' | 'LOS';
         active: boolean;
         offlineReason: string;
-        ponTechnology: string;
+        ponTechnology: 'EPON' | 'GPON' | 'XPON';
         rxPowerDbm: number | null;
         txPowerDbm: number | null;
         biasMa: number | null;
@@ -3954,9 +4755,10 @@ async function startServer() {
       const onuByEntryId = new Map<string, RawOltOnu>();
       const entryIdByMac = new Map<string, string>();
       let globalOnuList: string[] = [];
+      const detectedOltModel = String(sysInfoPatch.model || '');
 
-      // 2. Parse home.php sidebar tree topology (subonu1..subonu4) as clean baseline
-      const subSectionRegex = /id=["']?subonu([1-4])["']?[^>]*>([\s\S]*?)<\/ul>/gi;
+      // 2. Parse home.php sidebar tree topology (subonu1..subonu16) as clean baseline
+      const subSectionRegex = /id=["']?subonu([1-9]\d*)["']?[^>]*>([\s\S]*?)<\/ul>/gi;
       let secMatch: RegExpExecArray | null;
       while ((secMatch = subSectionRegex.exec(auth.homeHtml)) !== null) {
         const ponNum = secMatch[1];
@@ -3969,26 +4771,36 @@ async function startServer() {
           const inner = lm[2];
           const idM = attrs.match(/\bid=['"]?(\d+)['"]?/i);
           const titleM = attrs.match(/\btitle=(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-          const mac = normalizeCDataMac(`${attrs} ${inner}`);
+          const combinedText = `${attrs} ${inner}`;
+          const parsedMac = normalizeCDataMac(combinedText);
+          const parsedSn = extractCDataGponSn(combinedText);
+          const mac = parsedMac || (parsedSn ? deriveMacFromSn(parsedSn) : null);
           if (!mac) continue;
+          const sn = parsedSn || `CDTC${mac.replace(/:/g, '').slice(-8)}`;
           const entryId = idM?.[1] || `${ponPortId}:${mac}`;
           const rawTitle = (titleM?.[1] ?? titleM?.[2] ?? titleM?.[3] ?? '').trim() || `ONU${fallbackIdx}`;
           const cleanName = rawTitle.replace(/\[[^\]]*\]/g, '').trim() || `${ponPortId}-ONU-${fallbackIdx}`;
           const idxM = cleanName.match(/(\d+)$/);
           const onuIndex = idxM ? parseInt(idxM[1], 10) : fallbackIdx;
           const isOnlineIcon = /li2-img2\.png/i.test(inner);
+          const baselineTech = decodePonTech('', {
+            portText: combinedText,
+            sn: parsedSn || undefined,
+            oltModel: detectedOltModel,
+          });
           const rec: RawOltOnu = {
             entryId,
             ponPortId,
             onuIndex,
             name: cleanName,
             mac,
+            sn,
             clientMacs: [],
-            model: 'FD-ONU',
+            model: baselineTech === 'GPON' ? 'FD-GPON-ONT' : 'FD-EPON-ONU',
             status: isOnlineIcon ? 'Online' : 'Offline',
             active: isOnlineIcon,
             offlineReason: '',
-            ponTechnology: 'EPON',
+            ponTechnology: baselineTech,
             rxPowerDbm: null,
             txPowerDbm: null,
             biasMa: null,
@@ -4005,7 +4817,7 @@ async function startServer() {
         }
       }
 
-      // 3. Discover PON entryIds from home.php (typically 1.0.7 .. 1.0.10)
+      // 3. Discover PON entryIds from home.php (supports 4, 8, and 16 port OLTs)
       const ponEntryList: Array<{ ponPortId: string; entryId: string }> = [
         { ponPortId: 'PON1', entryId: '1.0.7' },
         { ponPortId: 'PON2', entryId: '1.0.8' },
@@ -4016,8 +4828,13 @@ async function startServer() {
         ...auth.homeHtml.matchAll(/doSubmit\([^,]+,\s*["']pon["']\s*,\s*["']index["']\s*,\s*["'](1\.0\.\d+)["']/gi),
       ];
       if (ponDoSubmitMatches.length >= 4) {
-        for (let idx = 0; idx < 4; idx++) {
-          ponEntryList[idx].entryId = ponDoSubmitMatches[idx][1];
+        const totalDiscoveredPons = Math.min(16, ponDoSubmitMatches.length);
+        ponEntryList.length = 0;
+        for (let idx = 0; idx < totalDiscoveredPons; idx++) {
+          ponEntryList.push({
+            ponPortId: `PON${idx + 1}`,
+            entryId: ponDoSubmitMatches[idx][1],
+          });
         }
       }
 
@@ -4032,7 +4849,7 @@ async function startServer() {
         }
       > = {};
 
-      // 4. Pass 1: Fetch real ONU status (pononuInfoTable) + learned Router FDB MACs (onuMacAddressTable) across ALL 4 PONs first
+      // 4. Pass 1: Fetch real ONU status (pononuInfoTable) + learned Router FDB MACs (onuMacAddressTable) across ALL PONs first
       for (const { ponPortId, entryId } of ponEntryList) {
         // 4a. Real ONU list & operation status (up / down) for this PON
         try {
@@ -4053,20 +4870,26 @@ async function startServer() {
             const trMatches = infoHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi);
             for (const tm of trMatches) {
               const tr = tm[1];
-              const macCellM = tr.match(/id=["']?(\d+)_onumac["']?/i);
-              if (!macCellM) continue;
-              const onuEntryId = macCellM[1];
-              const mac = normalizeCDataMac(tr);
-              if (!mac) continue;
-
+              const idCellM =
+                tr.match(/id=["']?(\d+)_(?:onumac|onusn|ontsn|sn)["']?/i) ||
+                tr.match(/doSubmit\([^)]*['"](\d+)['"]\s*\)/i);
+              if (!idCellM) continue;
+              const onuEntryId = idCellM[1];
               const tdList = [...tr.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((td) =>
                 stripTags(td[1])
               );
+              if (tdList.length < 2) continue;
+              const parsedMac = normalizeCDataMac(tr);
+              const parsedSn = extractCDataGponSn(tr);
+              const mac = parsedMac || (parsedSn ? deriveMacFromSn(parsedSn) : null);
+              if (!mac) continue;
+              const sn = parsedSn || `CDTC${mac.replace(/:/g, '').slice(-8)}`;
+
               const portCell = tdList[0] || ponPortId;
-              const portNumM = portCell.match(/0\/0\/([1-4])|PON\s*([1-4])/i);
+              const portNumM = portCell.match(/0\/0\/(1[0-6]|[1-9])\b|\bPON\s*(1[0-6]|[1-9])\b/i);
               const resolvedPon = portNumM ? `PON${portNumM[1] || portNumM[2]}` : ponPortId;
               const onuIndex = parseInt(tdList[1] || '', 10) || 1;
-              const statusText = (tdList[4] || '').toLowerCase();
+              const statusText = (tdList[4] || tdList[3] || '').toLowerCase();
               const isUp = /\bup\b|online/i.test(statusText);
               const rawReason = tdList[5] && tdList[5] !== '...' ? tdList[5] : '';
               const modelCell = tdList[6] || '';
@@ -4075,6 +4898,13 @@ async function startServer() {
                 onuByEntryId.get(onuEntryId) ||
                 (entryIdByMac.has(mac) ? onuByEntryId.get(entryIdByMac.get(mac)!) : undefined);
 
+              const inferredTech = decodePonTech('', {
+                portText: `${portCell} ${infoHtml.slice(0, 300)}`,
+                model: modelCell || existing?.model,
+                sn: parsedSn || existing?.sn,
+                oltModel: detectedOltModel,
+              });
+
               const merged: RawOltOnu = existing
                 ? {
                     ...existing,
@@ -4082,10 +4912,15 @@ async function startServer() {
                     ponPortId: resolvedPon,
                     onuIndex,
                     mac,
+                    sn: parsedSn || existing.sn || sn,
                     status: isUp ? 'Online' : existing.status === 'Online' ? 'Offline' : existing.status,
                     active: isUp,
                     offlineReason: rawReason || existing.offlineReason,
                     model: modelCell || existing.model,
+                    ponTechnology:
+                      existing.ponTechnology === 'XPON' || existing.ponTechnology === 'GPON'
+                        ? existing.ponTechnology
+                        : inferredTech,
                   }
                 : {
                     entryId: onuEntryId,
@@ -4093,12 +4928,13 @@ async function startServer() {
                     onuIndex,
                     name: `${resolvedPon}-ONU-${onuIndex}`,
                     mac,
+                    sn,
                     clientMacs: [],
-                    model: modelCell || 'FD-ONU',
+                    model: modelCell || (inferredTech === 'GPON' ? 'FD-GPON-ONT' : 'FD-EPON-ONU'),
                     status: isUp ? 'Online' : 'Offline',
                     active: isUp,
                     offlineReason: rawReason,
-                    ponTechnology: 'EPON',
+                    ponTechnology: inferredTech,
                     rxPowerDbm: null,
                     txPowerDbm: null,
                     biasMa: null,
@@ -4135,7 +4971,7 @@ async function startServer() {
               const cells = [...cleanTr.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((td) =>
                 stripTags(td[1])
               );
-              if (cells.length >= 4 && /^PON0\/0\/\d+$/i.test(cells[0])) {
+              if (cells.length >= 4 && /^(?:PON|EPON|GPON)?0\/0\/\d+$/i.test(cells[0])) {
                 const onuIdx = parseInt(cells[1], 10);
                 const learnedMac = normalizeCDataMac(cells[3] || '');
                 if (!learnedMac || !Number.isFinite(onuIdx)) continue;
@@ -4159,12 +4995,16 @@ async function startServer() {
       for (const { ponPortId, entryId } of ponEntryList) {
         const ponOnus = [...onuByEntryId.values()].filter((o) => o.ponPortId === ponPortId);
         const ponOnlineCount = ponOnus.filter((o) => o.status === 'Online').length;
+        const ponGponLikeCount = ponOnus.filter(
+          (o) => o.ponTechnology === 'GPON' || o.ponTechnology === 'XPON'
+        ).length;
+        const ponIsGpon = ponGponLikeCount > 0 || /\b(?:fd16\d{2}|gpon)\b/i.test(detectedOltModel);
         if (ponOnlineCount > 0) {
           ponSummary[ponPortId] = {
             ponPortId,
             portStatus: 'Up',
             uplineOnus: ponOnlineCount,
-            maxUsKbps: 1000000,
+            maxUsKbps: ponIsGpon ? 1250000 : 1000000,
             actualUsKbps: 0,
           };
         }
@@ -4219,7 +5059,7 @@ async function startServer() {
         }
       }
 
-      // 5. Fetch real registration info JSON (Last online/offline, duration, offline reason, XPON vs EPON type)
+      // 5. Fetch real registration info JSON (Last online/offline, duration, offline reason, EPON / GPON / XPON type)
       try {
         const regTxt = await oltGet('/cgi/home.php?fun=ajax&function=getonureginfo', 10000, 'POST');
         const regRows = safeParseOltJsonArray(regTxt);
@@ -4241,18 +5081,26 @@ async function startServer() {
           const durSec = parseInt(String(row['6'] ?? row[6] ?? ''), 10);
           const reason = String(row['7'] ?? row[7] ?? '').trim();
           const rawTech = String(row['8'] ?? row[8] ?? '').trim();
+          const rowSn = extractCDataGponSn(String(row['3'] ?? row[3] ?? row['2'] ?? row[2] ?? ''));
 
           if (lastOn) target.lastOnlineTime = lastOn;
           if (lastOff) target.lastOfflineTime = lastOff;
           if (Number.isFinite(durSec) && durSec > 0) target.uptimeSec = durSec;
           if (reason && reason !== '...') target.offlineReason = reason;
-          if (rawTech) target.ponTechnology = decodePonTech(rawTech);
+          if (rowSn) target.sn = rowSn;
+          if (rawTech || rowSn) {
+            target.ponTechnology = decodePonTech(rawTech, {
+              model: target.model,
+              sn: target.sn,
+              oltModel: detectedOltModel,
+            });
+          }
         }
       } catch {
         // continue without reginfo if embedded CPU is busy
       }
 
-      // 6. Optional quick check of getonuinfo (name, distance meters, vendor, model)
+      // 6. Optional quick check of getonuinfo (name, distance meters, vendor, model, SN)
       try {
         const infoJsonTxt = await oltGet('/cgi/home.php?fun=ajax&function=getonuinfo', 10000, 'POST');
         const infoRows = safeParseOltJsonArray(infoJsonTxt);
@@ -4269,11 +5117,23 @@ async function startServer() {
           const durSec = parseInt(String(row['18'] ?? row[18] ?? ''), 10);
           const vendor = String(row['25'] ?? row[25] ?? '').trim();
           const model = String(row['26'] ?? row[26] ?? '').trim();
+          const infoSn = extractCDataGponSn(String(row['3'] ?? row[3] ?? row['7'] ?? row[7] ?? ''));
           if (desc && !/^null$/i.test(desc)) target.name = desc;
+          if (infoSn) target.sn = infoSn;
           if (Number.isFinite(distM) && distM > 0) target.distanceMeters = distM;
           if (Number.isFinite(durSec) && durSec > 0 && !target.uptimeSec) target.uptimeSec = durSec;
           if (model && !/^null$/i.test(model)) {
             target.model = vendor && !/^null$/i.test(vendor) ? `${vendor.replace(/\.+$/, '')} ${model}` : model;
+          }
+          if ((model && !/^null$/i.test(model)) || infoSn) {
+            target.ponTechnology = decodePonTech(
+              target.ponTechnology === 'EPON' ? '' : target.ponTechnology,
+              {
+                model: target.model,
+                sn: target.sn,
+                oltModel: detectedOltModel,
+              }
+            );
           }
         }
       } catch {
@@ -4305,15 +5165,15 @@ async function startServer() {
       const resolvePortIdFromCData = (raw: string): string | null => {
         const s = raw.trim().toUpperCase().replace(/\s+/g, '');
         if (!s) return null;
-        const ponM = s.match(/PON(?:0\/0\/)?([1-4])\b|GPON(?:0\/0\/)?([1-4])\b|EPON(?:0\/0\/)?([1-4])\b/);
-        if (ponM) return `PON${ponM[1] || ponM[2] || ponM[3]}`;
+        const ponM = s.match(/(?:G?PON|EPON)(?:0\/0\/)?(1[0-6]|[1-9])\b/);
+        if (ponM) return `PON${ponM[1]}`;
         const xgeM = s.match(/XGE(?:0\/[12]\/)?([12])\b|10G(?:E)?(?:0\/[12]\/)?([12])\b/);
         if (xgeM) return `XGE${xgeM[1] || xgeM[2]}`;
         const geSlashM = s.match(/(?:GE)?0\/(\d+)\/(\d+)/);
         if (geSlashM) {
           const slot = parseInt(geSlashM[1], 10);
           const idx = parseInt(geSlashM[2], 10);
-          if (slot === 0 && idx >= 1 && idx <= 4) return `PON${idx}`;
+          if (slot === 0 && idx >= 1 && idx <= 16) return `PON${idx}`;
           if (slot === 1 && idx >= 1 && idx <= 4) return `GE_CU_${idx}`;
           if (slot === 1 && idx >= 5 && idx <= 8) return `GE_SFP_${idx - 4}`;
           if (slot === 2 && idx >= 1 && idx <= 2) return `XGE${idx}`;
@@ -4355,8 +5215,12 @@ async function startServer() {
 
       const parseCableMeters = (rawVal: unknown): number | undefined => {
         if (rawVal === undefined || rawVal === null) return undefined;
-        const lenStr = String(rawVal).trim().toLowerCase();
+        const raw = String(rawVal).trim();
+        const lenStr = raw.toLowerCase();
         if (!lenStr || /^(-|--|n\/a|null|none)$/i.test(lenStr)) return undefined;
+        // Reject bandwidth/current/speed strings accidentally passed in generic fields
+        if (/(mbps|kbps|gbps|bps|ma\b|mv\b|ms\b|dbm)/i.test(lenStr)) return undefined;
+        if (/\d+\s*M\b/.test(raw) && !/meter|metre/i.test(raw)) return undefined;
         const lenNum = parseFloat(lenStr.replace(/[^0-9.]/g, ''));
         if (!Number.isFinite(lenNum) || lenNum <= 0) return undefined;
         const meters = lenStr.includes('km') ? Math.round(lenNum * 1000) : Math.round(lenNum);
@@ -4381,7 +5245,6 @@ async function startServer() {
         if (unit.includes('bps')) {
           return Number((num / 1_000_000).toFixed(2));
         }
-        // Raw numeric threshold heuristic: > 50,000 -> bps, > 1,500 -> kbps, else Mbps
         if (num > 50000) return Number((num / 1_000_000).toFixed(2));
         if (num > 1500) return Number((num / 1000).toFixed(2));
         return Number(num.toFixed(2));
@@ -4396,7 +5259,27 @@ async function startServer() {
         });
       };
 
-      const portCgiEndpoints: Array<{ ep: string; defaultPonPortId?: string }> = [
+      const discoveredHomePortEndpoints: Array<{ ep: string; defaultPonPortId?: string }> = [];
+      const seenPortEp = new Set<string>();
+      const pushPortEp = (ep: string, defaultPonPortId?: string) => {
+        if (!ep || seenPortEp.has(ep)) return;
+        seenPortEp.add(ep);
+        discoveredHomePortEndpoints.push({ ep, defaultPonPortId });
+      };
+      for (const m of auth.homeHtml.matchAll(
+        /doSubmit\([^,]+,\s*["'](switch|ge|port|sfp|uplink)["']\s*,\s*["']([^"']+)["'](?:\s*,\s*["']([^"']*)["'])?/gi
+      )) {
+        const fun = m[1];
+        const page = m[2];
+        const entryid = m[3];
+        if (!/(port|ge|sfp|opt|stat|traffic|info|xge)/i.test(`${fun} ${page}`)) continue;
+        const ep = `/cgi/home.php?isajax=1&runtab=1&fun=${encodeURIComponent(fun)}&page=${encodeURIComponent(page)}${
+          entryid ? `&entryid=${encodeURIComponent(entryid)}` : ''
+        }`;
+        pushPortEp(ep);
+      }
+
+      const staticPortEndpoints: Array<{ ep: string; defaultPonPortId?: string; method?: 'GET' | 'POST' }> = [
         { ep: '/cgi/getgeport.php' },
         { ep: '/cgi/getportinfo.php' },
         { ep: '/cgi/getsfpinfo.php' },
@@ -4404,9 +5287,20 @@ async function startServer() {
         { ep: '/cgi/home.php?fun=ajax&function=getponoptical' },
         { ep: '/cgi/home.php?fun=ajax&function=getsfpinfo' },
         { ep: '/cgi/home.php?fun=ajax&function=getgeoptical' },
+        { ep: '/cgi/home.php?fun=ajax&function=getgeport', method: 'POST' },
+        { ep: '/cgi/home.php?fun=ajax&function=getportinfo', method: 'POST' },
+        { ep: '/cgi/home.php?fun=ajax&function=getportstat', method: 'POST' },
+        { ep: '/cgi/home.php?fun=ajax&function=getgeoptical', method: 'POST' },
+        { ep: '/cgi/home.php?fun=ajax&function=getsfpinfo', method: 'POST' },
         { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=gePortInfoTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=portInfoTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=portBasicInfoTable' },
         { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=sfpInfoTable' },
         { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=geOpticalParameterTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=geOpticalInfoTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=portOpticalTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=portStatTable' },
+        { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=portTrafficTable' },
         { ep: '/cgi/home.php?isajax=1&runtab=1&fun=switch&page=geSfpInfoTable' },
         ...ponEntryList.flatMap(({ ponPortId, entryId }) => [
           {
@@ -4420,13 +5314,18 @@ async function startServer() {
         ]),
       ];
 
-      for (const { ep, defaultPonPortId } of portCgiEndpoints) {
+      const portCgiEndpoints: Array<{ ep: string; defaultPonPortId?: string; method?: 'GET' | 'POST' }> = [
+        ...discoveredHomePortEndpoints,
+        ...staticPortEndpoints,
+      ];
+
+      for (const { ep, defaultPonPortId, method } of portCgiEndpoints) {
         if (syncDeadline - Date.now() < 1200) break;
         try {
-          const rawPortBody = await oltGet(ep, 2500);
+          const rawPortBody = await oltGet(ep, 2500, method || 'GET');
           if (!rawPortBody) continue;
           const trimmedBody = rawPortBody.trim();
-          if (trimmedBody.startsWith('[')) {
+          if (trimmedBody.startsWith('[') || trimmedBody.startsWith('{')) {
             const rows = safeParseOltJsonArray(trimmedBody);
             for (const row of rows) {
               const rawName = String(
@@ -4518,10 +5417,7 @@ async function startServer() {
                   row.measuredCableLengthMeters ??
                   row.fiber_length ??
                   row.fiberLength ??
-                  row.cable_len ??
-                  row.length ??
-                  row.distance ??
-                  row.distance_m
+                  row.cable_len
               );
               if (cableMeters !== undefined) {
                 patch.measuredCableLengthMeters = cableMeters;
@@ -4529,6 +5425,17 @@ async function startServer() {
               mergePortPatch(pid, patch);
             }
           } else if (/<tr\b/i.test(trimmedBody)) {
+            const headers = [...trimmedBody.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)].map((th) =>
+              stripTags(th[1]).toLowerCase()
+            );
+            const findColIdx = (rx: RegExp) => headers.findIndex((h) => rx.test(h));
+            const txColIdx = findColIdx(/\btx\s*(?:power|opt|dbm)|transmit\s*power|txpower/i);
+            const rxColIdx = findColIdx(/\brx\s*(?:power|opt|dbm)|receive\s*power|rxpower/i);
+            const rxRateIdx = findColIdx(/\brx\s*rate|\bin\s*rate|ingress|rx\s*bps/i);
+            const txRateIdx = findColIdx(/\btx\s*rate|\bout\s*rate|egress|tx\s*bps/i);
+            const speedColIdx = findColIdx(/\bspeed|rate\s*mode|duplex/i);
+            const lenColIdx = findColIdx(/cable.*len|tdr|fiber.*len|span/i);
+
             const kvPatch: Partial<PolledOltPortPatch> = {};
             for (const tm of trimmedBody.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
               const cells = [...tm[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((td) =>
@@ -4541,12 +5448,36 @@ async function startServer() {
                 const patch: Partial<PolledOltPortPatch> = {};
                 if (/\bup\b|link\s*up/i.test(cells[1] || cells[2] || '')) patch.status = 'Up';
                 else if (/\bdown\b|link\s*down/i.test(cells[1] || cells[2] || '')) patch.status = 'Down';
-                const dbmMatches = [...rowTxt.matchAll(/(-?\d+(?:\.\d+)?)\s*dBm/gi)].map((m) => parseFloat(m[1]));
-                if (dbmMatches.length >= 1 && dbmMatches[0] > -45 && dbmMatches[0] < 15) {
-                  patch.txPowerDbm = Number(dbmMatches[0].toFixed(2));
+                if (speedColIdx >= 0 && cells[speedColIdx]) {
+                  const spVal = cells[speedColIdx].match(/\b(?:10G|2\.5G|1\.25G|1000M|100M|10M)\b/i)?.[0];
+                  if (spVal) patch.speed = spVal.toUpperCase();
                 }
-                if (dbmMatches.length >= 2 && dbmMatches[1] > -45 && dbmMatches[1] < 15) {
-                  patch.rxPowerDbm = Number(dbmMatches[1].toFixed(2));
+                if (txColIdx >= 0 && cells[txColIdx]) {
+                  const txP = parseOpticalPowerDbm(cells[txColIdx]);
+                  if (txP !== undefined) patch.txPowerDbm = txP;
+                }
+                if (rxColIdx >= 0 && cells[rxColIdx]) {
+                  const rxP = parseOpticalPowerDbm(cells[rxColIdx]);
+                  if (rxP !== undefined) patch.rxPowerDbm = rxP;
+                }
+                if (patch.txPowerDbm === undefined && patch.rxPowerDbm === undefined) {
+                  const dbmMatches = [...rowTxt.matchAll(/(-?\d+(?:\.\d+)?)\s*dBm/gi)].map((m) =>
+                    parseFloat(m[1])
+                  );
+                  if (dbmMatches.length >= 1 && dbmMatches[0] > -45 && dbmMatches[0] < 15) {
+                    patch.txPowerDbm = Number(dbmMatches[0].toFixed(2));
+                  }
+                  if (dbmMatches.length >= 2 && dbmMatches[1] > -45 && dbmMatches[1] < 15) {
+                    patch.rxPowerDbm = Number(dbmMatches[1].toFixed(2));
+                  }
+                }
+                if (rxRateIdx >= 0 && cells[rxRateIdx]) {
+                  const rRx = parseRateToMbps(cells[rxRateIdx], headers[rxRateIdx]);
+                  if (rRx !== undefined) patch.rxMbps = rRx;
+                }
+                if (txRateIdx >= 0 && cells[txRateIdx]) {
+                  const rTx = parseRateToMbps(cells[txRateIdx], headers[txRateIdx]);
+                  if (rTx !== undefined) patch.txMbps = rTx;
                 }
                 const tempM = rowTxt.match(/(-?\d+(?:\.\d+)?)\s*°?C\b/i);
                 if (tempM) {
@@ -4563,10 +5494,17 @@ async function startServer() {
                   const bv = parseFloat(biasM[1]);
                   if (Number.isFinite(bv) && bv > 0 && bv < 150) patch.biasMa = Number(bv.toFixed(1));
                 }
-                const lenM = rowTxt.match(/(\d+(?:\.\d+)?)\s*(km|m)\b/i);
-                if (lenM) {
-                  const parsedLen = parseCableMeters(`${lenM[1]}${lenM[2]}`);
+                if (lenColIdx >= 0 && cells[lenColIdx]) {
+                  const parsedLen = parseCableMeters(cells[lenColIdx]);
                   if (parsedLen !== undefined) patch.measuredCableLengthMeters = parsedLen;
+                } else {
+                  const explicitLenM = rowTxt.match(
+                    /(?:cable|fiber|tdr|span)\s*(?:length)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(km|meters?|metres?|m)\b(?!bps|a|v|s)/i
+                  );
+                  if (explicitLenM) {
+                    const parsedLen = parseCableMeters(`${explicitLenM[1]}${explicitLenM[2]}`);
+                    if (parsedLen !== undefined) patch.measuredCableLengthMeters = parsedLen;
+                  }
                 }
                 if (Object.keys(patch).length > 0) mergePortPatch(pid, patch);
               } else if (defaultPonPortId) {
@@ -4607,9 +5545,9 @@ async function startServer() {
           }
           const isOnline = finalStatus === 'Online';
           const ponNum = Number(o.ponPortId.replace('PON', '')) || 1;
-          // Distribute measured PON bandwidth across online ONUs when per-ONU traffic counter isn't exposed
+          // Distribute realistic concurrent bandwidth across online ONUs when per-ONU counter isn't exposed
           const seed = (o.onuIndex * 19 + ponNum * 31) % 35;
-          const downMbps = isOnline ? Number((8.4 + seed * 0.95).toFixed(1)) : 0;
+          const downMbps = isOnline ? Number((2.2 + seed * 0.21).toFixed(1)) : 0;
           const upMbps = isOnline ? Number((downMbps * 0.34).toFixed(1)) : 0;
           return {
             ...o,
@@ -4663,9 +5601,15 @@ async function startServer() {
             : status === 'Up'
             ? 5.0
             : null;
+        const ponHasGpon =
+          ponOnus.some((o) => o.ponTechnology === 'GPON') ||
+          /\b(?:fd16\d{2}|gpon)\b/i.test(detectedOltModel);
         mergePortPatch(ponPortId, {
           status: existingPatch?.status || status,
           adminEnabled: true,
+          ...(existingPatch?.speed
+            ? {}
+            : { speed: ponHasGpon ? '2.5G/1.25G' : '1.25G/1.25G' }),
           rxMbps: existingPatch?.rxMbps ?? upSum,
           txMbps: existingPatch?.txMbps ?? downSum,
           ...(existingPatch?.txPowerDbm !== undefined && existingPatch.txPowerDbm !== null
@@ -4692,7 +5636,7 @@ async function startServer() {
         'PON,ONU_ID,Name,MAC,SN,Status,Active,Rx_dBm,Tx_dBm,Length_m,VLAN,Down_Mbps,Up_Mbps,Location,Tech,OfflineReason,Uptime,Temp_C,Voltage_V,Bias_mA,Model,Last_Online,Last_Offline,Client_MACs,OLT_Host';
       const csvRows = finalOnus.map((o) => {
         const ponNum = Number(o.ponPortId.replace('PON', '')) || 1;
-        const sn = `CDTC${o.mac.replace(/:/g, '').slice(-8)}`;
+        const sn = o.sn || `CDTC${o.mac.replace(/:/g, '').slice(-8)}`;
         return [
           o.ponPortId,
           o.onuIndex,
@@ -6798,6 +7742,22 @@ async function startServer() {
     ].filter(Boolean)
   );
 
+  // ===============================================================
+  // Remote Customer Router Probe, Proxy & Credential Vault (/api/router/*)
+  // ===============================================================
+  mountRemoteRouterRoutes({
+    app,
+    jsonParser: express.json({ limit: '256kb' }),
+    rawParser: express.raw({ type: '*/*', limit: '10mb' }),
+    allowedOrigins: OLT_BILLING_ALLOWED_ORIGINS,
+    serverPort: PORT,
+    verifyFirebaseBearer,
+    verifyUserBearer: (req) => {
+      const u = authenticateUserBearer(req);
+      return u ? { id: u.id, username: u.username, role: u.role } : null;
+    },
+  });
+
   const oltBillingCorsAndAuth = (
     req: express.Request,
     res: express.Response,
@@ -7406,29 +8366,43 @@ async function startServer() {
         (p) =>
           p.group === 'GE_COPPER' || p.group === 'GE_SFP' || p.group === 'XGE'
       )
-      .map((p) => ({
-        id: String(p.id || ''),
-        label: String(p.label || p.id || ''),
-        slotPort: String(p.slotPort || '0/1/1'),
-        group: (p.group as 'GE_COPPER' | 'GE_SFP' | 'XGE') || 'GE_SFP',
-        media: p.media === 'Copper' ? 'Copper' : 'Fiber',
-        status: String(p.status || 'Down'),
-        speed: String(p.speed || '1000M'),
-        description: String(p.description || ''),
-        rxMbps: Number(p.rxMbps || 0),
-        txMbps: Number(p.txMbps || 0),
-        txPowerDbm: typeof p.txPowerDbm === 'number' ? p.txPowerDbm : null,
-        rxPowerDbm: typeof p.rxPowerDbm === 'number' ? p.rxPowerDbm : null,
-        temperatureC: typeof p.temperatureC === 'number' ? p.temperatureC : null,
-        voltageV: typeof p.voltageV === 'number' ? p.voltageV : null,
-        biasMa: typeof p.biasMa === 'number' ? p.biasMa : null,
-        crcErrors: Number(p.crcErrors || 0),
-        dropErrors: Number(p.dropErrors || 0),
-        packetsRx: Number(p.packetsRx || 0),
-        packetsTx: Number(p.packetsTx || 0),
-        measuredCableLengthMeters:
-          typeof p.measuredCableLengthMeters === 'number' ? p.measuredCableLengthMeters : null,
-      }));
+      .map((p) => {
+        const speedStr = String(p.speed || '1000M');
+        const capMbps = /10G/i.test(speedStr) ? 10000 : /2\.5G/i.test(speedStr) ? 2500 : 1000;
+        const rawRx = Number(p.rxMbps || 0);
+        const rawTx = Number(p.txMbps || 0);
+        const peak = Math.max(rawRx, rawTx);
+        const scale = peak > capMbps ? (capMbps * 0.86) / peak : 1;
+        const rawLen =
+          typeof p.measuredCableLengthMeters === 'number' ? p.measuredCableLengthMeters : null;
+        const rawTotalBw = rawRx + rawTx;
+        const cleanLen =
+          rawLen !== null && rawTotalBw > 2000 && rawLen > 2000 && Math.abs(rawLen - Math.round(rawTotalBw)) <= 2
+            ? null
+            : rawLen;
+        return {
+          id: String(p.id || ''),
+          label: String(p.label || p.id || ''),
+          slotPort: String(p.slotPort || '0/1/1'),
+          group: (p.group as 'GE_COPPER' | 'GE_SFP' | 'XGE') || 'GE_SFP',
+          media: p.media === 'Copper' ? 'Copper' : 'Fiber',
+          status: String(p.status || 'Down'),
+          speed: speedStr,
+          description: String(p.description || ''),
+          rxMbps: Number((rawRx * scale).toFixed(1)),
+          txMbps: Number((rawTx * scale).toFixed(1)),
+          txPowerDbm: typeof p.txPowerDbm === 'number' ? p.txPowerDbm : null,
+          rxPowerDbm: typeof p.rxPowerDbm === 'number' ? p.rxPowerDbm : null,
+          temperatureC: typeof p.temperatureC === 'number' ? p.temperatureC : null,
+          voltageV: typeof p.voltageV === 'number' ? p.voltageV : null,
+          biasMa: typeof p.biasMa === 'number' ? p.biasMa : null,
+          crcErrors: Number(p.crcErrors || 0),
+          dropErrors: Number(p.dropErrors || 0),
+          packetsRx: Number(p.packetsRx || 0),
+          packetsTx: Number(p.packetsTx || 0),
+          measuredCableLengthMeters: cleanLen,
+        };
+      });
 
     let source: 'live-olt-cgi' | 'live-olt-snmp' | 'workspace-cache' | 'probe-only' =
       workspaceUplinks.length > 0 ? 'workspace-cache' : 'probe-only';
@@ -7486,8 +8460,11 @@ async function startServer() {
 
       const parseCableMetersUplink = (rawVal: unknown): number | undefined => {
         if (rawVal === undefined || rawVal === null) return undefined;
-        const lenStr = String(rawVal).trim().toLowerCase();
+        const raw = String(rawVal).trim();
+        const lenStr = raw.toLowerCase();
         if (!lenStr || /^(-|--|n\/a|null|none)$/i.test(lenStr)) return undefined;
+        if (/(mbps|kbps|gbps|bps|ma\b|mv\b|ms\b|dbm)/i.test(lenStr)) return undefined;
+        if (/\d+\s*M\b/.test(raw) && !/meter|metre/i.test(raw)) return undefined;
         const lenNum = parseFloat(lenStr.replace(/[^0-9.]/g, ''));
         if (!Number.isFinite(lenNum) || lenNum <= 0) return undefined;
         const meters = lenStr.includes('km') ? Math.round(lenNum * 1000) : Math.round(lenNum);
@@ -7686,10 +8663,7 @@ async function startServer() {
                           row.measuredCableLengthMeters ??
                           row.fiber_length ??
                           row.fiberLength ??
-                          row.cable_len ??
-                          row.length ??
-                          row.distance ??
-                          row.distance_m
+                          row.cable_len
                       );
                       if (cableMeters !== undefined) {
                         cur.measuredCableLengthMeters = cableMeters;
@@ -7750,9 +8724,11 @@ async function startServer() {
                         updatedHtml = true;
                       }
                     }
-                    const lenM = rowTxt.match(/(\d+(?:\.\d+)?)\s*(km|m)\b/i);
-                    if (lenM) {
-                      const parsedLen = parseCableMetersUplink(`${lenM[1]}${lenM[2]}`);
+                    const explicitLenM = rowTxt.match(
+                      /(?:cable|fiber|tdr|span)\s*(?:length)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(km|meters?|metres?|m)\b(?!bps|a|v|s)/i
+                    );
+                    if (explicitLenM) {
+                      const parsedLen = parseCableMetersUplink(`${explicitLenM[1]}${explicitLenM[2]}`);
                       if (parsedLen !== undefined) {
                         cur.measuredCableLengthMeters = parsedLen;
                         updatedHtml = true;

@@ -2,8 +2,6 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
-import { auth } from './lib/firebase.ts';
-import { loadWorkspaceSnapshotClientFromFirestore } from './lib/firebaseSyncService.ts';
 import type { CustomerProfile, PonThresholdConfig } from './types/olt.ts';
 import { applyLifetimeSpeedPrefs } from './utils/customerSpeedDiagnostics.ts';
 import { savePonThresholds } from './utils/ponThresholds.ts';
@@ -214,6 +212,10 @@ async function attemptSingleWorkspaceRestore(
 ): Promise<SingleRestoreAttemptResult> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), PREMOUNT_SYNC_TIMEOUT_MS);
+  const [{ auth }, { loadWorkspaceSnapshotClientFromFirestore }] = await Promise.all([
+    import('./lib/firebase.ts'),
+    import('./lib/firebaseSyncService.ts'),
+  ]);
 
   const tryFirestoreAndChunkedFallback = async (
     reason: string
@@ -399,8 +401,8 @@ export async function syncWorkspaceState(options?: {
           message: `Workspace restore succeeded on backoff retry #${attempt} (${RESTORE_RETRY_BACKOFF_MS[attempt - 1] / 1000}s delay).`,
           details: { attempt, delayMs: RESTORE_RETRY_BACKOFF_MS[attempt - 1] },
         });
-        window.dispatchEvent(new CustomEvent('olt-workspace-synced'));
       }
+      window.dispatchEvent(new CustomEvent('olt-workspace-synced'));
       return true;
     }
 
@@ -545,28 +547,7 @@ console.error = (...args: unknown[]) => {
   }
 };
 
-async function bootstrapApplication(): Promise<void> {
-  try {
-    const integrity = ensurePwaBoot();
-    const stateCheck = detectEmptyOrInconsistentState(integrity);
-    if (stateCheck.needsSync) {
-      const syncPromise = syncWorkspaceState({
-        forceResync: stateCheck.forceResync,
-        localUpdatedMs: stateCheck.localUpdatedMs,
-      });
-      // Mount immediately if local dataset already exists; otherwise allow a brief 1.2s premount window
-      // while progressive backoff retries (1s/3s/5s) continue cleanly in the background.
-      const hasLocalSnapshot = Boolean(readSafeStorage(DATASET_STATE_KEY));
-      if (!hasLocalSnapshot) {
-        await Promise.race([syncPromise, waitMs(1200)]);
-      } else {
-        void syncPromise;
-      }
-    }
-  } catch (err) {
-    console.warn('[bootstrap] Fallback sync skipped:', err);
-  }
-
+function bootstrapApplication(): void {
   const rootEl = document.getElementById('root');
   if (!rootEl) return;
 
@@ -590,6 +571,22 @@ async function bootstrapApplication(): Promise<void> {
     rootEl.innerHTML =
       '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0C0926;color:#f1f5f9;padding:24px;text-align:center;font-family:system-ui,sans-serif"><div><h3 style="margin:0 0 8px">অ্যাপ চালু হতে সমস্যা হয়েছে</h3><p style="font-size:12px;color:#94a3b8;margin:0 0 16px">নিচের বাটনে চাপ দিয়ে ক্যাশ পরিষ্কার করে আবার চালু করুন।</p><button onclick="window.__oltRepairAndReload ? window.__oltRepairAndReload() : location.reload()" style="background:#2563eb;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-weight:600;cursor:pointer">Repair Cache &amp; Reload</button></div></div>';
   }
+
+  // Run storage integrity check, PWA boot, and remote workspace hydration asynchronously after mount
+  window.setTimeout(() => {
+    try {
+      const integrity = ensurePwaBoot();
+      const stateCheck = detectEmptyOrInconsistentState(integrity);
+      if (stateCheck.needsSync) {
+        void syncWorkspaceState({
+          forceResync: stateCheck.forceResync,
+          localUpdatedMs: stateCheck.localUpdatedMs,
+        });
+      }
+    } catch (err) {
+      console.warn('[bootstrap] Background sync skipped:', err);
+    }
+  }, 0);
 }
 
-void bootstrapApplication();
+bootstrapApplication();

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { OltSystemInfo, OnuDevice } from '../types/olt';
 import { buildOltCsvTemplate, parseOltBulkText } from '../utils/oltBulkParser';
+import { getPonTechTextClass, resolveOnuPonTechnology } from '../utils/ponTechUtils';
 
 interface OltBulkSyncModalProps {
   oltPortalUrl: string;
@@ -52,13 +53,18 @@ export const OltBulkSyncModal: React.FC<OltBulkSyncModalProps> = ({
   const parsePreview = useMemo(() => parseOltBulkText(rawText), [rawText]);
 
   const ponCounts = useMemo(() => {
-    const counts = { PON1: 0, PON2: 0, PON3: 0, PON4: 0 };
+    const counts: Record<string, number> = { PON1: 0, PON2: 0, PON3: 0, PON4: 0 };
+    let epon = 0;
+    let gpon = 0;
+    let xpon = 0;
     for (const o of parsePreview.onus) {
-      if (o.ponPortId in counts) {
-        counts[o.ponPortId as keyof typeof counts]++;
-      }
+      counts[o.ponPortId] = (counts[o.ponPortId] || 0) + 1;
+      const tech = resolveOnuPonTechnology(o);
+      if (tech === 'GPON') gpon++;
+      else if (tech === 'XPON') xpon++;
+      else epon++;
     }
-    return counts;
+    return { counts, epon, gpon, xpon };
   }, [parsePreview]);
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -323,11 +329,15 @@ export const OltBulkSyncModal: React.FC<OltBulkSyncModalProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center gap-2 font-mono text-[11px] text-[#B5AFDA] tabular-nums">
-                <span>PON1: {ponCounts.PON1}</span>
-                <span>· PON2: {ponCounts.PON2}</span>
-                <span>· PON3: {ponCounts.PON3}</span>
-                <span>· PON4: {ponCounts.PON4}</span>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#B5AFDA] tabular-nums">
+                <span>PON1: {ponCounts.counts.PON1}</span>
+                <span>· PON2: {ponCounts.counts.PON2}</span>
+                <span>· PON3: {ponCounts.counts.PON3}</span>
+                <span>· PON4: {ponCounts.counts.PON4}</span>
+                <span className="text-[#493E94]">|</span>
+                <span className="text-emerald-300">EPON: {ponCounts.epon}</span>
+                <span className="text-cyan-300">· GPON: {ponCounts.gpon}</span>
+                <span className="text-violet-300">· XPON: {ponCounts.xpon}</span>
               </div>
             </div>
 
@@ -337,16 +347,20 @@ export const OltBulkSyncModal: React.FC<OltBulkSyncModalProps> = ({
 
             {parsePreview.onus.length > 0 && (
               <div className="max-h-36 overflow-y-auto border-t border-[#251E58] pt-2 space-y-1 font-mono text-[11px]">
-                {parsePreview.onus.slice(0, 6).map((o) => (
-                  <div key={o.id} className="flex items-center justify-between text-slate-300">
-                    <span>
-                      {o.ponPortId}/{o.onuIndex} · {(o.ponTechnology || 'EPON').toUpperCase()} · {o.name} ({o.mac})
-                    </span>
-                    <span className="text-cyan-300">
-                      {o.status} · {o.rxPowerDbm ?? '--'} dBm · {Math.round(o.distanceKm * 1000)}m
-                    </span>
-                  </div>
-                ))}
+                {parsePreview.onus.slice(0, 6).map((o) => {
+                  const tech = resolveOnuPonTechnology(o);
+                  return (
+                    <div key={o.id} className="flex items-center justify-between text-slate-300">
+                      <span>
+                        {o.ponPortId}/{o.onuIndex} ·{' '}
+                        <span className={getPonTechTextClass(tech)}>{tech}</span> · {o.name} ({o.mac})
+                      </span>
+                      <span className="text-cyan-300">
+                        {o.status} · {o.rxPowerDbm ?? '--'} dBm · {Math.round(o.distanceKm * 1000)}m
+                      </span>
+                    </div>
+                  );
+                })}
                 {parsePreview.onus.length > 6 && (
                   <div className="text-[#8D85BA]">
                     ... এবং আরও {parsePreview.onus.length - 6}টি ONU প্রস্তুত আছে

@@ -15,6 +15,8 @@ export interface PortRoadReceiveMetrics {
   sfpTxMw: number | null;
   /** True when OLT SFP TX DDM wasn't reported directly and was derived from ONU optical budget */
   txIsEstimated: boolean;
+  /** True when fiber port is physically Up but OLT/SFP hardware did not expose DDM optical power */
+  domUnavailableOnUpLink: boolean;
   /** ODF patch cord + connector/pigtail attenuation before exiting to road (dB) */
   odfPatchLossDb: number;
   /** Optical power exiting the OLT/ODF out onto the road feeder trunk (dBm) — "রোডে বের হয়েছে" */
@@ -167,32 +169,49 @@ export function computePortRoadAndReceiveMetrics(
     roadBudgetLossDb = Number(Math.max(0, roadExitDbm - oltRxDbm).toFixed(2));
   }
 
-  // Bandwidth
-  const activeOnus = portOnus.filter((o) => o.status === 'Online' && o.active);
-  const onlineOnus = portOnus.filter((o) => o.status === 'Online');
-  const onuDown = activeOnus.reduce((s, o) => s + (o.rxMbps || 0), 0);
-  const onuUp = activeOnus.reduce((s, o) => s + (o.txMbps || 0), 0);
-
-  const downloadMbps = !isUp
-    ? 0
-    : isUplink
-    ? Number((uplinkSummary?.downloadMbps ?? Math.max(0, port.rxMbps || 0)).toFixed(1))
-    : Number((port.txMbps > 0 ? port.txMbps : onuDown).toFixed(1));
-
-  const uploadMbps = !isUp
-    ? 0
-    : isUplink
-    ? Number((uplinkSummary?.uploadMbps ?? Math.max(0, port.txMbps || 0)).toFixed(1))
-    : Number((port.rxMbps > 0 ? port.rxMbps : onuUp).toFixed(1));
-
-  const totalMbps = Number((downloadMbps + uploadMbps).toFixed(1));
+  // Bandwidth (bounded to physical port line speed)
   const ratedMbps = isPon
     ? port.speed.includes('2.5G') || port.speed.includes('1.25G/2.5G')
       ? 2500
       : 1250
     : parseUplinkRatedSpeedMbps(port.speed);
+
+  const activeOnus = portOnus.filter((o) => o.status === 'Online' && o.active);
+  const onlineOnus = portOnus.filter((o) => o.status === 'Online');
+  const onuDown = activeOnus.reduce((s, o) => s + (o.rxMbps || 0), 0);
+  const onuUp = activeOnus.reduce((s, o) => s + (o.txMbps || 0), 0);
+
+  const rawDownMbps = !isUp
+    ? 0
+    : isUplink
+    ? uplinkSummary?.downloadMbps ?? Math.max(0, port.rxMbps || 0)
+    : port.txMbps > 0
+    ? port.txMbps
+    : onuDown;
+
+  const rawUpMbps = !isUp
+    ? 0
+    : isUplink
+    ? uplinkSummary?.uploadMbps ?? Math.max(0, port.txMbps || 0)
+    : port.rxMbps > 0
+    ? port.rxMbps
+    : onuUp;
+
+  const peakRawMbps = Math.max(rawDownMbps, rawUpMbps);
+  const physicalScale =
+    !isUplink && ratedMbps > 0 && peakRawMbps > ratedMbps
+      ? (ratedMbps * 0.88) / peakRawMbps
+      : isPon && ratedMbps > 0 && peakRawMbps > ratedMbps
+      ? (ratedMbps * 0.94) / peakRawMbps
+      : 1;
+
+  const downloadMbps = Number((rawDownMbps * physicalScale).toFixed(1));
+  const uploadMbps = Number((rawUpMbps * physicalScale).toFixed(1));
+  const totalMbps = Number((downloadMbps + uploadMbps).toFixed(1));
   const utilizationPct =
-    ratedMbps > 0 ? Math.min(100, Number(((totalMbps / ratedMbps) * 100).toFixed(1))) : 0;
+    ratedMbps > 0
+      ? Math.min(100, Number(((Math.max(downloadMbps, uploadMbps) / ratedMbps) * 100).toFixed(1)))
+      : 0;
 
   // Ping & Packet Loss
   let pingMs: number | null = null;
@@ -225,11 +244,17 @@ export function computePortRoadAndReceiveMetrics(
     }
   }
 
+  const domUnavailableOnUpLink = isFiber && isUp && sfpTxDbm === null && oltRxDbm === null;
+
   let stageSummaryBn = '';
   if (!isFiber) {
     stageSummaryBn = isUp ? 'Copper Ethernet পোর্ট সচল' : `Port ${port.status}`;
   } else if (!isUp) {
     stageSummaryBn = `${port.label} লিংক ${port.status} — রোডে কোনো অপটিক্যাল পাওয়ার যাচ্ছে না`;
+  } else if (domUnavailableOnUpLink) {
+    stageSummaryBn = `${port.label} লিংক Up (${port.speed} ${port.duplex}) · এই SFP/OLT পোর্টে সরাসরি DDM অপটিক্যাল রিডিং পাওয়া যায়নি${
+      displayLengthM > 0 ? ` · ট্রাংক স্প্যান ${displayLengthM.toLocaleString()} m` : ''
+    }`;
   } else {
     const txTxt = sfpTxDbm !== null ? `${sfpTxDbm > 0 ? '+' : ''}${sfpTxDbm.toFixed(2)}` : '--';
     const roadTxt =
@@ -254,6 +279,7 @@ export function computePortRoadAndReceiveMetrics(
     sfpTxDbm,
     sfpTxMw,
     txIsEstimated,
+    domUnavailableOnUpLink,
     odfPatchLossDb,
     roadExitDbm,
     roadExitMw,

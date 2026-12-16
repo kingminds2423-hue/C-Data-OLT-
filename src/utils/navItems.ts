@@ -11,6 +11,7 @@ import {
   Radio,
   Server,
   Settings,
+  ShieldAlert,
   Sliders,
   Sparkles,
   UserCheck,
@@ -108,6 +109,14 @@ export const ERP_NAV_ITEMS: ErpNavItem[] = [
     shortEn: 'OTDR Audit',
     shortBn: 'OTDR অডিট',
     icon: Cable,
+  },
+  {
+    id: 'power-loss-portal',
+    labelEn: 'Loss & Sync Portal',
+    labelBn: 'পাওয়ার লস পোর্টাল',
+    shortEn: 'Loss Sync',
+    shortBn: 'লস পোর্টাল',
+    icon: ShieldAlert,
   },
   {
     id: 'onu',

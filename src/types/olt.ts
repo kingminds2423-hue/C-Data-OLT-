@@ -13,6 +13,7 @@ export type NavTab =
   | 'statistics'
   | 'maintenance'
   | 'field-staff'
+  | 'power-loss-portal'
   | 'ai-intelligence'
   | 'live-olt';
 
@@ -407,6 +408,42 @@ export interface CustomerWebLink {
   note?: string;
 }
 
+export type RouterBrandKey =
+  | 'tp-link'
+  | 'tenda'
+  | 'mercusys'
+  | 'mikrotik'
+  | 'huawei'
+  | 'cdata'
+  | 'totolink'
+  | 'dlink'
+  | 'netis'
+  | 'other';
+
+export interface CustomerRouterConfig {
+  brand: RouterBrandKey;
+  model?: string;
+  protocol: 'http' | 'https';
+  accessHost: string;
+  managementPort: number;
+  wanMode: 'public-pppoe' | 'nat-isp-lan' | 'cgnat-mikrotik-nat' | 'bridge-onu';
+  remoteMgmtEnabled: boolean;
+  tr069Enabled?: boolean;
+  adminUsername: string;
+  passwordHint?: string;
+  hasSavedPassword?: boolean;
+  wifiSsid?: string;
+  lanIp?: string;
+  setupStatus: 'not-configured' | 'guide-pending' | 'ready';
+  lastProbedAt?: string;
+  lastReachable?: boolean;
+  lastLatencyMs?: number | null;
+  lastDetectedTitle?: string;
+  lastProbeMessage?: string;
+  notes?: string;
+  updatedAt?: string;
+}
+
 export interface CustomerProfile {
   id: string;
   customerCode: string;
@@ -441,6 +478,7 @@ export interface CustomerProfile {
   latitude?: number;
   longitude?: number;
   gpsUpdatedAt?: string;
+  remoteRouter?: CustomerRouterConfig;
 }
 
 export interface BillingPortalSummary {
