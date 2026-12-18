@@ -76,6 +76,65 @@ export interface FiberRouteGroup {
 
 const DEFAULT_VIEWPORT_CENTER = { lat: 22.6859, lng: 90.6482 };
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
+const OUTER_BHOLA_UPAZILA_RX =
+  /\b(manpura|monpura|char\s*fasson|charfasson|lalmohan|tazumuddin|burhanuddin|borhanuddin|daulatkhan)\b/i;
+const GENERIC_CENTROID_PLACE_IDS = new Set([
+  'ChIJRZx50D0kqzARlTbdU-Ag2Oc',
+  'ChIJNdSLqHPVVDcRAQHc-jxpPTw',
+]);
+
+function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isAcceptableBholaPlace(
+  rawArea: string,
+  lat: number,
+  lng: number,
+  formattedAddress?: string | null,
+  placeId?: string | null
+): boolean {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  const isSadarQuery = /^\s*bhola(\s+sadar(\s+upazila)?)?\s*$/i.test(rawArea.trim());
+  if (placeId && GENERIC_CENTROID_PLACE_IDS.has(placeId) && !isSadarQuery) return false;
+  const addr = (formattedAddress || '').trim();
+  if (
+    !isSadarQuery &&
+    /^\s*(bhola(\s+(district|sadar(\s+upazila)?))?,?\s*)?(barishal\s+division,?\s*)?bangladesh\s*$/i.test(
+      addr
+    )
+  ) {
+    return false;
+  }
+  const isOuter = OUTER_BHOLA_UPAZILA_RX.test(rawArea);
+  const dist = haversineKm(lat, lng, DEFAULT_VIEWPORT_CENTER.lat, DEFAULT_VIEWPORT_CENTER.lng);
+  return isOuter ? dist <= 75 : dist <= 22;
+}
+
+function deterministicAreaFallbackCoords(area: string): GeocodedAreaCoords {
+  let hash = 2166136261;
+  for (let i = 0; i < area.length; i++) {
+    hash ^= area.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const uHash = hash >>> 0;
+  const angle = ((uHash % 360) * Math.PI) / 180;
+  const radiusDeg = 0.003 + ((uHash >>> 9) % 85) * 0.00011;
+  return {
+    lat: Number((DEFAULT_VIEWPORT_CENTER.lat + radiusDeg * Math.sin(angle)).toFixed(6)),
+    lng: Number((DEFAULT_VIEWPORT_CENTER.lng + radiusDeg * Math.cos(angle)).toFixed(6)),
+    formattedAddress: `${area}, Bhola Sadar, Bangladesh`,
+  };
+}
 
 function normalizeAreaName(raw?: string): string {
   const cleaned = (raw || '')
@@ -165,7 +224,7 @@ const OnuCustomMarker: React.FC<{
         }`}
       >
         <div
-          className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10.5px] font-semibold backdrop-blur-sm ${containerStyle}`}
+          className={`gmp-marker-pill flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10.5px] font-semibold backdrop-blur-sm ${containerStyle}`}
         >
           <span className="relative flex h-2 w-2 shrink-0">
             {onu.status === 'LOS' && (
@@ -239,7 +298,11 @@ const DeploymentMapCanvas: React.FC<{
   const placesLib = useMapsLibrary('places');
   const polylinesRef = useRef<google.maps.Polyline[]>([]);
   const attemptedPlacesRef = useRef<Record<string, boolean>>({});
-  const fittedInitialRef = useRef(false);
+  const lastFitRef = useRef<{ count: number; routeKey: string | null; seq: number }>({
+    count: 0,
+    routeKey: null,
+    seq: -1,
+  });
 
   const selectedNode = useMemo(
     () => (selectedNodeId ? visibleNodes.find((n) => n.onu.id === selectedNodeId) || null : null),
@@ -255,26 +318,35 @@ const DeploymentMapCanvas: React.FC<{
     let cancelled = false;
     const runPlacesLookup = async () => {
       const updates: Record<string, GeocodedAreaCoords> = {};
-      for (const area of pending.slice(0, 10)) {
+      for (const area of pending.slice(0, 12)) {
         attemptedPlacesRef.current[area] = true;
         try {
+          const isOuter = OUTER_BHOLA_UPAZILA_RX.test(area);
           const queryText = /bhola|bangladesh/i.test(area)
             ? area
             : `${area}, Bhola, Bangladesh`;
           const { places } = await placesLib.Place.searchByText({
             textQuery: queryText,
-            fields: ['location', 'formattedAddress'],
-            locationBias: { center: DEFAULT_VIEWPORT_CENTER, radius: 35000 },
-            maxResultCount: 1,
+            fields: ['location', 'formattedAddress', 'id'],
+            locationBias: { center: DEFAULT_VIEWPORT_CENTER, radius: isOuter ? 55000 : 18000 },
+            maxResultCount: 4,
             region: 'bd',
+            language: 'en',
+            internalUsageAttributionIds: ATTRIBUTION_IDS,
           });
-          const place = places?.[0];
-          if (place?.location) {
-            updates[area] = {
-              lat: place.location.lat(),
-              lng: place.location.lng(),
-              formattedAddress: place.formattedAddress || queryText,
-            };
+          if (cancelled) return;
+          for (const place of places || []) {
+            if (!place?.location) continue;
+            const lat = place.location.lat();
+            const lng = place.location.lng();
+            if (isAcceptableBholaPlace(area, lat, lng, place.formattedAddress, place.id)) {
+              updates[area] = {
+                lat,
+                lng,
+                formattedAddress: place.formattedAddress || queryText,
+              };
+              break;
+            }
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err || '');
@@ -295,16 +367,22 @@ const DeploymentMapCanvas: React.FC<{
     };
   }, [placesLib, unresolvedAreas, onResolveFallbackCoords]);
 
-  // Fit bounds when nodes first load or when a route is selected
+  // Fit bounds when nodes load, grow via geocoding, route changes, or manual Fit button is clicked
   useEffect(() => {
     if (!map || visibleNodes.length === 0) return;
-    if (fittedInitialRef.current && fitBoundsSeq === 0) return;
 
     const targetNodes = selectedRouteKey
       ? visibleNodes.filter((n) => n.routeKey === selectedRouteKey)
       : visibleNodes;
     const list = targetNodes.length > 0 ? targetNodes : visibleNodes;
     if (list.length === 0) return;
+
+    const prev = lastFitRef.current;
+    const manualOrRouteTrigger =
+      fitBoundsSeq !== prev.seq || selectedRouteKey !== prev.routeKey;
+    const grewBeforeClick = !selectedNodeId && list.length > prev.count;
+
+    if (!manualOrRouteTrigger && !grewBeforeClick && prev.seq !== -1) return;
 
     if (list.length === 1) {
       map.panTo({ lat: list[0].lat, lng: list[0].lng });
@@ -316,8 +394,12 @@ const DeploymentMapCanvas: React.FC<{
       }
       map.fitBounds(bounds, 56);
     }
-    fittedInitialRef.current = true;
-  }, [map, visibleNodes, selectedRouteKey, fitBoundsSeq]);
+    lastFitRef.current = {
+      count: list.length,
+      routeKey: selectedRouteKey,
+      seq: fitBoundsSeq,
+    };
+  }, [map, visibleNodes, selectedRouteKey, fitBoundsSeq, selectedNodeId]);
 
   // Pan smoothly to selected node when clicked from the route ONU list
   useEffect(() => {
@@ -502,6 +584,7 @@ export const DeploymentFiberMap: React.FC<DeploymentFiberMapProps> = ({
   const [loadingConfig, setLoadingConfig] = useState(!import.meta.env.VITE_GOOGLE_MAPS_API_KEY);
   const [coordsByArea, setCoordsByArea] = useState<Record<string, GeocodedAreaCoords>>({});
   const [geocoding, setGeocoding] = useState(false);
+  const [serverGeocodeDone, setServerGeocodeDone] = useState(false);
 
   const [ponFilter, setPonFilter] = useState<string>('All');
   const [gpsOnlyFilter, setGpsOnlyFilter] = useState(false);
@@ -580,33 +663,36 @@ export const DeploymentFiberMap: React.FC<DeploymentFiberMapProps> = ({
 
   useEffect(() => {
     const missing = areaList.filter((a) => !coordsByArea[a]);
-    if (missing.length === 0) return;
+    if (missing.length === 0) {
+      setServerGeocodeDone(true);
+      return;
+    }
 
     let cancelled = false;
     setGeocoding(true);
-    fetch('/api/maps/geocode', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ queries: missing }),
-    })
-      .then(async (resp) => {
-        if (resp.status === 429) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-          return null;
-        }
-        return resp.json();
-      })
-      .then(
-        (
-          data: {
+
+    const runBatchedGeocode = async () => {
+      try {
+        for (let i = 0; i < missing.length; i += 25) {
+          if (cancelled) return;
+          const batch = missing.slice(i, i + 25);
+          const resp = await fetch('/api/maps/geocode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ queries: batch }),
+          });
+          if (resp.status === 429) {
+            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+            break;
+          }
+          const data = (await resp.json().catch(() => null)) as {
             quotaExceeded?: boolean;
             results?: Record<string, GeocodedAreaCoords | null>;
-          } | null
-        ) => {
-          if (cancelled || !data) return;
+          } | null;
+          if (cancelled || !data) continue;
           if (data.quotaExceeded) {
             window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-            return;
+            break;
           }
           if (data.results) {
             const updates: Record<string, GeocodedAreaCoords> = {};
@@ -620,12 +706,17 @@ export const DeploymentFiberMap: React.FC<DeploymentFiberMapProps> = ({
             }
           }
         }
-      )
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setGeocoding(false);
-      });
+      } catch {
+        // allow fallback coords
+      } finally {
+        if (!cancelled) {
+          setGeocoding(false);
+          setServerGeocodeDone(true);
+        }
+      }
+    };
 
+    void runBatchedGeocode();
     return () => {
       cancelled = true;
     };
@@ -644,10 +735,21 @@ export const DeploymentFiberMap: React.FC<DeploymentFiberMapProps> = ({
     [areaList, coordsByArea]
   );
 
+  const effectiveCoordsByArea = useMemo(() => {
+    const rec: Record<string, GeocodedAreaCoords> = { ...coordsByArea };
+    if (!serverGeocodeDone || geocoding) return rec;
+    for (const area of areaList) {
+      if (!rec[area]) {
+        rec[area] = deterministicAreaFallbackCoords(area);
+      }
+    }
+    return rec;
+  }, [coordsByArea, serverGeocodeDone, geocoding, areaList]);
+
   // Resolve all ONUs into MappedOnuNodes utilizing CustomerProfile.latitude / longitude first
   const { allMappedNodes, exactGpsCustomerCount } = useMemo(() => {
-    const areaCountTotals: Record<string, number> = {};
-    const areaAssignedIdx: Record<string, number> = {};
+    const bucketCountTotals: Record<string, number> = {};
+    const bucketAssignedIdx: Record<string, number> = {};
     let gpsTotal = 0;
 
     for (const onu of onus) {
@@ -662,7 +764,10 @@ export const DeploymentFiberMap: React.FC<DeploymentFiberMapProps> = ({
         gpsTotal += 1;
       } else {
         const area = normalizeAreaName(cust?.areaZone || onu.location);
-        areaCountTotals[area] = (areaCountTotals[area] || 0) + 1;
+        const coords = effectiveCoordsByArea[area];
+        if (!coords) continue;
+        const bk = `${coords.lat.toFixed(4)},${coords.lng.toFixed(4)}`;
+        bucketCountTotals[bk] = (bucketCountTotals[bk] || 0) + 1;
       }
     }
 
@@ -685,14 +790,16 @@ export const DeploymentFiberMap: React.FC<DeploymentFiberMapProps> = ({
         lat = cust.latitude;
         lng = cust.longitude;
         coordSource = 'customer-gps';
-      } else if (coordsByArea[area]) {
-        const idx = areaAssignedIdx[area] || 0;
-        areaAssignedIdx[area] = idx + 1;
+      } else if (effectiveCoordsByArea[area]) {
+        const base = effectiveCoordsByArea[area];
+        const bk = `${base.lat.toFixed(4)},${base.lng.toFixed(4)}`;
+        const idx = bucketAssignedIdx[bk] || 0;
+        bucketAssignedIdx[bk] = idx + 1;
         const offset = offsetCoordsForArea(
-          coordsByArea[area].lat,
-          coordsByArea[area].lng,
+          base.lat,
+          base.lng,
           idx,
-          areaCountTotals[area] || 1
+          bucketCountTotals[bk] || 1
         );
         lat = offset.lat;
         lng = offset.lng;
@@ -722,7 +829,7 @@ export const DeploymentFiberMap: React.FC<DeploymentFiberMapProps> = ({
     }
 
     return { allMappedNodes: mapped, exactGpsCustomerCount: gpsTotal };
-  }, [onus, customerIndex, coordsByArea, portById]);
+  }, [onus, customerIndex, effectiveCoordsByArea, portById]);
 
   const visibleNodes = useMemo(() => {
     return allMappedNodes.filter((n) => {
@@ -893,6 +1000,19 @@ export const DeploymentFiberMap: React.FC<DeploymentFiberMapProps> = ({
           >
             <AlertTriangle className="w-3.5 h-3.5" />
             <span>Faults / Weak Rx Only</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedNodeId(null);
+              setSelectedMarker(null);
+              setFitBoundsSeq((s) => s + 1);
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#110C2E] border border-[#322975] text-cyan-200 hover:text-white font-medium cursor-pointer"
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+            <span>Fit Map</span>
           </button>
 
           {selectedRouteKey && (

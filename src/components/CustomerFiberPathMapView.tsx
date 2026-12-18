@@ -103,6 +103,35 @@ type SelectedMapMarkerState =
 const DEFAULT_OFFICE_COORDS = { lat: 22.6859, lng: 90.6482 };
 const OFFICE_COORDS_STORAGE_KEY = 'olt_office_gps_origin_v1';
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
+const OUTER_BHOLA_UPAZILA_RX =
+  /\b(manpura|monpura|char\s*fasson|charfasson|lalmohan|tazumuddin|burhanuddin|borhanuddin|daulatkhan)\b/i;
+const GENERIC_CENTROID_PLACE_IDS = new Set([
+  'ChIJRZx50D0kqzARlTbdU-Ag2Oc',
+  'ChIJNdSLqHPVVDcRAQHc-jxpPTw',
+]);
+
+function isAcceptableBholaPlace(
+  rawArea: string,
+  lat: number,
+  lng: number,
+  formattedAddress?: string | null,
+  placeId?: string | null
+): boolean {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  const isSadarQuery = /^\s*bhola(\s+sadar(\s+upazila)?)?\s*$/i.test(rawArea.trim());
+  if (placeId && GENERIC_CENTROID_PLACE_IDS.has(placeId) && !isSadarQuery) return false;
+  const addr = (formattedAddress || '').trim();
+  if (
+    !isSadarQuery &&
+    /^\s*(bhola(\s+(district|sadar(\s+upazila)?))?,?\s*)?(barishal\s+division,?\s*)?bangladesh\s*$/i.test(
+      addr
+    )
+  ) {
+    return false;
+  }
+  const distKm = haversineMeters(DEFAULT_OFFICE_COORDS, { lat, lng }) / 1000;
+  return OUTER_BHOLA_UPAZILA_RX.test(rawArea) ? distKm <= 75 : distKm <= 22;
+}
 
 function loadSavedOfficeCoords(): { lat: number; lng: number } {
   try {
@@ -208,7 +237,7 @@ const OfficeMarker: React.FC<{
       onClick={() => onSelect(marker)}
     >
       <div className="flex flex-col items-center cursor-pointer select-none">
-        <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border-2 border-sky-300 bg-[#0B1B36] text-white text-[11px] font-bold shadow-lg shadow-sky-500/40">
+        <div className="gmp-marker-pill flex items-center gap-1.5 px-2.5 py-1 rounded-lg border-2 border-sky-300 bg-[#0B1B36] text-white text-[11px] font-bold shadow-lg shadow-sky-500/40">
           <Building2 className="w-3.5 h-3.5 text-sky-300" />
           <span>OLT OFFICE POP</span>
         </div>
@@ -245,7 +274,7 @@ const TjWaypointMarker: React.FC<{
     >
       <div className="flex flex-col items-center cursor-pointer select-none">
         <div
-          className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10.5px] font-semibold backdrop-blur-sm shadow-md ${boxStyle}`}
+          className={`gmp-marker-pill flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10.5px] font-semibold backdrop-blur-sm shadow-md ${boxStyle}`}
         >
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${
@@ -303,7 +332,7 @@ const CustomerHomeMarker: React.FC<{
     >
       <div className="flex flex-col items-center cursor-pointer select-none">
         <div
-          className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10px] font-semibold shadow-md ${badgeCls}`}
+          className={`gmp-marker-pill flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[10px] font-semibold shadow-md ${badgeCls}`}
         >
           <span
             className={`w-2 h-2 rounded-full shrink-0 ${
@@ -371,21 +400,30 @@ const SingleFiberPathCanvas: React.FC<{
       for (const area of pending.slice(0, 8)) {
         attemptedPlacesRef.current[area] = true;
         try {
+          const isOuter = OUTER_BHOLA_UPAZILA_RX.test(area);
           const queryText = /bhola|bangladesh/i.test(area) ? area : `${area}, Bhola, Bangladesh`;
           const { places } = await placesLib.Place.searchByText({
             textQuery: queryText,
-            fields: ['location', 'formattedAddress'],
-            locationBias: { center: officeCoords, radius: 35000 },
-            maxResultCount: 1,
+            fields: ['location', 'formattedAddress', 'id'],
+            locationBias: { center: officeCoords, radius: isOuter ? 55000 : 18000 },
+            maxResultCount: 4,
             region: 'bd',
+            language: 'en',
+            internalUsageAttributionIds: ATTRIBUTION_IDS,
           });
-          const place = places?.[0];
-          if (place?.location) {
-            updates[area] = {
-              lat: place.location.lat(),
-              lng: place.location.lng(),
-              formattedAddress: place.formattedAddress || queryText,
-            };
+          if (cancelled) return;
+          for (const place of places || []) {
+            if (!place?.location) continue;
+            const lat = place.location.lat();
+            const lng = place.location.lng();
+            if (isAcceptableBholaPlace(area, lat, lng, place.formattedAddress, place.id)) {
+              updates[area] = {
+                lat,
+                lng,
+                formattedAddress: place.formattedAddress || queryText,
+              };
+              break;
+            }
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err || '');
@@ -874,31 +912,31 @@ export const CustomerFiberPathMapView: React.FC<CustomerFiberPathMapViewProps> =
 
     let cancelled = false;
     setGeocoding(true);
-    fetch('/api/maps/geocode', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ queries: missing }),
-    })
-      .then(async (r) => {
-        if (r.status === 429) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-          return null;
-        }
-        return r.ok ? r.json() : null;
-      })
-      .then(
-        (
-          data: {
+
+    const runBatchedGeocode = async () => {
+      try {
+        for (let i = 0; i < missing.length; i += 25) {
+          if (cancelled) return;
+          const batch = missing.slice(i, i + 25);
+          const r = await fetch('/api/maps/geocode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ queries: batch }),
+          });
+          if (r.status === 429) {
+            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+            break;
+          }
+          const data = (r.ok ? await r.json().catch(() => null) : null) as {
             quotaExceeded?: boolean;
             results?: Record<string, GeocodedArea | null>;
-          } | null
-        ) => {
-          if (cancelled || !data) return;
+          } | null;
+          if (cancelled || !data) continue;
           if (data.quotaExceeded) {
             window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-            return;
+            break;
           }
-          if (!data.results) return;
+          if (!data.results) continue;
           const updates: Record<string, GeocodedArea> = {};
           for (const [k, v] of Object.entries(data.results)) {
             if (v && typeof v.lat === 'number' && typeof v.lng === 'number') {
@@ -909,11 +947,14 @@ export const CustomerFiberPathMapView: React.FC<CustomerFiberPathMapViewProps> =
             setCoordsByArea((prev) => ({ ...prev, ...updates }));
           }
         }
-      )
-      .catch(() => undefined)
-      .finally(() => {
+      } catch {
+        // ignore and keep deterministic radial fallback
+      } finally {
         if (!cancelled) setGeocoding(false);
-      });
+      }
+    };
+
+    void runBatchedGeocode();
     return () => {
       cancelled = true;
     };

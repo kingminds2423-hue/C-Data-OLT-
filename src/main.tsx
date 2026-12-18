@@ -18,6 +18,8 @@ import {
   WORKSPACE_STATUS_KEY,
   WORKSPACE_UPDATED_AT_KEY,
 } from './utils/storageIntegrityCheck.ts';
+import { auth } from './lib/firebase.ts';
+import { loadWorkspaceSnapshotClientFromFirestore } from './lib/firebaseSyncService.ts';
 import { ensurePwaBoot as bootPwaRuntime } from './utils/usePWAInstall.ts';
 import './index.css';
 
@@ -212,10 +214,6 @@ async function attemptSingleWorkspaceRestore(
 ): Promise<SingleRestoreAttemptResult> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), PREMOUNT_SYNC_TIMEOUT_MS);
-  const [{ auth }, { loadWorkspaceSnapshotClientFromFirestore }] = await Promise.all([
-    import('./lib/firebase.ts'),
-    import('./lib/firebaseSyncService.ts'),
-  ]);
 
   const tryFirestoreAndChunkedFallback = async (
     reason: string

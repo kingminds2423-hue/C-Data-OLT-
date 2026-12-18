@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   AlertTriangle,
   CheckCircle2,
+  Cpu,
   Home,
   LayoutGrid,
   Lock,
@@ -15,9 +16,11 @@ import {
   Pencil,
   Phone,
   Radio,
+  Search,
   ShieldCheck,
   Smartphone,
   Sun,
+  User,
   X,
 } from 'lucide-react';
 import {
@@ -1170,12 +1173,38 @@ export default function App() {
   const [storeModalOpen, setStoreModalOpen] = useState(false);
   const [rebootModalOpen, setRebootModalOpen] = useState(false);
   const [rebootingProgress, setRebootingProgress] = useState<number | null>(null);
+  const [headerQuickSearch, setHeaderQuickSearch] = useState('');
+  const [headerQuickSearchOpen, setHeaderQuickSearchOpen] = useState(false);
+  const headerQuickSearchRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const onOpenStore = () => setStoreModalOpen(true);
     window.addEventListener(OPEN_STORE_LISTING_EVENT, onOpenStore);
     return () => window.removeEventListener(OPEN_STORE_LISTING_EVENT, onOpenStore);
   }, []);
+
+  useEffect(() => {
+    if (!headerQuickSearchOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        headerQuickSearchRef.current &&
+        !headerQuickSearchRef.current.contains(event.target as Node)
+      ) {
+        setHeaderQuickSearchOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setHeaderQuickSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [headerQuickSearchOpen]);
 
   // PON custom thresholds & PON-by-PON bandwidth time series
   const [ponThresholds, setPonThresholds] = useState<PonThresholdConfig>(() => loadPonThresholds());
@@ -5749,6 +5778,164 @@ export default function App() {
     [fieldHubState.tasks]
   );
 
+  const headerSearchResults = useMemo(() => {
+    const rawQuery = headerQuickSearch.trim();
+    if (!rawQuery) {
+      return {
+        query: '',
+        customers: [] as Array<{
+          customer: CustomerProfile;
+          linkedOnu: OnuDevice | null;
+          matchTag: string;
+        }>,
+        onus: [] as Array<{
+          onu: OnuDevice;
+          linkedCustomer: CustomerProfile | null;
+          matchTag: string;
+        }>,
+        totalCustomers: 0,
+        totalOnus: 0,
+      };
+    }
+
+    const q = rawQuery.toLowerCase();
+    const qCompact = q.replace(/[:\-\s.]/g, '');
+    const qDigits = q.replace(/\D/g, '');
+    const normMac = (v?: string | null) => (v || '').toLowerCase().replace(/[:\-\s.]/g, '');
+
+    const matchText = (val?: string | null): boolean => {
+      if (!val) return false;
+      const lower = val.toLowerCase();
+      if (lower.includes(q)) return true;
+      if (qCompact.length >= 2 && lower.replace(/[:\-\s.]/g, '').includes(qCompact)) return true;
+      return false;
+    };
+
+    const matchPhone = (val?: string | null): boolean => {
+      if (!val) return false;
+      if (val.toLowerCase().includes(q)) return true;
+      if (qDigits.length >= 3 && val.replace(/\D/g, '').includes(qDigits)) return true;
+      return false;
+    };
+
+    const onuById = new Map<string, OnuDevice>();
+    const onuByMac = new Map<string, OnuDevice>();
+    for (const onu of onus) {
+      onuById.set(onu.id, onu);
+      const macKey = normMac(onu.mac);
+      if (macKey) onuByMac.set(macKey, onu);
+      if (onu.clientMacs) {
+        for (const cm of onu.clientMacs) {
+          const cmKey = normMac(cm);
+          if (cmKey && !onuByMac.has(cmKey)) onuByMac.set(cmKey, onu);
+        }
+      }
+    }
+
+    const customerByOnuId = new Map<string, CustomerProfile>();
+    const customerByMac = new Map<string, CustomerProfile>();
+    for (const c of customers) {
+      if (c.linkedOnuId && !customerByOnuId.has(c.linkedOnuId)) {
+        customerByOnuId.set(c.linkedOnuId, c);
+      }
+      const rMac = normMac(c.routerMac);
+      if (rMac && !customerByMac.has(rMac)) {
+        customerByMac.set(rMac, c);
+      }
+    }
+
+    const matchedCustomers: Array<{
+      customer: CustomerProfile;
+      linkedOnu: OnuDevice | null;
+      matchTag: string;
+    }> = [];
+
+    for (const c of customers) {
+      const linkedOnu =
+        (c.linkedOnuId ? onuById.get(c.linkedOnuId) : undefined) ||
+        (c.routerMac ? onuByMac.get(normMac(c.routerMac)) : undefined) ||
+        null;
+
+      let matchTag = '';
+      if (matchPhone(c.phone)) {
+        matchTag = 'Phone';
+      } else if (matchText(c.routerMac)) {
+        matchTag = 'Router MAC';
+      } else if (
+        matchText(c.sessionIp) ||
+        matchText(c.remoteRouter?.accessHost) ||
+        matchText(c.remoteRouter?.lanIp)
+      ) {
+        matchTag = 'IP';
+      } else if (
+        linkedOnu &&
+        (matchText(linkedOnu.mac) ||
+          (linkedOnu.clientMacs || []).some((m) => matchText(m)) ||
+          matchText(linkedOnu.ip) ||
+          matchText(linkedOnu.sn))
+      ) {
+        matchTag = 'ONU Link';
+      } else if (matchText(c.customerCode) || matchText(c.fullName)) {
+        matchTag = 'Customer';
+      }
+
+      if (matchTag) {
+        matchedCustomers.push({ customer: c, linkedOnu, matchTag });
+      }
+    }
+
+    const matchedOnus: Array<{
+      onu: OnuDevice;
+      linkedCustomer: CustomerProfile | null;
+      matchTag: string;
+    }> = [];
+
+    for (const o of onus) {
+      let linkedCustomer = customerByOnuId.get(o.id) || customerByMac.get(normMac(o.mac)) || null;
+      if (!linkedCustomer && o.clientMacs) {
+        for (const cm of o.clientMacs) {
+          const found = customerByMac.get(normMac(cm));
+          if (found) {
+            linkedCustomer = found;
+            break;
+          }
+        }
+      }
+
+      let matchTag = '';
+      if (matchText(o.mac)) {
+        matchTag = 'ONU MAC';
+      } else if ((o.clientMacs || []).some((m) => matchText(m))) {
+        matchTag = 'Router MAC';
+      } else if (matchText(o.ip)) {
+        matchTag = 'IP';
+      } else if (
+        linkedCustomer &&
+        (matchPhone(linkedCustomer.phone) ||
+          matchText(linkedCustomer.sessionIp) ||
+          matchText(linkedCustomer.routerMac))
+      ) {
+        matchTag = matchPhone(linkedCustomer.phone) ? 'Phone' : 'Client';
+      } else if (matchText(o.sn)) {
+        matchTag = 'SN';
+      } else if (matchText(o.name) || matchText(o.ponPortId)) {
+        matchTag = 'ONU';
+      }
+
+      if (matchTag) {
+        matchedOnus.push({ onu: o, linkedCustomer, matchTag });
+      }
+    }
+
+    return {
+      query: rawQuery,
+      customers: matchedCustomers.slice(0, 6),
+      onus: matchedOnus.slice(0, 6),
+      totalCustomers: matchedCustomers.length,
+      totalOnus: matchedOnus.length,
+    };
+  }, [headerQuickSearch, customers, onus]);
+
   if (storeLandingActive) {
     return (
       <Suspense fallback={null}>
@@ -5799,7 +5986,7 @@ export default function App() {
         {/* Persistent Company Branding Top Bar (Visible Across All Screens; Editable Only by Admin) */}
         <div
           aria-label="Company information banner"
-          className="bg-[#060A14] border-b border-slate-800/80 px-3 sm:px-6 py-2"
+          className="relative z-40 bg-[#060A14] border-b border-slate-800/80 px-3 sm:px-6 py-2"
         >
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-3 min-w-0">
@@ -5816,7 +6003,7 @@ export default function App() {
                 }}
                 className="w-9 h-9 rounded-xl object-cover border border-cyan-500/45 bg-[#080D1A] shrink-0"
               />
-              <div className="min-w-0">
+              <div className="min-w-0 group/director relative">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                   <span className="font-display text-xs sm:text-sm font-bold text-white tracking-tight truncate">
                     {companySettings.companyName}
@@ -5824,8 +6011,17 @@ export default function App() {
                   <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
                     ·
                   </span>
-                  <span className="text-[11.5px] font-semibold text-cyan-300 truncate">
-                    পরিচালক: {companySettings.directorName}
+                  <span
+                    tabIndex={0}
+                    aria-describedby="director-contact-status-tooltip"
+                    aria-label={`পরিচালক: ${companySettings.directorName}`}
+                    className="director-green-glow-pulse inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/50 ring-1 ring-emerald-400/25 text-[11.5px] font-semibold text-emerald-300 truncate cursor-help transition-all duration-300 hover:bg-emerald-500/18 hover:border-emerald-300/80 hover:ring-emerald-400/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                  >
+                    <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+                    </span>
+                    <span className="truncate">পরিচালক: {companySettings.directorName}</span>
                   </span>
                   {isReadOnlyProfile && (
                     <>
@@ -5839,10 +6035,14 @@ export default function App() {
                     </>
                   )}
                 </div>
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-400 mt-0.5">
+                <div
+                  tabIndex={0}
+                  aria-describedby="director-contact-status-tooltip"
+                  className="director-green-glow-pulse inline-flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-300 mt-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/[0.07] border border-emerald-500/35 ring-1 ring-emerald-400/20 max-w-full cursor-help transition-all duration-300 hover:border-emerald-400/70 hover:ring-emerald-400/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                >
                   {companySettings.address && (
                     <span className="inline-flex items-center gap-1 truncate max-w-[260px]">
-                      <MapPin className="w-3 h-3 text-sky-400 shrink-0" />
+                      <MapPin className="w-3 h-3 text-emerald-400 shrink-0" />
                       <span className="truncate">{companySettings.address}</span>
                     </span>
                   )}
@@ -5854,7 +6054,7 @@ export default function App() {
                   {companySettings.mobile && (
                     <a
                       href={`tel:${companySettings.mobile}`}
-                      className="inline-flex items-center gap-1 hover:text-cyan-300 font-mono tabular-nums whitespace-nowrap transition-colors"
+                      className="inline-flex items-center gap-1 hover:text-emerald-300 font-mono tabular-nums whitespace-nowrap transition-colors"
                     >
                       <Phone className="w-3 h-3 text-emerald-400 shrink-0" />
                       <span>{companySettings.mobile}</span>
@@ -5868,17 +6068,567 @@ export default function App() {
                   {companySettings.gmail && (
                     <a
                       href={`mailto:${companySettings.gmail}`}
-                      className="inline-flex items-center gap-1 hover:text-cyan-300 truncate transition-colors"
+                      className="inline-flex items-center gap-1 hover:text-emerald-300 truncate transition-colors"
                     >
-                      <Mail className="w-3 h-3 text-violet-400 shrink-0" />
+                      <Mail className="w-3 h-3 text-emerald-400 shrink-0" />
                       <span className="truncate">{companySettings.gmail}</span>
                     </a>
                   )}
                 </div>
+
+                {/* Hover & Focus Expanded Telemetry Summary Tooltip for Director & Contact Badge */}
+                {(() => {
+                  const onlineOnuList = onus.filter((o) => o.status === 'Online');
+                  const onlineOnuCount = onlineOnuList.length;
+                  const losOrOfflineCount = onus.filter(
+                    (o) => o.status === 'LOS' || o.status === 'Offline' || o.status === 'Dying Gasp'
+                  ).length;
+                  const weakRxCount = onus.filter(
+                    (o) => o.status === 'Online' && o.rxPowerDbm !== null && o.rxPowerDbm <= -23
+                  ).length;
+                  const rxSamples = onlineOnuList
+                    .map((o) => o.rxPowerDbm)
+                    .filter((v): v is number => v !== null && Number.isFinite(v));
+                  const avgRxDbm =
+                    rxSamples.length > 0
+                      ? (rxSamples.reduce((s, v) => s + v, 0) / rxSamples.length).toFixed(1)
+                      : null;
+                  const ponPortsList = ports.filter((p) => p.group === 'PON');
+                  const ponUpCount = ponPortsList.filter((p) => p.status === 'Up').length;
+                  const ponDownMbps = ponPortsList.reduce((s, p) => s + (Number(p.rxMbps) || 0), 0);
+                  const ponUpMbps = ponPortsList.reduce((s, p) => s + (Number(p.txMbps) || 0), 0);
+                  const totalDownMbps =
+                    ponDownMbps > 0
+                      ? ponDownMbps
+                      : onus.reduce((s, o) => s + (Number(o.rxMbps) || 0), 0);
+                  const totalUpMbps =
+                    ponUpMbps > 0
+                      ? ponUpMbps
+                      : onus.reduce((s, o) => s + (Number(o.txMbps) || 0), 0);
+                  const activeTrafficCount = onus.filter((o) => o.trafficActive).length;
+                  const dueOrSuspendedCount = customers.filter(
+                    (c) => c.billingStatus === 'Due' || c.billingStatus === 'Suspended'
+                  ).length;
+                  const unackedAlarmsCount = alarms.filter((a) => !a.acknowledged).length;
+
+                  const oltStatusText = autoSyncing
+                    ? 'Syncing...'
+                    : autoSyncConfig.lastOltStatus === 'ok'
+                    ? 'Connected'
+                    : autoSyncConfig.lastOltStatus === 'blocked'
+                    ? 'Blocked'
+                    : autoSyncConfig.lastOltStatus === 'auth-error'
+                    ? 'Auth Error'
+                    : livePolling
+                    ? 'Live Poll'
+                    : 'Standby';
+                  const oltHealthy =
+                    autoSyncConfig.lastOltStatus === 'ok' ||
+                    (autoSyncConfig.lastOltStatus !== 'blocked' &&
+                      autoSyncConfig.lastOltStatus !== 'auth-error' &&
+                      livePolling);
+                  const billingStatusText = autoSyncing
+                    ? 'Syncing...'
+                    : autoSyncConfig.lastBillingStatus === 'ok'
+                    ? 'Synced'
+                    : autoSyncConfig.lastBillingStatus === '2fa'
+                    ? '2FA Needed'
+                    : autoSyncConfig.lastBillingStatus === 'auth-error'
+                    ? 'Auth Error'
+                    : autoSyncConfig.enabled
+                    ? `Auto ${autoSyncConfig.intervalSec}s`
+                    : 'Standby';
+                  const billingHealthy =
+                    autoSyncConfig.lastBillingStatus === 'ok' ||
+                    (autoSyncConfig.lastBillingStatus !== '2fa' &&
+                      autoSyncConfig.lastBillingStatus !== 'auth-error' &&
+                      autoSyncConfig.enabled);
+                  const lastSyncLabel = autoSyncConfig.lastSyncedAt
+                    ? new Date(autoSyncConfig.lastSyncedAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                      })
+                    : livePolling
+                    ? 'Live'
+                    : 'Manual';
+                  const isLiveOnline =
+                    autoSyncing || livePolling || autoSyncConfig.lastOltStatus === 'ok';
+
+                  return (
+                    <div
+                      id="director-contact-status-tooltip"
+                      role="tooltip"
+                      className="pointer-events-none opacity-0 translate-y-1 group-hover/director:opacity-100 group-hover/director:translate-y-0 group-focus-within/director:opacity-100 group-focus-within/director:translate-y-0 transition-all duration-200 absolute left-0 top-full mt-2 z-50 w-80 sm:w-[410px] max-w-[calc(100vw-2rem)] rounded-xl bg-[#0D1426] border border-emerald-400/50 ring-1 ring-emerald-400/20 shadow-[0_18px_40px_-12px_rgba(16,185,129,0.5)] p-3.5 text-left"
+                    >
+                      <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800">
+                        <div className="min-w-0">
+                          <div className="text-[11.5px] font-bold text-white truncate">
+                            {companySettings.companyName}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-400 truncate">
+                            {systemInfo.model} · {systemInfo.hostname} ({systemInfo.mgmtIp})
+                          </div>
+                        </div>
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10px] font-mono font-semibold shrink-0 ${
+                            autoSyncing
+                              ? 'bg-cyan-500/10 border-cyan-400/40 text-cyan-300'
+                              : isLiveOnline
+                              ? 'bg-emerald-500/10 border-emerald-400/40 text-emerald-300'
+                              : 'bg-amber-500/10 border-amber-400/40 text-amber-300'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                              autoSyncing
+                                ? 'bg-cyan-400'
+                                : isLiveOnline
+                                ? 'bg-emerald-400'
+                                : 'bg-amber-400'
+                            }`}
+                          />
+                          <span>
+                            {autoSyncing
+                              ? 'SYNCING'
+                              : isLiveOnline
+                              ? 'LIVE ONLINE'
+                              : 'STANDBY'}
+                          </span>
+                        </span>
+                      </div>
+
+                      <div className="space-y-1 text-[11px] text-slate-300">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400">পরিচালক:</span>
+                          <span className="font-semibold text-emerald-300 truncate">
+                            {companySettings.directorName}
+                          </span>
+                        </div>
+                        {companySettings.address && (
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-slate-400 shrink-0">ঠিকানা:</span>
+                            <span className="text-right text-slate-200">
+                              {companySettings.address}
+                            </span>
+                          </div>
+                        )}
+                        {companySettings.mobile && (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-400">মোবাইল:</span>
+                            <span className="font-mono tabular-nums text-emerald-200">
+                              {companySettings.mobile}
+                            </span>
+                          </div>
+                        )}
+                        {companySettings.gmail && (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-400">ইমেইল:</span>
+                            <span className="text-sky-300 truncate">{companySettings.gmail}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-2.5 pt-2 border-t border-slate-800/90 space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300/90">
+                            Expanded Live Telemetry Summary
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                            {(() => {
+                              const sec = Math.max(0, Math.floor(systemInfo.uptimeSeconds || 0));
+                              const d = Math.floor(sec / 86400);
+                              const h = Math.floor((sec % 86400) / 3600);
+                              const m = Math.floor((sec % 3600) / 60);
+                              return sec > 0 ? `Up ${d}d ${h}h ${m}m` : 'Live Uptime';
+                            })()}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
+                          <div className="rounded-lg bg-[#080D1A] border border-slate-800/90 px-2 py-1.5">
+                            <div className="text-slate-400 text-[9.5px]">OLT Link &amp; Chassis</div>
+                            <div
+                              className={`font-semibold truncate ${
+                                autoSyncing
+                                  ? 'text-cyan-300'
+                                  : oltHealthy
+                                  ? 'text-emerald-300'
+                                  : 'text-amber-300'
+                              }`}
+                            >
+                              {oltStatusText} · {systemInfo.temperatureC}°C
+                            </div>
+                            <div className="text-[9.5px] font-mono text-slate-400 tabular-nums truncate">
+                              CPU {systemInfo.cpuPercent}% · RAM {systemInfo.memoryPercent}%
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-[#080D1A] border border-slate-800/90 px-2 py-1.5">
+                            <div className="text-slate-400 text-[9.5px]">PON Traffic &amp; Ports</div>
+                            <div className="font-mono tabular-nums font-semibold text-cyan-300 truncate">
+                              ↓{totalDownMbps.toFixed(0)} / ↑{totalUpMbps.toFixed(0)} Mbps
+                            </div>
+                            <div className="text-[9.5px] font-mono text-slate-400 tabular-nums truncate">
+                              PON Up {ponUpCount}/{ponPortsList.length} · {activeTrafficCount} Active
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-[#080D1A] border border-slate-800/90 px-2 py-1.5">
+                            <div className="text-slate-400 text-[9.5px]">Optical Signal Health</div>
+                            <div className="font-mono tabular-nums font-semibold text-slate-200 truncate">
+                              <span className="text-emerald-300">{onlineOnuCount} On</span> ·{' '}
+                              <span className={weakRxCount > 0 ? 'text-amber-300' : 'text-slate-300'}>
+                                {weakRxCount} Weak
+                              </span>{' '}
+                              ·{' '}
+                              <span className={losOrOfflineCount > 0 ? 'text-rose-300' : 'text-slate-400'}>
+                                {losOrOfflineCount} Off
+                              </span>
+                            </div>
+                            <div className="text-[9.5px] font-mono text-slate-400 tabular-nums truncate">
+                              {avgRxDbm !== null ? `Avg Rx: ${avgRxDbm} dBm` : 'Rx: No Signal'} ·{' '}
+                              {discoveredOnus.length} Unauth
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg bg-[#080D1A] border border-slate-800/90 px-2 py-1.5">
+                            <div className="text-slate-400 text-[9.5px]">Billing, Field &amp; Cloud</div>
+                            <div
+                              className={`font-semibold truncate ${
+                                autoSyncing
+                                  ? 'text-cyan-300'
+                                  : billingHealthy
+                                  ? 'text-emerald-300'
+                                  : 'text-slate-300'
+                              }`}
+                            >
+                              {billingStatusText} · {customers.length} Cust
+                            </div>
+                            <div className="text-[9.5px] font-mono text-slate-400 tabular-nums truncate">
+                              {dueOrSuspendedCount} Due · {pendingFieldTaskCount} Jobs ·{' '}
+                              {unackedAlarmsCount} Alm
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[9.5px] font-mono text-slate-400 px-0.5 pt-0.5">
+                          <span>
+                            Storage:{' '}
+                            <strong className={firebaseUserEmail ? 'text-emerald-300' : 'text-sky-300'}>
+                              {firebaseUserEmail ? 'Cloud Synced' : 'Local Workspace'}
+                            </strong>
+                          </span>
+                          <span className="tabular-nums">
+                            Last Sync: {lastSyncLabel}
+                            {bandwidthAlertSummary.count > 0
+                              ? ` · ${bandwidthAlertSummary.count} BW Alert`
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+
+                      <p className="mt-2 pt-1.5 border-t border-slate-800/80 text-[10px] text-slate-400">
+                        কল করতে মোবাইল নম্বরে বা ইমেইল করতে ঠিকানায় ক্লিক করুন।
+                      </p>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            {/* Live Inline Search for Customers & ONUs (MAC, IP, Phone) */}
+            <div
+              ref={headerQuickSearchRef}
+              className="relative w-full lg:w-auto lg:flex-1 lg:max-w-md min-w-[220px] order-3 lg:order-2"
+            >
+              <div className="flex items-center gap-2 min-h-[36px] px-2.5 py-1 rounded-xl bg-[#0B1221] border border-slate-700/85 focus-within:border-cyan-400/80 focus-within:ring-2 focus-within:ring-cyan-400/20 transition-all">
+                <Search className="w-3.5 h-3.5 text-cyan-400 shrink-0" aria-hidden="true" />
+                <input
+                  type="text"
+                  value={headerQuickSearch}
+                  onChange={(e) => {
+                    setHeaderQuickSearch(e.target.value);
+                    setHeaderQuickSearchOpen(true);
+                  }}
+                  onFocus={() => {
+                    if (headerQuickSearch.trim()) setHeaderQuickSearchOpen(true);
+                  }}
+                  placeholder={
+                    lang === 'bn'
+                      ? 'MAC, IP বা ফোন নম্বর দিয়ে খুঁজুন...'
+                      : 'Search customers & ONUs by MAC, IP, phone...'
+                  }
+                  aria-label="Search customers and ONUs by MAC, IP, or phone number"
+                  className="w-full bg-transparent text-xs text-white placeholder:text-slate-400 focus:outline-none font-mono"
+                />
+                {headerQuickSearch.trim() && (
+                  <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 shrink-0">
+                    {headerSearchResults.totalCustomers + headerSearchResults.totalOnus}
+                  </span>
+                )}
+                {headerQuickSearch && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHeaderQuickSearch('');
+                      setHeaderQuickSearchOpen(false);
+                    }}
+                    aria-label="Clear quick search"
+                    className="p-0.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer transition-colors shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {headerQuickSearchOpen && headerSearchResults.query.length > 0 && (
+                <div
+                  role="listbox"
+                  aria-label="Live customer and ONU search results"
+                  className="absolute left-0 right-0 top-full mt-1.5 z-50 rounded-xl bg-[#0D1426] border border-cyan-500/45 shadow-[0_18px_42px_-12px_rgba(0,0,0,0.8)] max-h-[72vh] overflow-y-auto divide-y divide-slate-800/80"
+                >
+                  {headerSearchResults.customers.length === 0 &&
+                  headerSearchResults.onus.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-slate-400">
+                      &ldquo;{headerSearchResults.query}&rdquo; এর সাথে মিলিয়ে কোনো কাস্টমার বা ONU পাওয়া যায়নি।
+                    </div>
+                  ) : (
+                    <>
+                      {headerSearchResults.customers.length > 0 && (
+                        <div className="p-2">
+                          <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                            <span className="inline-flex items-center gap-1.5">
+                              <User className="w-3 h-3" />
+                              Customers ({headerSearchResults.totalCustomers})
+                            </span>
+                            {canProfileAccessTab(activeProfile, 'customers') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setHeaderQuickSearchOpen(false);
+                                  handleSelectTab('customers');
+                                }}
+                                className="text-[10px] font-medium text-sky-300 hover:text-white cursor-pointer"
+                              >
+                                Open Portal →
+                              </button>
+                            )}
+                          </div>
+                          <div className="space-y-1 mt-1">
+                            {headerSearchResults.customers.map(
+                              ({ customer, linkedOnu, matchTag }) => {
+                                const displayIp =
+                                  customer.sessionIp ||
+                                  customer.remoteRouter?.accessHost ||
+                                  linkedOnu?.ip ||
+                                  '—';
+                                const displayMac =
+                                  customer.routerMac || linkedOnu?.mac || '—';
+                                return (
+                                  <div
+                                    key={customer.id}
+                                    role="option"
+                                    aria-selected={false}
+                                    onClick={() => {
+                                      setHeaderQuickSearchOpen(false);
+                                      if (linkedOnu) {
+                                        setInspectedLineOnu(linkedOnu);
+                                      } else if (canProfileAccessTab(activeProfile, 'customers')) {
+                                        handleSelectTab('customers');
+                                      }
+                                    }}
+                                    className="flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 bg-[#080D1A]/70 hover:bg-slate-800/80 border border-slate-800/80 hover:border-cyan-500/40 cursor-pointer transition-colors"
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="text-xs font-semibold text-white truncate">
+                                          {customer.fullName}
+                                        </span>
+                                        <span className="text-[10px] font-mono text-slate-400">
+                                          {customer.customerCode}
+                                        </span>
+                                        <span
+                                          className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded ${
+                                            customer.billingStatus === 'Active'
+                                              ? 'bg-emerald-500/15 text-emerald-300'
+                                              : customer.billingStatus === 'Due'
+                                              ? 'bg-amber-500/15 text-amber-300'
+                                              : 'bg-rose-500/15 text-rose-300'
+                                          }`}
+                                        >
+                                          {customer.billingStatus}
+                                        </span>
+                                        <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/25">
+                                          {matchTag}
+                                        </span>
+                                      </div>
+                                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 mt-1 text-[10.5px] font-mono text-slate-300 tabular-nums">
+                                        {customer.phone && (
+                                          <a
+                                            href={`tel:${customer.phone}`}
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="inline-flex items-center gap-1 text-emerald-300 hover:underline"
+                                          >
+                                            <Phone className="w-2.5 h-2.5" />
+                                            {customer.phone}
+                                          </a>
+                                        )}
+                                        <span className="text-sky-300">IP: {displayIp}</span>
+                                        <span className="text-slate-300">MAC: {displayMac}</span>
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {linkedOnu && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setHeaderQuickSearchOpen(false);
+                                            setInspectedLineOnu(linkedOnu);
+                                          }}
+                                          className="px-2 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-semibold text-cyan-200 cursor-pointer"
+                                        >
+                                          Inspect
+                                        </button>
+                                      )}
+                                      {canProfileAccessTab(activeProfile, 'customers') && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setHeaderQuickSearchOpen(false);
+                                            handleSelectTab('customers');
+                                          }}
+                                          className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200 cursor-pointer"
+                                        >
+                                          Profile
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              }
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {headerSearchResults.onus.length > 0 && (
+                        <div className="p-2">
+                          <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                            <span className="inline-flex items-center gap-1.5">
+                              <Cpu className="w-3 h-3" />
+                              ONUs ({headerSearchResults.totalOnus})
+                            </span>
+                            {canProfileAccessTab(activeProfile, 'onu') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setHeaderQuickSearchOpen(false);
+                                  handleSelectTab('onu');
+                                }}
+                                className="text-[10px] font-medium text-sky-300 hover:text-white cursor-pointer"
+                              >
+                                Open ONUs →
+                              </button>
+                            )}
+                          </div>
+                          <div className="space-y-1 mt-1">
+                            {headerSearchResults.onus.map(({ onu, linkedCustomer, matchTag }) => (
+                              <div
+                                key={onu.id}
+                                role="option"
+                                aria-selected={false}
+                                onClick={() => {
+                                  setHeaderQuickSearchOpen(false);
+                                  setInspectedLineOnu(onu);
+                                }}
+                                className="flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 bg-[#080D1A]/70 hover:bg-slate-800/80 border border-slate-800/80 hover:border-emerald-500/40 cursor-pointer transition-colors"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-white truncate">
+                                      {onu.name}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-cyan-300">
+                                      {onu.ponPortId}
+                                    </span>
+                                    <span
+                                      className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded ${
+                                        onu.status === 'Online'
+                                          ? 'bg-emerald-500/15 text-emerald-300'
+                                          : onu.status === 'LOS'
+                                          ? 'bg-rose-500/15 text-rose-300'
+                                          : 'bg-amber-500/15 text-amber-300'
+                                      }`}
+                                    >
+                                      {onu.status}
+                                    </span>
+                                    {onu.rxPowerDbm !== null && (
+                                      <span
+                                        className={`text-[10px] font-mono tabular-nums font-semibold ${
+                                          onu.rxPowerDbm <= -23
+                                            ? 'text-amber-300'
+                                            : 'text-emerald-300'
+                                        }`}
+                                      >
+                                        {onu.rxPowerDbm.toFixed(2)} dBm
+                                      </span>
+                                    )}
+                                    <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+                                      {matchTag}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 mt-1 text-[10.5px] font-mono text-slate-300 tabular-nums">
+                                    <span>MAC: {onu.mac}</span>
+                                    <span className="text-sky-300">IP: {onu.ip || '—'}</span>
+                                    {linkedCustomer?.phone && (
+                                      <span className="text-emerald-300">
+                                        Tel: {linkedCustomer.phone}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setHeaderQuickSearchOpen(false);
+                                      setInspectedLineOnu(onu);
+                                    }}
+                                    className="px-2 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[10px] font-semibold text-emerald-200 cursor-pointer"
+                                  >
+                                    Inspect
+                                  </button>
+                                  {canProfileAccessTab(activeProfile, 'onu') && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setHeaderQuickSearchOpen(false);
+                                        setPendingInspectOnuId(onu.id);
+                                        handleSelectTab('onu');
+                                      }}
+                                      className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200 cursor-pointer"
+                                    >
+                                      ONU
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 order-2 lg:order-3">
               <button
                 type="button"
                 onClick={() => setStoreModalOpen(true)}

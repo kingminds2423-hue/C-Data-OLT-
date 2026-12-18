@@ -84,6 +84,27 @@ html[data-theme="light"] {
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes directorGreenGlowPulse {
+  0%,
+  100% {
+    border-color: rgba(16, 185, 129, 0.38);
+    box-shadow:
+      0 0 0 0 rgba(16, 185, 129, 0.35),
+      0 0 12px -3px rgba(16, 185, 129, 0.22);
+  }
+  50% {
+    border-color: rgba(52, 211, 153, 0.88);
+    box-shadow:
+      0 0 0 3px rgba(16, 185, 129, 0.16),
+      0 0 22px 2px rgba(16, 185, 129, 0.45);
+  }
+}
+
+.director-green-glow-pulse {
+  animation: directorGreenGlowPulse 2.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  will-change: box-shadow, border-color;
+}
+
 /* =====================================================================
    Modern Obsidian Slate Dark Surfaces (unifies existing sub-modules)
    ===================================================================== */
@@ -439,3 +460,37 @@ html[data-theme="light"] .preserve-dark-surface .text-rose-200,
 html[data-theme="light"] .preserve-dark-surface .text-rose-300 {
   color: #fda4af !important;
 }
+
+/* Preserve text contrast inside dark Google Maps AdvancedMarker pills in Light Mode */
+html[data-theme="light"] .gmp-marker-pill,
+html[data-theme="light"] .gmp-marker-pill .text-white {
+  color: #ffffff !important;
+}
+html[data-theme="light"] .gmp-marker-pill .text-rose-100,
+html[data-theme="light"] .gmp-marker-pill.text-rose-100 {
+  color: #ffe4e6 !important;
+}
+html[data-theme="light"] .gmp-marker-pill .text-rose-300 {
+  color: #fda4af !important;
+}
+html[data-theme="light"] .gmp-marker-pill .text-amber-100,
+html[data-theme="light"] .gmp-marker-pill.text-amber-100 {
+  color: #fef3c7 !important;
+}
+html[data-theme="light"] .gmp-marker-pill .text-emerald-100,
+html[data-theme="light"] .gmp-marker-pill.text-emerald-100 {
+  color: #d1fae5 !important;
+}
+html[data-theme="light"] .gmp-marker-pill .text-violet-100,
+html[data-theme="light"] .gmp-marker-pill.text-violet-100 {
+  color: #ede9fe !important;
+}
+html[data-theme="light"] .gmp-marker-pill .text-cyan-50,
+html[data-theme="light"] .gmp-marker-pill.text-cyan-50,
+html[data-theme="light"] .gmp-marker-pill .text-cyan-200 {
+  color: #a5f3fc !important;
+}
+html[data-theme="light"] .gmp-marker-pill .text-cyan-300 {
+  color: #67e8f9 !important;
+}
+

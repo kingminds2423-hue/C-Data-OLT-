@@ -33,11 +33,11 @@ interface SwGlobalScope {
 
 const sw = globalThis as unknown as SwGlobalScope;
 
-const SHELL_CACHE = 'olt-sync-shell-v5';
-const ASSET_CACHE = 'olt-sync-assets-v5';
+const SHELL_CACHE = 'olt-sync-shell-v6';
+const ASSET_CACHE = 'olt-sync-assets-v6';
 const FONT_CACHE = 'olt-sync-fonts-v1';
 const RECOVER_CONNECTION_TAG = 'recover-connection';
-const FALLBACK_SW_VERSION = '2026.12.15-v16';
+const FALLBACK_SW_VERSION = '2026.12.18-v17';
 const NAV_NETWORK_TIMEOUT_MS = 1200;
 const ASSET_NETWORK_TIMEOUT_MS = 1500;
 const updateChannelPorts = new Set<MessagePort>();
@@ -1152,8 +1152,12 @@ async function handleCacheFirstAsset(
   const netRes = await revalidate;
   if (netRes) return netRes;
 
-  // Fallback to pathname-keyed asset if dev container is waking up or Vite query changed
-  if (parsed.origin === sw.location.origin && parsed.search) {
+  // Fallback to pathname-keyed asset only for non-Vite-deps assets when offline/waking
+  if (
+    parsed.origin === sw.location.origin &&
+    parsed.search &&
+    !parsed.pathname.includes('/.vite/')
+  ) {
     const cachedPath = await cache.match(parsed.pathname);
     if (cachedPath) return cachedPath;
   }
@@ -1188,7 +1192,11 @@ async function handleNetworkFirstAsset(
 
   const cachedExact = await cache.match(req);
   if (cachedExact) return cachedExact;
-  if (parsed.origin === sw.location.origin && parsed.search) {
+  if (
+    parsed.origin === sw.location.origin &&
+    parsed.search &&
+    !parsed.pathname.includes('/.vite/')
+  ) {
     const cachedPath = await cache.match(parsed.pathname);
     if (cachedPath) return cachedPath;
   }
@@ -1255,16 +1263,21 @@ sw.addEventListener('fetch', (event: any) => {
   if (url.origin === sw.location.origin) {
     const pathname = url.pathname.toLowerCase();
 
-    // Serve cached Vite dev modules & pre-bundled assets 0ms Stale-While-Revalidate so sleeping containers NEVER stall boot
+    // Production content-hashed bundles are safe cache-first
+    if (pathname.startsWith('/assets/')) {
+      event.respondWith(handleCacheFirstAsset(event, ASSET_CACHE));
+      return;
+    }
+
+    // Vite dev modules & pre-bundled deps must use network-first so ?v= hashes (especially React) never mismatch
     if (
       pathname.startsWith('/node_modules/') ||
       pathname.startsWith('/.vite/') ||
-      pathname.startsWith('/assets/') ||
       pathname.startsWith('/src/') ||
       pathname.startsWith('/@') ||
       /\.(ts|tsx|jsx)$/.test(pathname)
     ) {
-      event.respondWith(handleCacheFirstAsset(event, ASSET_CACHE));
+      event.respondWith(handleNetworkFirstAsset(event, ASSET_CACHE));
       return;
     }
 

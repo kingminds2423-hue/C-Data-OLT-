@@ -35,6 +35,7 @@ import {
   X,
 } from 'lucide-react';
 import { CustomerProfile, FieldWorkOrder, OnuDevice } from '../types/olt';
+import { buildCustomerOnuIndex } from '../utils/customerOnuMatcher';
 import { analyzeLineOpticalPath } from '../utils/opticalPath';
 import {
   buildDetailedFaultReport,
@@ -122,6 +123,66 @@ interface OnuGeographicOverlayProps {
 
 const BHOLA_CENTER = { lat: 22.6859, lng: 90.6482 };
 const ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
+const OUTER_BHOLA_UPAZILA_RX =
+  /\b(manpura|monpura|char\s*fasson|charfasson|lalmohan|tazumuddin|burhanuddin|borhanuddin|daulatkhan)\b/i;
+const GENERIC_CENTROID_PLACE_IDS = new Set([
+  'ChIJRZx50D0kqzARlTbdU-Ag2Oc',
+  'ChIJNdSLqHPVVDcRAQHc-jxpPTw',
+]);
+
+function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isAcceptableBholaPlace(
+  rawArea: string,
+  lat: number,
+  lng: number,
+  formattedAddress?: string | null,
+  placeId?: string | null
+): boolean {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  const isSadarQuery = /^\s*bhola(\s+sadar(\s+upazila)?)?\s*$/i.test(rawArea.trim());
+  if (placeId && GENERIC_CENTROID_PLACE_IDS.has(placeId) && !isSadarQuery) return false;
+  const addr = (formattedAddress || '').trim();
+  if (
+    !isSadarQuery &&
+    /^\s*(bhola(\s+(district|sadar(\s+upazila)?))?,?\s*)?(barishal\s+division,?\s*)?bangladesh\s*$/i.test(
+      addr
+    )
+  ) {
+    return false;
+  }
+  const isOuter = OUTER_BHOLA_UPAZILA_RX.test(rawArea);
+  const dist = haversineKm(lat, lng, BHOLA_CENTER.lat, BHOLA_CENTER.lng);
+  return isOuter ? dist <= 75 : dist <= 22;
+}
+
+function deterministicAreaFallbackCoords(area: string): GeocodedArea {
+  let hash = 2166136261;
+  for (let i = 0; i < area.length; i++) {
+    hash ^= area.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const uHash = hash >>> 0;
+  const angle = ((uHash % 360) * Math.PI) / 180;
+  const radiusDeg = 0.003 + ((uHash >>> 9) % 85) * 0.00011;
+  return {
+    lat: Number((BHOLA_CENTER.lat + radiusDeg * Math.sin(angle)).toFixed(6)),
+    lng: Number((BHOLA_CENTER.lng + radiusDeg * Math.cos(angle)).toFixed(6)),
+    placeId: '',
+    formattedAddress: `${area}, Bhola Sadar, Bangladesh`,
+  };
+}
 
 function isQuotaError(err: unknown): boolean {
   const msg =
@@ -133,19 +194,20 @@ function isQuotaError(err: unknown): boolean {
   return /429|RESOURCE_EXHAUSTED|OVER_QUERY_LIMIT|quota/i.test(msg);
 }
 
-// Deterministic golden-angle offset for customers sharing an area center so individual pins never stack directly on top of each other
+// Deterministic golden-angle offset for pins sharing a coordinate bucket so pins never stack invisibly
 function offsetCoordsForIndex(
   baseLat: number,
   baseLng: number,
-  indexInArea: number,
-  totalInArea: number
+  indexInBucket: number,
+  totalInBucket: number,
+  stepDeg = 0.00032
 ): { lat: number; lng: number } {
-  if (totalInArea <= 1 || indexInArea === 0) {
+  if (totalInBucket <= 1 || indexInBucket === 0) {
     return { lat: baseLat, lng: baseLng };
   }
   const goldenAngle = 2.399963229728653;
-  const theta = indexInArea * goldenAngle;
-  const radiusDeg = 0.00028 * Math.sqrt(indexInArea);
+  const theta = indexInBucket * goldenAngle;
+  const radiusDeg = stepDeg * Math.sqrt(indexInBucket);
   const cosLat = Math.max(0.2, Math.cos((baseLat * Math.PI) / 180));
   return {
     lat: Number((baseLat + radiusDeg * Math.sin(theta)).toFixed(6)),
@@ -197,7 +259,7 @@ const ClusterMarker: React.FC<{
           </span>
         )}
         <div
-          className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-semibold backdrop-blur-sm transition-transform ${
+          className={`gmp-marker-pill flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-semibold backdrop-blur-sm transition-transform ${
             isSelected || isFiltered
               ? 'border-cyan-300 bg-[#1B134C] text-white ' + badgeRing
               : badgeRing
@@ -279,7 +341,7 @@ const CustomerPinMarker: React.FC<{
           </span>
         )}
         <div
-          className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-semibold backdrop-blur-sm transition-transform ${badgeStyle}`}
+          className={`gmp-marker-pill flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-semibold backdrop-blur-sm transition-transform ${badgeStyle}`}
         >
           <span className="relative flex h-1.5 w-1.5 shrink-0">
             {pin.isFaulty && (
@@ -338,7 +400,8 @@ const OnuMapCanvas: React.FC<{
   onRunSpeedTest?: (customer: CustomerProfile, onu?: OnuDevice) => void;
   onSaveCustomerCurrentGps?: (customer: CustomerProfile) => void;
   savingGpsCustomerId?: string | null;
-  onuById: Record<string, OnuDevice>;
+  getOnuForCustomer: (customer: CustomerProfile) => OnuDevice | undefined;
+  fitBoundsSeq: number;
 }> = ({
   pinMode,
   clusters,
@@ -366,7 +429,8 @@ const OnuMapCanvas: React.FC<{
   onRunSpeedTest,
   onSaveCustomerCurrentGps,
   savingGpsCustomerId,
-  onuById,
+  getOnuForCustomer,
+  fitBoundsSeq,
 }) => {
   const map = useMap();
   const routesLib = useMapsLibrary('routes');
@@ -374,7 +438,11 @@ const OnuMapCanvas: React.FC<{
 
   const polylinesRef = useRef<google.maps.Polyline[]>([]);
   const attemptedPlacesRef = useRef<Set<string>>(new Set());
-  const fittedOnceRef = useRef(false);
+  const lastFitStateRef = useRef<{ pinMode: PinMode; count: number; seq: number }>({
+    pinMode,
+    count: 0,
+    seq: -1,
+  });
   const [clusterPopupQuery, setClusterPopupQuery] = useState('');
 
   const selectedCluster = useMemo(
@@ -399,37 +467,43 @@ const OnuMapCanvas: React.FC<{
 
   // Client Places API (New) fallback only for areas still unresolved after /api/maps/geocode
   useEffect(() => {
-    if (!placesLib || unresolvedAreas.length === 0) return;
+    if (!placesLib || unresolvedAreas.length === 0 || apiDeniedFromServer) return;
     const pending = unresolvedAreas.filter((a) => !attemptedPlacesRef.current.has(a));
     if (pending.length === 0) return;
 
     let cancelled = false;
     const runPlacesFallback = async () => {
       const updates: Record<string, GeocodedArea> = {};
-      for (const area of pending.slice(0, 12)) {
+      for (const area of pending.slice(0, 15)) {
         attemptedPlacesRef.current.add(area);
         try {
+          const isOuter = OUTER_BHOLA_UPAZILA_RX.test(area);
           const queryText = /bhola|bangladesh/i.test(area)
             ? area
             : `${area}, Bhola, Bangladesh`;
           const { places } = await placesLib.Place.searchByText({
             textQuery: queryText,
             fields: ['location', 'formattedAddress', 'displayName', 'id'],
-            locationBias: { center: BHOLA_CENTER, radius: 35000 },
-            maxResultCount: 1,
+            locationBias: { center: BHOLA_CENTER, radius: isOuter ? 55000 : 18000 },
+            maxResultCount: 4,
             region: 'bd',
             language: 'en',
             internalUsageAttributionIds: ATTRIBUTION_IDS,
           });
           if (cancelled) return;
-          const first = places?.[0];
-          if (first?.location) {
-            updates[area] = {
-              lat: first.location.lat(),
-              lng: first.location.lng(),
-              placeId: first.id || '',
-              formattedAddress: first.formattedAddress || queryText,
-            };
+          for (const candidate of places || []) {
+            if (!candidate?.location) continue;
+            const lat = candidate.location.lat();
+            const lng = candidate.location.lng();
+            if (isAcceptableBholaPlace(area, lat, lng, candidate.formattedAddress, candidate.id)) {
+              updates[area] = {
+                lat,
+                lng,
+                placeId: candidate.id || '',
+                formattedAddress: candidate.formattedAddress || queryText,
+              };
+              break;
+            }
           }
         } catch (err) {
           if (isQuotaError(err)) {
@@ -449,26 +523,44 @@ const OnuMapCanvas: React.FC<{
     };
   }, [placesLib, unresolvedAreas, apiDeniedFromServer, onResolveFallbackCoords]);
 
-  // Fit bounds once when resolved clusters or customer pins first appear
+  // Fit bounds on initial geocoded load, layer switch, or manual Fit Map trigger (avoids premature latch before geocoding resolves)
   useEffect(() => {
-    if (!map || fittedOnceRef.current) return;
+    if (!map) return;
     const bounds = new google.maps.LatLngBounds();
     let count = 0;
-    for (const c of clusters) {
-      if (c.coords) {
-        bounds.extend({ lat: c.coords.lat, lng: c.coords.lng });
+    if (pinMode === 'customers') {
+      for (const p of customerPins) {
+        bounds.extend({ lat: p.lat, lng: p.lng });
         count++;
       }
+    } else {
+      for (const c of clusters) {
+        if (c.coords) {
+          bounds.extend({ lat: c.coords.lat, lng: c.coords.lng });
+          count++;
+        }
+      }
     }
-    for (const p of customerPins) {
-      bounds.extend({ lat: p.lat, lng: p.lng });
-      count++;
-    }
-    if (count > 0 && !bounds.isEmpty()) {
+    if (count === 0 || bounds.isEmpty()) return;
+
+    const prev = lastFitStateRef.current;
+    const manualFitRequested = fitBoundsSeq !== prev.seq && fitBoundsSeq > 0;
+    const shouldAutoFit =
+      !selectedCustomerId &&
+      !selectedArea &&
+      (prev.seq === -1 || prev.pinMode !== pinMode || count > prev.count);
+
+    if (!manualFitRequested && !shouldAutoFit) return;
+
+    if (count === 1) {
+      const center = bounds.getCenter();
+      map.panTo(center);
+      map.setZoom(14);
+    } else {
       map.fitBounds(bounds, 48);
-      fittedOnceRef.current = true;
     }
-  }, [map, clusters, customerPins]);
+    lastFitStateRef.current = { pinMode, count, seq: fitBoundsSeq };
+  }, [map, pinMode, clusters, customerPins, selectedCustomerId, selectedArea, fitBoundsSeq]);
 
   useEffect(() => {
     if (!map) return;
@@ -669,7 +761,7 @@ const OnuMapCanvas: React.FC<{
     const q = clusterPopupQuery.trim().toLowerCase();
     if (!q) return selectedCluster.customers;
     return selectedCluster.customers.filter((c) => {
-      const linked = c.linkedOnuId ? onuById[c.linkedOnuId] : undefined;
+      const linked = getOnuForCustomer(c);
       return (
         c.fullName.toLowerCase().includes(q) ||
         c.customerCode.toLowerCase().includes(q) ||
@@ -678,7 +770,7 @@ const OnuMapCanvas: React.FC<{
         (linked?.mac.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [selectedCluster, clusterPopupQuery, onuById]);
+  }, [selectedCluster, clusterPopupQuery, getOnuForCustomer]);
 
   return (
     <GoogleMap
@@ -840,15 +932,17 @@ const OnuMapCanvas: React.FC<{
 
                 {/* Linked OLT Live Speed & Fault Info */}
                 {linked && (
-                  <div className="rounded bg-slate-900 text-slate-100 px-2 py-1.5 font-mono text-[10px] flex flex-wrap items-center justify-between gap-1">
+                  <div className="rounded bg-slate-100 border border-slate-300 text-slate-900 px-2 py-1.5 font-mono text-[10px] flex flex-wrap items-center justify-between gap-1">
                     <span>
-                      MAC: <strong className="text-cyan-300">{linked.mac}</strong>
+                      MAC: <strong className="text-cyan-800">{linked.mac}</strong>
                     </span>
-                    <span>
+                    <span className="font-semibold text-slate-800">
                       ↓{linked.rxMbps.toFixed(1)}M / ↑{linked.txMbps.toFixed(1)}M
                     </span>
                     {linked.offlineReason && (
-                      <span className="w-full text-rose-300">Cause: {linked.offlineReason}</span>
+                      <span className="w-full text-rose-700 font-semibold">
+                        Cause: {linked.offlineReason}
+                      </span>
                     )}
                   </div>
                 )}
@@ -1028,7 +1122,7 @@ const OnuMapCanvas: React.FC<{
                 </div>
                 <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
                   {filteredClusterCustomers.map((cust) => {
-                    const linked = cust.linkedOnuId ? onuById[cust.linkedOnuId] : undefined;
+                    const linked = getOnuForCustomer(cust);
                     return (
                       <div
                         key={cust.id}
@@ -1218,6 +1312,8 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
     const [loadingConfig, setLoadingConfig] = useState(!import.meta.env.VITE_GOOGLE_MAPS_API_KEY);
     const [coordsByArea, setCoordsByArea] = useState<Record<string, GeocodedArea>>({});
     const [geocoding, setGeocoding] = useState(false);
+    const [serverGeocodeDone, setServerGeocodeDone] = useState(false);
+    const [fitBoundsSeq, setFitBoundsSeq] = useState(0);
     const [apiDeniedFromServer, setApiDeniedFromServer] = useState(false);
     const [expanded, setExpanded] = useState(false);
     const [pinMode, setPinMode] = useState<PinMode>(customers.length > 0 ? 'customers' : 'areas');
@@ -1251,6 +1347,18 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
       for (const o of onus) rec[o.id] = o;
       return rec;
     }, [onus]);
+
+    const customerIndex = useMemo(
+      () => buildCustomerOnuIndex(onus, customers),
+      [onus, customers]
+    );
+
+    const getOnuForCustomer = useCallback(
+      (cust: CustomerProfile): OnuDevice | undefined =>
+        customerIndex.getOnuForCustomer(cust) ||
+        (cust.linkedOnuId ? onuById[cust.linkedOnuId] : undefined),
+      [customerIndex, onuById]
+    );
 
     // Map latest FieldWorkOrder GPS check-in & active status by customer/ONU
     const fieldOrderByCustomerKey = useMemo(() => {
@@ -1304,7 +1412,25 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
       };
     }, [mapsApiKey]);
 
-    // Group ONUs and Customers by normalized location using plain Record
+    // Effective coordinate lookup: real geocoded area > deterministic Sadar fallback once server geocoding finishes
+    const effectiveCoordsByArea = useMemo(() => {
+      const rec: Record<string, GeocodedArea> = { ...coordsByArea };
+      if (!serverGeocodeDone || geocoding) return rec;
+      const areas = new Set<string>();
+      for (const onu of onus) areas.add(normalizeOnuLocation(onu.location));
+      for (const cust of customers) {
+        const linked = getOnuForCustomer(cust);
+        areas.add(normalizeOnuLocation(cust.areaZone || cust.address || linked?.location));
+      }
+      areas.forEach((area) => {
+        if (!rec[area]) {
+          rec[area] = deterministicAreaFallbackCoords(area);
+        }
+      });
+      return rec;
+    }, [coordsByArea, serverGeocodeDone, geocoding, onus, customers, getOnuForCustomer]);
+
+    // Group ONUs and Customers by normalized location using plain Record (and de-duplicate identical area coordinates)
     const rawClusters = useMemo(() => {
       const groupedOnus: Record<string, OnuDevice[]> = {};
       const groupedCustomers: Record<string, CustomerProfile[]> = {};
@@ -1316,7 +1442,7 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
       }
 
       for (const cust of customers) {
-        const linked = cust.linkedOnuId ? onuById[cust.linkedOnuId] : undefined;
+        const linked = getOnuForCustomer(cust);
         const area = normalizeOnuLocation(
           cust.areaZone || cust.address || linked?.location
         );
@@ -1327,6 +1453,15 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
       const allAreas = Array.from(
         new Set<string>([...Object.keys(groupedOnus), ...Object.keys(groupedCustomers)])
       );
+
+      const bucketTotals: Record<string, number> = {};
+      const bucketIdx: Record<string, number> = {};
+      for (const area of allAreas) {
+        const c = effectiveCoordsByArea[area];
+        if (!c) continue;
+        const bk = `${c.lat.toFixed(4)},${c.lng.toFixed(4)}`;
+        bucketTotals[bk] = (bucketTotals[bk] || 0) + 1;
+      }
 
       const list: LocationCluster[] = [];
       for (const area of allAreas) {
@@ -1356,6 +1491,25 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
                 (items.reduce((s, o) => s + (o.distanceKm || 0), 0) / items.length).toFixed(2)
               )
             : 0;
+
+        let resolvedCoords = effectiveCoordsByArea[area];
+        if (resolvedCoords) {
+          const bk = `${resolvedCoords.lat.toFixed(4)},${resolvedCoords.lng.toFixed(4)}`;
+          const totalInBk = bucketTotals[bk] || 1;
+          const idx = bucketIdx[bk] || 0;
+          bucketIdx[bk] = idx + 1;
+          if (totalInBk > 1 && idx > 0) {
+            const shifted = offsetCoordsForIndex(
+              resolvedCoords.lat,
+              resolvedCoords.lng,
+              idx,
+              totalInBk,
+              0.0009
+            );
+            resolvedCoords = { ...resolvedCoords, lat: shifted.lat, lng: shifted.lng };
+          }
+        }
+
         list.push({
           area,
           onus: items,
@@ -1369,7 +1523,7 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
           faultCount,
           ponPorts,
           avgDistanceKm,
-          coords: coordsByArea[area],
+          coords: resolvedCoords,
         });
       }
 
@@ -1378,49 +1532,53 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
         if (b.customers.length !== a.customers.length) return b.customers.length - a.customers.length;
         return b.onus.length - a.onus.length;
       });
-    }, [onus, customers, onuById, coordsByArea]);
+    }, [onus, customers, getOnuForCustomer, effectiveCoordsByArea]);
 
     const uniqueAreasKey = useMemo(
       () => rawClusters.map((c) => c.area).sort().join('|'),
       [rawClusters]
     );
 
-    // Server-side Geocoding API v4 call (strictly avoids client CORS)
+    // Server-side Geocoding API v4 + Places API (New) call in batches of 25
     useEffect(() => {
       const missing = rawClusters
         .map((c) => c.area)
         .filter((area) => !coordsByArea[area]);
-      if (missing.length === 0) return;
+      if (missing.length === 0) {
+        setServerGeocodeDone(true);
+        return;
+      }
 
       let cancelled = false;
       setGeocoding(true);
-      fetch('/api/maps/geocode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ queries: missing }),
-      })
-        .then(async (resp) => {
-          if (resp.status === 429) {
-            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-            return null;
-          }
-          return resp.json();
-        })
-        .then(
-          (
-            data: {
+
+      const runBatchedGeocode = async () => {
+        try {
+          for (let i = 0; i < missing.length; i += 25) {
+            if (cancelled) return;
+            const batch = missing.slice(i, i + 25);
+            const resp = await fetch('/api/maps/geocode', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ queries: batch }),
+            });
+            if (resp.status === 429) {
+              window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+              break;
+            }
+            const data = (await resp.json().catch(() => null)) as {
               apiDenied?: boolean;
               quotaExceeded?: boolean;
               results?: Record<string, GeocodedArea | null>;
-            } | null
-          ) => {
-            if (cancelled || !data) return;
+            } | null;
+            if (cancelled || !data) continue;
             if (data.quotaExceeded) {
               window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-              return;
+              break;
             }
             if (data.apiDenied) {
               setApiDeniedFromServer(true);
+              break;
             }
             if (data.results) {
               const found: Record<string, GeocodedArea> = {};
@@ -1434,32 +1592,46 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
               }
             }
           }
-        )
-        .catch(() => undefined)
-        .finally(() => {
-          if (!cancelled) setGeocoding(false);
-        });
+        } catch {
+          // ignore network errors and allow deterministic fallback
+        } finally {
+          if (!cancelled) {
+            setGeocoding(false);
+            setServerGeocodeDone(true);
+          }
+        }
+      };
 
+      void runBatchedGeocode();
       return () => {
         cancelled = true;
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [uniqueAreasKey]);
 
-    // Build CustomerPinData for ALL customers (exact saved GPS > field check-in GPS > area geocoded offset)
+    // Build CustomerPinData for ALL customers (exact saved GPS > field check-in GPS > coordinate-bucket offset)
     const allCustomerPins = useMemo(() => {
-      const areaCountTotals: Record<string, number> = {};
-      const areaAssignedIndex: Record<string, number> = {};
+      const bucketCountTotals: Record<string, number> = {};
+      const bucketAssignedIndex: Record<string, number> = {};
 
       for (const cust of customers) {
-        const linked = cust.linkedOnuId ? onuById[cust.linkedOnuId] : undefined;
+        const hasSavedGps =
+          typeof cust.latitude === 'number' &&
+          typeof cust.longitude === 'number' &&
+          Number.isFinite(cust.latitude) &&
+          Number.isFinite(cust.longitude);
+        if (hasSavedGps) continue;
+        const linked = getOnuForCustomer(cust);
         const area = normalizeOnuLocation(cust.areaZone || cust.address || linked?.location);
-        areaCountTotals[area] = (areaCountTotals[area] || 0) + 1;
+        const areaCoords = effectiveCoordsByArea[area];
+        if (!areaCoords) continue;
+        const bk = `${areaCoords.lat.toFixed(4)},${areaCoords.lng.toFixed(4)}`;
+        bucketCountTotals[bk] = (bucketCountTotals[bk] || 0) + 1;
       }
 
       const pins: CustomerPinData[] = [];
       for (const cust of customers) {
-        const linked = cust.linkedOnuId ? onuById[cust.linkedOnuId] : undefined;
+        const linked = getOnuForCustomer(cust);
         const area = normalizeOnuLocation(cust.areaZone || cust.address || linked?.location);
         const routerMacHex = (cust.routerMac || '').toUpperCase().replace(/[^A-F0-9]/g, '');
         const linkedMacHex = (linked?.mac || '').toUpperCase().replace(/[^A-F0-9]/g, '');
@@ -1492,15 +1664,16 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
           lng = activeWorkOrder.checkIn.longitude;
           coordSource = 'field-checkin';
         } else {
-          const areaCoords = coordsByArea[area];
+          const areaCoords = effectiveCoordsByArea[area];
           if (areaCoords) {
-            const idx = areaAssignedIndex[area] || 0;
-            areaAssignedIndex[area] = idx + 1;
+            const bk = `${areaCoords.lat.toFixed(4)},${areaCoords.lng.toFixed(4)}`;
+            const idx = bucketAssignedIndex[bk] || 0;
+            bucketAssignedIndex[bk] = idx + 1;
             const offset = offsetCoordsForIndex(
               areaCoords.lat,
               areaCoords.lng,
               idx,
-              areaCountTotals[area] || 1
+              bucketCountTotals[bk] || 1
             );
             lat = offset.lat;
             lng = offset.lng;
@@ -1534,7 +1707,7 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
         });
       }
       return pins;
-    }, [customers, onuById, fieldOrderByCustomerKey, coordsByArea]);
+    }, [customers, getOnuForCustomer, fieldOrderByCustomerKey, effectiveCoordsByArea]);
 
     const pinByCustomerId = useMemo(() => {
       const rec: Record<string, CustomerPinData> = {};
@@ -1545,7 +1718,7 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
     const filteredCustomersList = useMemo(() => {
       const q = customerMapSearch.trim().toLowerCase();
       return customers.filter((c) => {
-        const linked = c.linkedOnuId ? onuById[c.linkedOnuId] : undefined;
+        const linked = getOnuForCustomer(c);
         const area = normalizeOnuLocation(c.areaZone || c.address || linked?.location);
         if (activeLocationFilter && area !== activeLocationFilter) return false;
         const pin = pinByCustomerId[c.id];
@@ -1588,7 +1761,7 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
           (linked?.ponPortId.toLowerCase().includes(q) ?? false)
         );
       });
-    }, [customers, onuById, activeLocationFilter, pinByCustomerId, customerFilter, customerMapSearch]);
+    }, [customers, getOnuForCustomer, activeLocationFilter, pinByCustomerId, customerFilter, customerMapSearch]);
 
     const visibleCustomerPins = useMemo(() => {
       const matchedPins = filteredCustomersList
@@ -1641,20 +1814,28 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
       if (!focusCustomerId) return;
       const target = customers.find((c) => c.id === focusCustomerId);
       if (!target) return;
-      const linked = target.linkedOnuId ? onuById[target.linkedOnuId] : undefined;
+      const linked = getOnuForCustomer(target);
       const area = normalizeOnuLocation(
         target.areaZone || target.address || linked?.location
       );
+      setCustomerFilter('all');
+      setCustomerMapSearch('');
+      if (activeLocationFilter && activeLocationFilter !== area) {
+        onSelectLocationFilter(null);
+      }
       setPinMode('customers');
       setSelectedCustomerId(target.id);
       setSelectedArea(area);
       setSelectedMarker(null);
       setSidebarTab('customers');
-    }, [focusCustomerId, customers, onuById]);
+    }, [focusCustomerId, customers, getOnuForCustomer, activeLocationFilter, onSelectLocationFilter]);
 
     const unresolvedAreas = useMemo(
-      () => rawClusters.filter((c) => !c.coords).map((c) => c.area),
-      [rawClusters]
+      () =>
+        rawClusters
+          .filter((c) => !coordsByArea[c.area])
+          .map((c) => c.area),
+      [rawClusters, coordsByArea]
     );
 
     const handleResolveFallbackCoords = useCallback((updates: Record<string, GeocodedArea>) => {
@@ -1848,6 +2029,20 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
               )}
               <button
                 type="button"
+                onClick={() => {
+                  setSelectedCustomerId(null);
+                  setSelectedArea(null);
+                  setSelectedMarker(null);
+                  setFitBoundsSeq((s) => s + 1);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#251E5D] hover:bg-[#31287A] text-cyan-200 border border-[#3E3394] cursor-pointer"
+                title="Fit all map pins into view"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>Fit Map</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setExpanded((v) => !v)}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#251E5D] hover:bg-[#31287A] text-slate-200 border border-[#3E3394] cursor-pointer"
               >
@@ -1990,7 +2185,8 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
                   onRunSpeedTest={onRunSpeedTest}
                   onSaveCustomerCurrentGps={onUpdateCustomer ? handleSaveCustomerCurrentGps : undefined}
                   savingGpsCustomerId={savingGpsCustomerId}
-                  onuById={onuById}
+                  getOnuForCustomer={getOnuForCustomer}
+                  fitBoundsSeq={fitBoundsSeq}
                 />
               </APIProvider>
             )}
@@ -2247,11 +2443,11 @@ export const OnuGeographicOverlay: React.FC<OnuGeographicOverlayProps> = React.m
                   />
                 </div>
                 {filteredCustomersList.slice(0, customerListLimit).map((cust) => {
-                  const linked = cust.linkedOnuId ? onuById[cust.linkedOnuId] : undefined;
+                  const linked = getOnuForCustomer(cust);
                   const pin = pinByCustomerId[cust.id];
                   const area =
                     pin?.area || normalizeOnuLocation(cust.areaZone || cust.address || linked?.location);
-                  const hasCoords = Boolean(pin || coordsByArea[area]);
+                  const hasCoords = Boolean(pin || effectiveCoordsByArea[area]);
                   const isExactGps = Boolean(
                     pin && (pin.coordSource === 'saved-gps' || pin.coordSource === 'field-checkin')
                   );

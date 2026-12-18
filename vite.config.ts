@@ -69,9 +69,29 @@ export default defineConfig(() => {
       }),
     ],
     resolve: {
+      dedupe: ['react', 'react-dom', 'scheduler'],
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
       },
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'recharts',
+        'lucide-react',
+        'motion',
+        'd3',
+        'xlsx',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        '@vis.gl/react-google-maps',
+        '@google/genai',
+      ],
     },
     build: {
       chunkSizeWarningLimit: 900,

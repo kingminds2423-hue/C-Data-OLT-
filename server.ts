@@ -7573,7 +7573,7 @@ async function startServer() {
   app.use('/cgi', express.raw({ type: '*/*', limit: '10mb' }), legacyRootOltProxy);
   app.use('/html', express.raw({ type: '*/*', limit: '10mb' }), legacyRootOltProxy);
 
-  // Google Maps Platform runtime config & server-side Geocoding API v4 proxy (avoids browser CORS trap)
+  // Google Maps Platform runtime config & server-side Geocoding API v4 + Places API (New) proxy
   const geocodeCache = new Map<
     string,
     {
@@ -7585,6 +7585,63 @@ async function startServer() {
     }
   >();
   const GEOCODE_TTL_MS = 29 * 24 * 60 * 60 * 1000; // <= 30 consecutive calendar days per Maps Service Specific Terms
+  const BHOLA_SADAR_CENTER = { lat: 22.6859, lng: 90.6482 };
+  const OUTER_BHOLA_UPAZILA_RX =
+    /\b(manpura|monpura|char\s*fasson|charfasson|lalmohan|tazumuddin|burhanuddin|borhanuddin|daulatkhan)\b/i;
+  const GENERIC_CENTROID_PLACE_IDS = new Set([
+    'ChIJRZx50D0kqzARlTbdU-Ag2Oc', // Bhola District centroid
+    'ChIJNdSLqHPVVDcRAQHc-jxpPTw', // Bhola Sadar Upazila generic centroid
+  ]);
+
+  const haversineKm = (lat1: number, lng1: number, lat2: number, lng2: number): number => {
+    const R = 6371;
+    const dLat = ((lat2 - lat1) * Math.PI) / 180;
+    const dLng = ((lng2 - lng1) * Math.PI) / 180;
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos((lat1 * Math.PI) / 180) *
+        Math.cos((lat2 * Math.PI) / 180) *
+        Math.sin(dLng / 2) *
+        Math.sin(dLng / 2);
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  };
+
+  const isGenericDistrictCentroid = (
+    rawQuery: string,
+    formattedAddress?: string,
+    placeId?: string
+  ): boolean => {
+    if (placeId && GENERIC_CENTROID_PLACE_IDS.has(placeId)) {
+      return !/^\s*bhola(\s+sadar(\s+upazila)?)?\s*$/i.test(rawQuery.trim());
+    }
+    const addr = (formattedAddress || '').trim();
+    if (!addr) return false;
+    if (
+      /^\s*(bhola(\s+(district|sadar(\s+upazila)?))?,?\s*)?(barishal\s+division,?\s*)?bangladesh\s*$/i.test(
+        addr
+      )
+    ) {
+      return !/^\s*bhola(\s+sadar(\s+upazila)?)?\s*$/i.test(rawQuery.trim());
+    }
+    return false;
+  };
+
+  const isAcceptableBholaGeocode = (
+    rawQuery: string,
+    lat: number,
+    lng: number,
+    formattedAddress?: string,
+    placeId?: string
+  ): boolean => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+    if (lat < 21.7 || lat > 23.15 || lng < 90.25 || lng > 91.25) return false;
+    if (isGenericDistrictCentroid(rawQuery, formattedAddress, placeId)) return false;
+    const isOuterUpazila = OUTER_BHOLA_UPAZILA_RX.test(rawQuery);
+    const dist = haversineKm(lat, lng, BHOLA_SADAR_CENTER.lat, BHOLA_SADAR_CENTER.lng);
+    if (!isOuterUpazila && dist > 22) return false;
+    if (isOuterUpazila && dist > 75) return false;
+    return true;
+  };
 
   const resolveMapsApiKey = () =>
     process.env.VITE_GOOGLE_MAPS_API_KEY ||
@@ -7610,7 +7667,7 @@ async function startServer() {
     const filteredQueries: string[] = rawQueries
       .filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
       .map((q) => q.trim());
-    const queries: string[] = Array.from(new Set<string>(filteredQueries)).slice(0, 30);
+    const queries: string[] = Array.from(new Set<string>(filteredQueries)).slice(0, 60);
 
     const results: Record<
       string,
@@ -7621,7 +7678,7 @@ async function startServer() {
 
     const now = Date.now();
     for (const query of queries) {
-      const cacheKey = query.toLowerCase();
+      const cacheKey = `v3:${query.toLowerCase()}`;
       const cached = geocodeCache.get(cacheKey);
       if (cached && cached.expiresAt > now) {
         results[query] = {
@@ -7634,16 +7691,17 @@ async function startServer() {
       }
 
       try {
+        const isOuter = OUTER_BHOLA_UPAZILA_RX.test(query);
         const searchQuery = /bhola|bangladesh/i.test(query)
           ? query
           : `${query}, Bhola, Bangladesh`;
         const params = new URLSearchParams({
           regionCode: 'bd',
           languageCode: 'en',
-          'locationBias.rectangle.low.latitude': '22.05',
-          'locationBias.rectangle.low.longitude': '90.45',
-          'locationBias.rectangle.high.latitude': '22.95',
-          'locationBias.rectangle.high.longitude': '90.95',
+          'locationBias.rectangle.low.latitude': isOuter ? '22.05' : '22.58',
+          'locationBias.rectangle.low.longitude': isOuter ? '90.45' : '90.52',
+          'locationBias.rectangle.high.latitude': isOuter ? '22.95' : '22.80',
+          'locationBias.rectangle.high.longitude': isOuter ? '90.95' : '90.76',
         });
         const endpoint = `https://geocode.googleapis.com/v4/geocode/address/${encodeURIComponent(
           searchQuery
@@ -7687,23 +7745,118 @@ async function startServer() {
           }
         }
 
-        const first = payload?.results?.[0];
-        if (
-          first?.location &&
-          typeof first.location.latitude === 'number' &&
-          typeof first.location.longitude === 'number'
-        ) {
-          const entry = {
-            lat: first.location.latitude,
-            lng: first.location.longitude,
-            placeId: first.placeId || '',
-            formattedAddress: first.formattedAddress || searchQuery,
-          };
+        let resolvedEntry: {
+          lat: number;
+          lng: number;
+          placeId: string;
+          formattedAddress: string;
+        } | null = null;
+
+        for (const candidate of payload?.results || []) {
+          const lat = candidate?.location?.latitude;
+          const lng = candidate?.location?.longitude;
+          if (
+            typeof lat === 'number' &&
+            typeof lng === 'number' &&
+            isAcceptableBholaGeocode(query, lat, lng, candidate.formattedAddress, candidate.placeId)
+          ) {
+            resolvedEntry = {
+              lat,
+              lng,
+              placeId: candidate.placeId || '',
+              formattedAddress: candidate.formattedAddress || searchQuery,
+            };
+            break;
+          }
+        }
+
+        // Places API (New) fallback when Geocoding v4 returns generic district centroid or off-island match
+        if (!resolvedEntry && !quotaExceeded && !apiDenied) {
+          const placesQuery = /bhola|bangladesh/i.test(query)
+            ? query
+            : `${query}, Bhola, Bangladesh`;
+          const placesResp = await fetch('https://places.googleapis.com/v1/places:searchText', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Goog-Api-Key': apiKey,
+              'X-Goog-FieldMask':
+                'places.id,places.displayName,places.formattedAddress,places.location',
+              'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+            },
+            body: JSON.stringify({
+              textQuery: placesQuery,
+              regionCode: 'BD',
+              languageCode: 'en',
+              maxResultCount: 5,
+              locationBias: {
+                circle: {
+                  center: {
+                    latitude: BHOLA_SADAR_CENTER.lat,
+                    longitude: BHOLA_SADAR_CENTER.lng,
+                  },
+                  radius: isOuter ? 55000.0 : 18000.0,
+                },
+              },
+            }),
+          });
+
+          if (placesResp.status === 429) {
+            quotaExceeded = true;
+            results[query] = null;
+            break;
+          }
+
+          const placesPayload = (await placesResp.json().catch(() => null)) as {
+            error?: { status?: string; code?: number };
+            places?: Array<{
+              id?: string;
+              displayName?: { text?: string };
+              formattedAddress?: string;
+              location?: { latitude?: number; longitude?: number };
+            }>;
+          } | null;
+
+          if (placesPayload?.error) {
+            if (
+              placesPayload.error.status === 'RESOURCE_EXHAUSTED' ||
+              placesPayload.error.code === 429
+            ) {
+              quotaExceeded = true;
+              results[query] = null;
+              break;
+            }
+          }
+
+          for (const place of placesPayload?.places || []) {
+            const lat = place?.location?.latitude;
+            const lng = place?.location?.longitude;
+            if (
+              typeof lat === 'number' &&
+              typeof lng === 'number' &&
+              isAcceptableBholaGeocode(query, lat, lng, place.formattedAddress, place.id)
+            ) {
+              const nameText = place.displayName?.text;
+              resolvedEntry = {
+                lat,
+                lng,
+                placeId: place.id || '',
+                formattedAddress:
+                  nameText && place.formattedAddress && !place.formattedAddress.startsWith(nameText)
+                    ? `${nameText}, ${place.formattedAddress}`
+                    : place.formattedAddress || nameText || placesQuery,
+              };
+              break;
+            }
+          }
+        }
+
+        if (resolvedEntry) {
           geocodeCache.set(cacheKey, {
-            ...entry,
+            ...resolvedEntry,
             expiresAt: now + GEOCODE_TTL_MS,
           });
-          results[query] = entry;
+          results[query] = resolvedEntry;
         } else {
           results[query] = null;
         }
@@ -10200,9 +10353,18 @@ export class ErrorOverlay extends HTMLElement {}
             middlewareMode: true,
             hmr: false,
             ws: false,
-            watch: {
-              ignored: ['**/.olt-*.json', '**/dev-dist/**', '**/dist/**', '**/.git/**'],
-            },
+            watch:
+              process.env.DISABLE_HMR === 'true'
+                ? null
+                : {
+                    ignored: [
+                      '**/.olt-*.json',
+                      '**/dev-dist/**',
+                      '**/dist/**',
+                      '**/.git/**',
+                      '**/public/assets/aistudio/**',
+                    ],
+                  },
           },
           appType: 'spa',
         });
