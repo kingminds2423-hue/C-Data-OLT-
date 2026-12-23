@@ -2,7 +2,9 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   query,
   serverTimestamp,
@@ -1825,6 +1827,7 @@ export async function saveWorkspaceSnapshotClientToFirestore(
     snapshotOverflowed = true;
     const compactPayload = {
       ...snapshot,
+      snapshotOverflowed: true,
       onus: Array.isArray(snapshot.onus) ? snapshot.onus.slice(0, 450) : undefined,
       customers: Array.isArray(snapshot.customers) ? snapshot.customers.slice(0, 550) : undefined,
     };
@@ -1904,22 +1907,37 @@ export async function saveWorkspaceSnapshotClientToFirestore(
   }
 }
 
-export async function loadWorkspaceSnapshotClientFromFirestore(): Promise<{
+export async function loadWorkspaceSnapshotClientFromFirestore(options?: {
+  preferServer?: boolean;
+}): Promise<{
   snapshot: Record<string, unknown> | null;
   updatedAtMs: number;
+  fromServer?: boolean;
 }> {
   const user = auth.currentUser;
   if (!user) {
-    return { snapshot: null, updatedAtMs: 0 };
+    return { snapshot: null, updatedAtMs: 0, fromServer: false };
   }
-  await ensureFirestoreNetworkOnline();
+  const isOnline = await ensureFirestoreNetworkOnline();
+  const preferServer = options?.preferServer !== false && isOnline;
 
   const path = `workspace_snapshots/${user.uid}`;
   try {
     const ref = doc(db, 'workspace_snapshots', user.uid);
-    const snap = await getDoc(ref);
+    let snap;
+    let fromServer = false;
+    if (preferServer) {
+      try {
+        snap = await getDocFromServer(ref);
+        fromServer = true;
+      } catch {
+        snap = await getDoc(ref);
+      }
+    } else {
+      snap = await getDoc(ref);
+    }
     if (!snap.exists()) {
-      return { snapshot: null, updatedAtMs: 0 };
+      return { snapshot: null, updatedAtMs: 0, fromServer };
     }
     const raw = snap.data() as Record<string, unknown>;
     let parsedPayload: Record<string, unknown> | null = null;
@@ -1937,7 +1955,7 @@ export async function loadWorkspaceSnapshotClientFromFirestore(): Promise<{
         : typeof merged.updatedAt === 'string'
         ? Date.parse(merged.updatedAt) || 0
         : 0;
-    return { snapshot: merged, updatedAtMs: ms };
+    return { snapshot: merged, updatedAtMs: ms, fromServer };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
@@ -1983,10 +2001,20 @@ export async function saveCompanyProfileToFirestore(
 export async function loadCompanyProfileFromFirestore(): Promise<CompanyProfileSettings | null> {
   const user = auth.currentUser;
   if (!user) return null;
-  await ensureFirestoreNetworkOnline();
+  const isOnline = await ensureFirestoreNetworkOnline();
   const path = `company_settings/${user.uid}`;
   try {
-    const snap = await getDoc(doc(db, 'company_settings', user.uid));
+    const ref = doc(db, 'company_settings', user.uid);
+    let snap;
+    if (isOnline) {
+      try {
+        snap = await getDocFromServer(ref);
+      } catch {
+        snap = await getDoc(ref);
+      }
+    } else {
+      snap = await getDoc(ref);
+    }
     if (!snap.exists()) return null;
     const d = snap.data() as Record<string, unknown>;
     return {
@@ -2065,12 +2093,20 @@ export async function saveTeamProfilesToFirestore(
 export async function loadTeamProfilesFromFirestore(): Promise<TeamMemberProfile[]> {
   const user = auth.currentUser;
   if (!user) return [];
-  await ensureFirestoreNetworkOnline();
+  const isOnline = await ensureFirestoreNetworkOnline();
   const colPath = 'team_profiles';
   try {
-    const snap = await getDocs(
-      query(collection(db, colPath), where('ownerUid', '==', user.uid))
-    );
+    const q = query(collection(db, colPath), where('ownerUid', '==', user.uid));
+    let snap;
+    if (isOnline) {
+      try {
+        snap = await getDocsFromServer(q);
+      } catch {
+        snap = await getDocs(q);
+      }
+    } else {
+      snap = await getDocs(q);
+    }
     const list: TeamMemberProfile[] = [];
     snap.forEach((docSnap) => {
       const d = docSnap.data() as Record<string, unknown>;

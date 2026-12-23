@@ -767,6 +767,11 @@ async function startServer() {
     saveFixedPortalsVault(fixedVault);
   };
 
+  app.get('/api/ping', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return res.json({ ok: true, serverTimeMs: Date.now() });
+  });
+
   app.get('/api/workspace/state', (_req, res) => {
     if (!latestWorkspaceCache) {
       return res.json({ ok: false, state: null });
@@ -819,8 +824,19 @@ async function startServer() {
 
     const wsMs = ws?.updatedAtMs || (ws?.updatedAt ? Date.parse(ws.updatedAt) : 0) || 0;
     const bcMs = bc?.syncedAt ? Date.parse(bc.syncedAt) : 0;
-    const primaryWs = fsMs >= wsMs && fsSnap ? fsSnap : ws;
-    const snapshotUpdatedAtMs = Math.max(fsMs, wsMs, Number.isFinite(bcMs) ? bcMs : 0);
+    const fsWins = Boolean(fsSnap && fsMs >= wsMs);
+    const primaryWs = fsWins ? fsSnap : ws;
+    const secondaryWs = fsWins ? ws : fsSnap;
+    const primaryDatasetCleared = primaryWs?.datasetState === 'cleared';
+    const primaryOnus = Array.isArray(primaryWs?.onus) ? primaryWs.onus : [];
+    const secondaryOnus = Array.isArray(secondaryWs?.onus) ? secondaryWs.onus : [];
+    const primaryCusts = Array.isArray(primaryWs?.customers) ? primaryWs.customers : [];
+    const secondaryCusts = Array.isArray(secondaryWs?.customers) ? secondaryWs.customers : [];
+
+    // Use primary workspace snapshot timestamp for freshness so an older workspace
+    // isn't falsely treated as newer solely because billing cache is newer
+    const snapshotUpdatedAtMs =
+      Math.max(fsMs, wsMs) || (Number.isFinite(bcMs) ? bcMs : 0);
     const snapshotUpdatedAt =
       snapshotUpdatedAtMs > 0
         ? new Date(snapshotUpdatedAtMs).toISOString()
@@ -837,8 +853,10 @@ async function startServer() {
     const hasPrimaryData = Boolean(
       primaryWs &&
         ((primaryWs.datasetState && primaryWs.datasetState !== 'demo') ||
-          (Array.isArray(primaryWs.onus) && primaryWs.onus.length > 0) ||
-          (Array.isArray(primaryWs.customers) && primaryWs.customers.length > 0) ||
+          primaryOnus.length > 0 ||
+          secondaryOnus.length > 0 ||
+          primaryCusts.length > 0 ||
+          secondaryCusts.length > 0 ||
           primaryWs.ponThresholds ||
           primaryWs.billingSummary)
     );
@@ -861,24 +879,63 @@ async function startServer() {
 
     const outdated = snapshotUpdatedAtMs > clientMs;
     const snapshot: WorkspaceStateCache = {
-      datasetState: primaryWs?.datasetState || (hasBillingData ? 'custom' : 'demo'),
-      onus: Array.isArray(primaryWs?.onus) ? primaryWs.onus : undefined,
-      customers: Array.isArray(primaryWs?.customers) ? primaryWs.customers : undefined,
-      ports: Array.isArray(primaryWs?.ports) ? primaryWs.ports : undefined,
-      ponTrafficHistory: Array.isArray(primaryWs?.ponTrafficHistory)
-        ? primaryWs.ponTrafficHistory
-        : undefined,
-      fiberSplitters: Array.isArray(primaryWs?.fiberSplitters)
-        ? primaryWs.fiberSplitters
-        : undefined,
-      vlans: Array.isArray(primaryWs?.vlans) ? primaryWs.vlans : undefined,
-      dbaProfiles: Array.isArray(primaryWs?.dbaProfiles) ? primaryWs.dbaProfiles : undefined,
-      ponThresholds: primaryWs?.ponThresholds,
-      billingSummary: primaryWs?.billingSummary || bc?.billingSummary,
-      activeTab: primaryWs?.activeTab,
-      oltPortalUrl: primaryWs?.oltPortalUrl || fixedVault.oltUrl,
+      datasetState:
+        primaryWs?.datasetState ||
+        secondaryWs?.datasetState ||
+        (hasBillingData ? 'custom' : 'demo'),
+      onus:
+        primaryOnus.length > 0 || primaryDatasetCleared
+          ? primaryOnus
+          : secondaryOnus.length > 0
+          ? secondaryOnus
+          : Array.isArray(primaryWs?.onus)
+          ? primaryWs.onus
+          : undefined,
+      customers:
+        primaryCusts.length > 0 || primaryDatasetCleared
+          ? primaryCusts
+          : secondaryCusts.length > 0
+          ? secondaryCusts
+          : Array.isArray(primaryWs?.customers)
+          ? primaryWs.customers
+          : undefined,
+      ports:
+        Array.isArray(primaryWs?.ports) && primaryWs.ports.length > 0
+          ? primaryWs.ports
+          : Array.isArray(secondaryWs?.ports) && secondaryWs.ports.length > 0
+          ? secondaryWs.ports
+          : undefined,
+      ponTrafficHistory:
+        Array.isArray(primaryWs?.ponTrafficHistory) && primaryWs.ponTrafficHistory.length > 0
+          ? primaryWs.ponTrafficHistory
+          : Array.isArray(secondaryWs?.ponTrafficHistory) && secondaryWs.ponTrafficHistory.length > 0
+          ? secondaryWs.ponTrafficHistory
+          : undefined,
+      fiberSplitters:
+        Array.isArray(primaryWs?.fiberSplitters) && primaryWs.fiberSplitters.length > 0
+          ? primaryWs.fiberSplitters
+          : Array.isArray(secondaryWs?.fiberSplitters) && secondaryWs.fiberSplitters.length > 0
+          ? secondaryWs.fiberSplitters
+          : undefined,
+      vlans:
+        Array.isArray(primaryWs?.vlans) && primaryWs.vlans.length > 0
+          ? primaryWs.vlans
+          : Array.isArray(secondaryWs?.vlans) && secondaryWs.vlans.length > 0
+          ? secondaryWs.vlans
+          : undefined,
+      dbaProfiles:
+        Array.isArray(primaryWs?.dbaProfiles) && primaryWs.dbaProfiles.length > 0
+          ? primaryWs.dbaProfiles
+          : Array.isArray(secondaryWs?.dbaProfiles) && secondaryWs.dbaProfiles.length > 0
+          ? secondaryWs.dbaProfiles
+          : undefined,
+      ponThresholds: primaryWs?.ponThresholds || secondaryWs?.ponThresholds,
+      billingSummary: primaryWs?.billingSummary || secondaryWs?.billingSummary || bc?.billingSummary,
+      activeTab: primaryWs?.activeTab || secondaryWs?.activeTab,
+      oltPortalUrl: primaryWs?.oltPortalUrl || secondaryWs?.oltPortalUrl || fixedVault.oltUrl,
       primaryCustomerUrl:
         primaryWs?.primaryCustomerUrl ||
+        secondaryWs?.primaryCustomerUrl ||
         bc?.sessionUrl ||
         fixedVault.billingSessionUrl ||
         fixedVault.billingUrl,
@@ -886,7 +943,7 @@ async function startServer() {
       updatedAtMs: snapshotUpdatedAtMs,
     };
 
-    const source = fsMs >= wsMs && fsSnap ? 'firestore' : 'server-cache';
+    const source = fsWins ? 'firestore' : 'server-cache';
 
     return res.json({
       ok: true,
@@ -913,10 +970,69 @@ async function startServer() {
 
     const rawBody = (req.body || {}) as Partial<WorkspaceStateCache> & { skipFirestore?: boolean };
     const { skipFirestore, ...body } = rawBody;
+    const prev = latestWorkspaceCache || loadWorkspaceCacheFile();
+    const isIncomingCleared = body.datasetState === 'cleared';
+    const isPrevCustom = prev?.datasetState === 'custom';
+
+    // Never allow an unhydrated/fresh laptop browser in 'demo' state to overwrite real custom data
+    if (isPrevCustom && body.datasetState === 'demo') {
+      return res.json({
+        ok: true,
+        ignored: 'demo-cannot-overwrite-custom',
+        updatedAt: prev?.updatedAt || new Date().toISOString(),
+        updatedAtMs: prev?.updatedAtMs || 0,
+        firestoreSaved: false,
+      });
+    }
+
+    const safeBody: Partial<WorkspaceStateCache> = { ...body };
+    if (!isIncomingCleared && prev) {
+      if (
+        Array.isArray(safeBody.onus) &&
+        safeBody.onus.length === 0 &&
+        Array.isArray(prev.onus) &&
+        prev.onus.length > 0
+      ) {
+        safeBody.onus = prev.onus;
+      }
+      if (
+        Array.isArray(safeBody.customers) &&
+        safeBody.customers.length === 0 &&
+        Array.isArray(prev.customers) &&
+        prev.customers.length > 0
+      ) {
+        safeBody.customers = prev.customers;
+      }
+      if (
+        Array.isArray(safeBody.ports) &&
+        safeBody.ports.length === 0 &&
+        Array.isArray(prev.ports) &&
+        prev.ports.length > 0
+      ) {
+        safeBody.ports = prev.ports;
+      }
+      if (
+        Array.isArray(safeBody.vlans) &&
+        safeBody.vlans.length === 0 &&
+        Array.isArray(prev.vlans) &&
+        prev.vlans.length > 0
+      ) {
+        safeBody.vlans = prev.vlans;
+      }
+      if (
+        Array.isArray(safeBody.dbaProfiles) &&
+        safeBody.dbaProfiles.length === 0 &&
+        Array.isArray(prev.dbaProfiles) &&
+        prev.dbaProfiles.length > 0
+      ) {
+        safeBody.dbaProfiles = prev.dbaProfiles;
+      }
+    }
+
     const nowMs = Date.now();
     const nextState: WorkspaceStateCache = {
-      ...(latestWorkspaceCache || {}),
-      ...body,
+      ...(prev || {}),
+      ...safeBody,
       updatedAt: new Date(nowMs).toISOString(),
       updatedAtMs: nowMs,
     };

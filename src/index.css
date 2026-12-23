@@ -100,9 +100,42 @@ html[data-theme="light"] {
   }
 }
 
+:root {
+  --director-tooltip-delay: 180ms;
+  --director-tooltip-duration: 280ms;
+  --director-pulse-duration: 2.8s;
+  --director-ping-duration: 1.4s;
+}
+
 .director-green-glow-pulse {
-  animation: directorGreenGlowPulse 2.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  animation: directorGreenGlowPulse var(--director-pulse-duration, 2.8s) cubic-bezier(0.4, 0, 0.6, 1) infinite;
   will-change: box-shadow, border-color;
+}
+
+.director-ping-dot {
+  animation: ping var(--director-ping-duration, 1.4s) cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+html[data-director-pulse="off"] .director-green-glow-pulse,
+html[data-director-pulse="off"] .director-ping-dot {
+  animation: none;
+}
+
+html[data-director-pulse="off"] .director-ping-dot {
+  opacity: 0;
+}
+
+.director-telemetry-tooltip {
+  transition-property: opacity, transform;
+  transition-duration: var(--director-tooltip-duration, 280ms);
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-delay: 80ms;
+}
+
+.group\/director:hover > .director-telemetry-tooltip,
+.group\/director:focus-within > .director-telemetry-tooltip {
+  transition-delay: var(--director-tooltip-delay, 180ms);
+  pointer-events: auto;
 }
 
 /* =====================================================================

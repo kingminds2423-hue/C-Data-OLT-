@@ -153,10 +153,11 @@ function persistWorkspaceSnapshotToStorage(
   sourceLabel: string,
   evicted: boolean
 ): void {
-  if (Array.isArray(st.onus)) {
+  const isCleared = st.datasetState === 'cleared';
+  if (Array.isArray(st.onus) && (st.onus.length > 0 || isCleared)) {
     writeSafeStorage('olt_custom_onus_v1', JSON.stringify(st.onus));
   }
-  if (Array.isArray(st.customers)) {
+  if (Array.isArray(st.customers) && (st.customers.length > 0 || isCleared)) {
     const enhanced = applyLifetimeSpeedPrefs(st.customers);
     writeSafeStorage('olt_customers_v1', JSON.stringify(enhanced));
   }
@@ -208,6 +209,39 @@ function persistWorkspaceSnapshotToStorage(
   clearPendingServerResync();
 }
 
+function mergeWorkspaceSnapshots(
+  primary: NonNullable<WorkspaceRestoreResponse['snapshot']>,
+  secondary: NonNullable<WorkspaceRestoreResponse['snapshot']> | null | undefined
+): NonNullable<WorkspaceRestoreResponse['snapshot']> {
+  if (!secondary) return primary;
+  const isCleared = primary.datasetState === 'cleared';
+  const primaryOnus = Array.isArray(primary.onus) ? primary.onus : [];
+  const secondaryOnus = Array.isArray(secondary.onus) ? secondary.onus : [];
+  const primaryCusts = Array.isArray(primary.customers) ? primary.customers : [];
+  const secondaryCusts = Array.isArray(secondary.customers) ? secondary.customers : [];
+  return {
+    ...secondary,
+    ...primary,
+    onus: primaryOnus.length > 0 || isCleared ? primary.onus : secondaryOnus.length > 0 ? secondary.onus : primary.onus,
+    customers:
+      primaryCusts.length > 0 || isCleared
+        ? primary.customers
+        : secondaryCusts.length > 0
+        ? secondary.customers
+        : primary.customers,
+    vlans:
+      Array.isArray(primary.vlans) && primary.vlans.length > 0 ? primary.vlans : secondary.vlans,
+    dbaProfiles:
+      Array.isArray(primary.dbaProfiles) && primary.dbaProfiles.length > 0
+        ? primary.dbaProfiles
+        : secondary.dbaProfiles,
+    ponThresholds: primary.ponThresholds || secondary.ponThresholds,
+    billingSummary: primary.billingSummary || secondary.billingSummary,
+    oltPortalUrl: primary.oltPortalUrl || secondary.oltPortalUrl,
+    primaryCustomerUrl: primary.primaryCustomerUrl || secondary.primaryCustomerUrl,
+  };
+}
+
 async function attemptSingleWorkspaceRestore(
   localUpdatedMs: number,
   forceResync: boolean
@@ -220,7 +254,7 @@ async function attemptSingleWorkspaceRestore(
   ): Promise<SingleRestoreAttemptResult | null> => {
     if (auth.currentUser) {
       try {
-        const clientSnap = await loadWorkspaceSnapshotClientFromFirestore();
+        const clientSnap = await loadWorkspaceSnapshotClientFromFirestore({ preferServer: true });
         const st = clientSnap.snapshot as WorkspaceRestoreResponse['snapshot'] | null;
         const hasCoreData = Boolean(
           st &&
@@ -306,7 +340,43 @@ async function attemptSingleWorkspaceRestore(
       return { outcome: 'transient-error', errorMessage: 'Empty JSON response' };
     }
 
-    if (!ws.ok || !ws.snapshot) {
+    let chosenSnapshot = ws.ok && ws.snapshot ? ws.snapshot : null;
+    let chosenMs = chosenSnapshot
+      ? ws.updatedAtMs ||
+        chosenSnapshot.updatedAtMs ||
+        (chosenSnapshot.updatedAt ? Date.parse(chosenSnapshot.updatedAt) : 0) ||
+        0
+      : 0;
+    let chosenSource = ws.source || 'server';
+
+    // Always compare against fresh Firestore client snapshot when signed into Firebase
+    if (auth.currentUser) {
+      try {
+        const clientSnap = await loadWorkspaceSnapshotClientFromFirestore({ preferServer: true });
+        const fsSt = clientSnap.snapshot as WorkspaceRestoreResponse['snapshot'] | null;
+        const fsHasCore = Boolean(
+          fsSt &&
+            ((fsSt.datasetState && fsSt.datasetState !== 'demo') ||
+              (Array.isArray(fsSt.onus) && fsSt.onus.length > 0) ||
+              (Array.isArray(fsSt.customers) && fsSt.customers.length > 0) ||
+              fsSt.ponThresholds ||
+              fsSt.billingSummary)
+        );
+        if (fsSt && fsHasCore) {
+          if (!chosenSnapshot || clientSnap.updatedAtMs > chosenMs) {
+            chosenSnapshot = mergeWorkspaceSnapshots(fsSt, chosenSnapshot);
+            chosenMs = Math.max(clientSnap.updatedAtMs, chosenMs);
+            chosenSource = 'firestore-client';
+          } else {
+            chosenSnapshot = mergeWorkspaceSnapshots(chosenSnapshot, fsSt);
+          }
+        }
+      } catch {
+        // Ignore client Firestore fallback error if offline/unverified
+      }
+    }
+
+    if (!chosenSnapshot) {
       const recovered = await tryFirestoreAndChunkedFallback(
         ws.source === 'none' ? 'workspace-snapshot-missing' : 'workspace-restore-empty'
       );
@@ -319,11 +389,10 @@ async function attemptSingleWorkspaceRestore(
       };
     }
 
-    const st = ws.snapshot;
-    const serverMs =
-      ws.updatedAtMs || st.updatedAtMs || (st.updatedAt ? Date.parse(st.updatedAt) : 0) || 0;
+    const st = chosenSnapshot;
+    const serverMs = chosenMs;
     const shouldHydrate =
-      forceResync || localUpdatedMs <= 0 || serverMs > localUpdatedMs || Boolean(ws.shouldRestore);
+      forceResync || localUpdatedMs <= 0 || serverMs > localUpdatedMs || Boolean(ws.shouldRestore && serverMs >= localUpdatedMs);
 
     if (!shouldHydrate) {
       if (forceResync) clearPendingServerResync();
@@ -349,7 +418,7 @@ async function attemptSingleWorkspaceRestore(
     persistWorkspaceSnapshotToStorage(
       st,
       serverMs,
-      ws.source || 'server',
+      chosenSource,
       Boolean(ws.evicted || localUpdatedMs <= 0)
     );
     return { outcome: 'hydrated' };

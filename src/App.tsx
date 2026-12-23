@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   AlertTriangle,
   CheckCircle2,
-  Cpu,
   Home,
   LayoutGrid,
   Lock,
@@ -13,16 +12,17 @@ import {
   MapPin,
   Menu,
   Moon,
+  Pause,
   Pencil,
   Phone,
   Radio,
-  Search,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
   Sun,
-  User,
   X,
 } from 'lucide-react';
+import { BottomQuickSearchBar } from './components/BottomQuickSearchBar';
 import {
   INITIAL_ALARMS,
   INITIAL_ALARM_TREND,
@@ -1173,38 +1173,12 @@ export default function App() {
   const [storeModalOpen, setStoreModalOpen] = useState(false);
   const [rebootModalOpen, setRebootModalOpen] = useState(false);
   const [rebootingProgress, setRebootingProgress] = useState<number | null>(null);
-  const [headerQuickSearch, setHeaderQuickSearch] = useState('');
-  const [headerQuickSearchOpen, setHeaderQuickSearchOpen] = useState(false);
-  const headerQuickSearchRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const onOpenStore = () => setStoreModalOpen(true);
     window.addEventListener(OPEN_STORE_LISTING_EVENT, onOpenStore);
     return () => window.removeEventListener(OPEN_STORE_LISTING_EVENT, onOpenStore);
   }, []);
-
-  useEffect(() => {
-    if (!headerQuickSearchOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (
-        headerQuickSearchRef.current &&
-        !headerQuickSearchRef.current.contains(event.target as Node)
-      ) {
-        setHeaderQuickSearchOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setHeaderQuickSearchOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [headerQuickSearchOpen]);
 
   // PON custom thresholds & PON-by-PON bandwidth time series
   const [ponThresholds, setPonThresholds] = useState<PonThresholdConfig>(() => loadPonThresholds());
@@ -1275,7 +1249,148 @@ export default function App() {
   const [autoSyncing, setAutoSyncing] = useState(false);
   const autoSyncInFlightRef = useRef(false);
   const skipWorkspacePersistRef = useRef(false);
+  const workspaceHydratedRef = useRef(false);
+  const triggerLoginResyncRef = useRef<(() => void) | null>(null);
   const [manualSyncTick, setManualSyncTick] = useState(0);
+  const [directorTooltipTiming, setDirectorTooltipTiming] = useState<{
+    delayMs: number;
+    durationMs: number;
+  }>(() => {
+    try {
+      const raw = localStorage.getItem('olt_director_tooltip_timing_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { delayMs?: unknown; durationMs?: unknown };
+        const d = Number(parsed.delayMs);
+        const dur = Number(parsed.durationMs);
+        return {
+          delayMs: Number.isFinite(d) ? Math.min(800, Math.max(0, Math.round(d))) : 180,
+          durationMs: Number.isFinite(dur) ? Math.min(700, Math.max(100, Math.round(dur))) : 280,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { delayMs: 180, durationMs: 280 };
+  });
+
+  useEffect(() => {
+    document.documentElement.style.setProperty(
+      '--director-tooltip-delay',
+      `${directorTooltipTiming.delayMs}ms`
+    );
+    document.documentElement.style.setProperty(
+      '--director-tooltip-duration',
+      `${directorTooltipTiming.durationMs}ms`
+    );
+    try {
+      localStorage.setItem(
+        'olt_director_tooltip_timing_v1',
+        JSON.stringify(directorTooltipTiming)
+      );
+    } catch {
+      // ignore
+    }
+  }, [directorTooltipTiming]);
+
+  const [directorPulseSpeed, setDirectorPulseSpeed] = useState<'fast' | 'normal' | 'slow' | 'off'>(
+    () => {
+      try {
+        const saved = localStorage.getItem('olt_director_pulse_speed_v1');
+        if (saved === 'fast' || saved === 'normal' || saved === 'slow' || saved === 'off') {
+          return saved;
+        }
+      } catch {
+        // ignore
+      }
+      return 'normal';
+    }
+  );
+
+  useEffect(() => {
+    const presetMap = {
+      fast: { pulse: '1.2s', ping: '0.7s' },
+      normal: { pulse: '2.8s', ping: '1.4s' },
+      slow: { pulse: '5.2s', ping: '2.6s' },
+      off: { pulse: '0s', ping: '0s' },
+    } as const;
+    const cfg = presetMap[directorPulseSpeed];
+    document.documentElement.setAttribute('data-director-pulse', directorPulseSpeed);
+    document.documentElement.style.setProperty('--director-pulse-duration', cfg.pulse);
+    document.documentElement.style.setProperty('--director-ping-duration', cfg.ping);
+    try {
+      localStorage.setItem('olt_director_pulse_speed_v1', directorPulseSpeed);
+    } catch {
+      // ignore
+    }
+  }, [directorPulseSpeed]);
+
+  const [headerPing, setHeaderPing] = useState<{
+    ms: number | null;
+    status: 'checking' | 'ok' | 'degraded' | 'offline';
+  }>({ ms: null, status: 'checking' });
+
+  // Measure real round-trip latency to /api/ping for the header bar indicator
+  useEffect(() => {
+    let cancelled = false;
+    let activeController: AbortController | null = null;
+
+    const measurePing = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setHeaderPing({ ms: null, status: 'offline' });
+        return;
+      }
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      try {
+        const res = await fetch('/api/ping', {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        const elapsed = Math.max(
+          1,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt)
+        );
+        if (!res.ok) {
+          setHeaderPing({ ms: elapsed, status: 'degraded' });
+          return;
+        }
+        setHeaderPing({
+          ms: elapsed,
+          status: elapsed > 250 ? 'degraded' : 'ok',
+        });
+      } catch {
+        if (cancelled || controller.signal.aborted) return;
+        setHeaderPing({ ms: null, status: 'offline' });
+      }
+    };
+
+    void measurePing();
+    const intervalId = window.setInterval(() => {
+      void measurePing();
+    }, 15000);
+    const handleVisibility = () => {
+      if (!document.hidden) void measurePing();
+    };
+    const handleOnline = () => void measurePing();
+    const handleOffline = () => setHeaderPing({ ms: null, status: 'offline' });
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      cancelled = true;
+      activeController?.abort();
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   // Case A Google Maps Demo Key quota exceeded banner state
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
@@ -1376,8 +1491,136 @@ export default function App() {
       })
       .catch(() => undefined);
 
-    // Restore workspace state from /api/workspace/restore if browser storage was evicted or outdated
-    const restoreWorkspaceFromServer = async (forceOverride = false) => {
+    // Helper to refresh latest billing snapshot strictly AFTER workspace restore finishes
+    // so customers link to real restored ONUs instead of demo INITIAL_ONUS on a fresh laptop
+    const refreshLatestBillingFromServer = async (
+      restoredOnus?: OnuDevice[],
+      restoredCustomers?: CustomerProfile[]
+    ) => {
+      if (cancelled) return;
+      try {
+        const r = await fetch('/api/billing/latest', {
+          cache: 'no-store',
+          signal: syncAbortController.signal,
+        });
+        if (!r.ok || cancelled) return;
+        const latest = (await r.json().catch(() => null)) as {
+          ok?: boolean;
+          rawText?: string;
+          sessionUrl?: string;
+          billingSummary?: BillingPortalSummary;
+          syncedAt?: string;
+        } | null;
+        if (cancelled || !latest?.ok || !latest.rawText) return;
+        const targetSessionUrl =
+          latest.sessionUrl || latestSyncRefs.current.primaryCustomerUrl;
+        const parsed = parseBillingCustomersText(latest.rawText, targetSessionUrl);
+        if (parsed.rows.length > 0) {
+          const baseOnus =
+            Array.isArray(restoredOnus) && restoredOnus.length > 0
+              ? restoredOnus
+              : latestSyncRefs.current.onus;
+          const baseCustomers =
+            Array.isArray(restoredCustomers) && restoredCustomers.length > 0
+              ? restoredCustomers
+              : latestSyncRefs.current.customers;
+          const linked = autoLinkCustomersWithOnus(
+            parsed.rows,
+            baseOnus,
+            baseCustomers
+          );
+          latestSyncRefs.current.applySync({
+            customers: linked.customers,
+            billingSummary: latest.billingSummary || null,
+            mode: 'replace',
+            silent: true,
+          });
+        } else if (latest.billingSummary) {
+          persistBillingSummary(latest.billingSummary);
+        }
+        if (latest.sessionUrl) {
+          setPrimaryCustomerUrl(latest.sessionUrl);
+          try {
+            localStorage.setItem('olt_primary_customer_url_v1', latest.sessionUrl);
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // Ignore transient billing cache fetch errors
+      }
+    };
+
+    const mergeRemoteSnapshots = <
+      T extends {
+        datasetState?: 'demo' | 'custom' | 'cleared';
+        ports?: OltPort[];
+        onus?: OnuDevice[];
+        customers?: CustomerProfile[];
+        fiberSplitters?: FiberSplitterUnit[];
+        vlans?: VlanEntry[];
+        dbaProfiles?: DbaProfile[];
+        ponThresholds?: PonThresholdConfig;
+        billingSummary?: BillingPortalSummary;
+        discoveredOnus?: DiscoveredOnu[];
+        activeTab?: NavTab;
+        oltPortalUrl?: string;
+        primaryCustomerUrl?: string;
+        snapshotOverflowed?: boolean;
+        updatedAt?: string;
+        updatedAtMs?: number;
+      },
+    >(
+      primary: T,
+      secondary: T | null | undefined
+    ): T => {
+      if (!secondary) return primary;
+      const isCleared = primary.datasetState === 'cleared';
+      const pOnus = Array.isArray(primary.onus) ? primary.onus : [];
+      const sOnus = Array.isArray(secondary.onus) ? secondary.onus : [];
+      const pCusts = Array.isArray(primary.customers) ? primary.customers : [];
+      const sCusts = Array.isArray(secondary.customers) ? secondary.customers : [];
+      return {
+        ...secondary,
+        ...primary,
+        onus: pOnus.length > 0 || isCleared ? primary.onus : sOnus.length > 0 ? secondary.onus : primary.onus,
+        customers:
+          pCusts.length > 0 || isCleared
+            ? primary.customers
+            : sCusts.length > 0
+            ? secondary.customers
+            : primary.customers,
+        ports:
+          Array.isArray(primary.ports) && primary.ports.length > 0
+            ? primary.ports
+            : secondary.ports,
+        fiberSplitters:
+          Array.isArray(primary.fiberSplitters) && primary.fiberSplitters.length > 0
+            ? primary.fiberSplitters
+            : secondary.fiberSplitters,
+        vlans:
+          Array.isArray(primary.vlans) && primary.vlans.length > 0
+            ? primary.vlans
+            : secondary.vlans,
+        dbaProfiles:
+          Array.isArray(primary.dbaProfiles) && primary.dbaProfiles.length > 0
+            ? primary.dbaProfiles
+            : secondary.dbaProfiles,
+        discoveredOnus:
+          Array.isArray(primary.discoveredOnus) && primary.discoveredOnus.length > 0
+            ? primary.discoveredOnus
+            : secondary.discoveredOnus,
+        ponThresholds: primary.ponThresholds || secondary.ponThresholds,
+        billingSummary: primary.billingSummary || secondary.billingSummary,
+        oltPortalUrl: primary.oltPortalUrl || secondary.oltPortalUrl,
+        primaryCustomerUrl: primary.primaryCustomerUrl || secondary.primaryCustomerUrl,
+      };
+    };
+
+    // Restore workspace state from /api/workspace/restore AND fresh Firestore client snapshot
+    const restoreWorkspaceFromServer = async (
+      forceOverride = false
+    ): Promise<{ onus?: OnuDevice[]; customers?: CustomerProfile[] } | undefined> => {
       const localFlag = (() => {
         try {
           return localStorage.getItem('olt_clean_slate_v1');
@@ -1411,7 +1654,7 @@ export default function App() {
       const idToken = auth.currentUser
         ? await auth.currentUser.getIdToken().catch(() => null)
         : null;
-      if (cancelled) return;
+      if (cancelled) return undefined;
 
       const applyChunkedRestoreFallback = async (reason: string): Promise<boolean> => {
         if (cancelled) return false;
@@ -1433,278 +1676,372 @@ export default function App() {
         return true;
       };
 
+      type RestoreSnapshotPayload = {
+        datasetState?: 'demo' | 'custom' | 'cleared';
+        ports?: OltPort[];
+        onus?: OnuDevice[];
+        customers?: CustomerProfile[];
+        fiberSplitters?: FiberSplitterUnit[];
+        vlans?: VlanEntry[];
+        dbaProfiles?: DbaProfile[];
+        ponThresholds?: PonThresholdConfig;
+        billingSummary?: BillingPortalSummary;
+        discoveredOnus?: DiscoveredOnu[];
+        activeTab?: NavTab;
+        oltPortalUrl?: string;
+        primaryCustomerUrl?: string;
+        snapshotOverflowed?: boolean;
+        updatedAt?: string;
+        updatedAtMs?: number;
+      };
+
       const effectiveClientUpdatedAt = forceResync ? '0' : String(localUpdatedMs || '');
-      fetch(
-        `/api/workspace/restore?clientUpdatedAt=${encodeURIComponent(effectiveClientUpdatedAt)}${
-          forceResync ? '&forceResync=1' : ''
-        }`,
-        {
-          cache: 'no-store',
-          headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
-          signal: syncAbortController.signal,
-        }
-      )
-        .then((r) => {
+      try {
+        const ws = (await fetch(
+          `/api/workspace/restore?clientUpdatedAt=${encodeURIComponent(effectiveClientUpdatedAt)}${
+            forceResync ? '&forceResync=1' : ''
+          }`,
+          {
+            cache: 'no-store',
+            headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
+            signal: syncAbortController.signal,
+          }
+        ).then((r) => {
           const ct = (r.headers.get('content-type') || '').toLowerCase();
           if (!r.ok || isInvalidOrPageNotFoundResponse(r.status, ct)) return null;
           return r.json().catch(() => null);
-        })
-        .then(
-          async (
-            ws: {
-              ok?: boolean;
-              source?: string;
-              evicted?: boolean;
-              outdated?: boolean;
-              shouldRestore?: boolean;
-              updatedAt?: string;
-              updatedAtMs?: number;
-              snapshot?: {
-                datasetState?: 'demo' | 'custom' | 'cleared';
-                ports?: OltPort[];
-                onus?: OnuDevice[];
-                customers?: CustomerProfile[];
-                fiberSplitters?: FiberSplitterUnit[];
-                vlans?: VlanEntry[];
-                dbaProfiles?: DbaProfile[];
-                ponThresholds?: PonThresholdConfig;
-                billingSummary?: BillingPortalSummary;
-                discoveredOnus?: DiscoveredOnu[];
-                activeTab?: NavTab;
-                oltPortalUrl?: string;
-                primaryCustomerUrl?: string;
-                updatedAt?: string;
-                updatedAtMs?: number;
-              } | null;
-            } | null
-          ) => {
-            if (cancelled) return;
-            let effectiveWs = ws;
-            if ((!effectiveWs?.ok || !effectiveWs?.snapshot) && auth.currentUser) {
-              try {
-                const clientSnap = await loadWorkspaceSnapshotClientFromFirestore();
-                if (cancelled) return;
-                if (clientSnap.snapshot) {
-                  effectiveWs = {
-                    ok: true,
-                    source: 'firestore-client',
-                    evicted: storageEvicted,
-                    outdated: clientSnap.updatedAtMs > localUpdatedMs,
-                    shouldRestore:
-                      forceResync || storageEvicted || clientSnap.updatedAtMs > localUpdatedMs,
-                    updatedAtMs: clientSnap.updatedAtMs,
-                    snapshot: clientSnap.snapshot as NonNullable<typeof ws>['snapshot'],
-                  };
-                }
-              } catch {
-                // Ignore client Firestore fallback error if unverified or offline
-              }
-            }
-            if (!effectiveWs || !effectiveWs.ok || !effectiveWs.snapshot) {
-              const recoveredFromChunks = await applyChunkedRestoreFallback(
-                effectiveWs ? 'app-workspace-snapshot-missing' : 'app-workspace-restore-http-error'
-              );
-              if (!recoveredFromChunks && forceResync && effectiveWs?.source === 'none') {
-                clearPendingServerResync();
-              }
-              return;
-            }
-            const st = effectiveWs.snapshot;
-            const serverMs =
-              effectiveWs.updatedAtMs ||
-              st.updatedAtMs ||
-              (st.updatedAt ? Date.parse(st.updatedAt) : 0) ||
-              0;
+        })) as {
+          ok?: boolean;
+          source?: string;
+          evicted?: boolean;
+          outdated?: boolean;
+          shouldRestore?: boolean;
+          updatedAt?: string;
+          updatedAtMs?: number;
+          snapshot?: RestoreSnapshotPayload | null;
+        } | null;
 
-            const hasRestorablePayload = Boolean(
-              (st.datasetState && st.datasetState !== 'demo') ||
-                (Array.isArray(st.onus) && st.onus.length > 0) ||
-                (Array.isArray(st.customers) && st.customers.length > 0) ||
-                st.ponThresholds ||
-                st.billingSummary
-            );
-            if (!hasRestorablePayload) {
-              const recoveredFromChunks = await applyChunkedRestoreFallback(
-                'app-workspace-snapshot-empty-payload'
-              );
-              if (!recoveredFromChunks && forceResync) clearPendingServerResync();
-              return;
-            }
+        if (cancelled) return undefined;
 
-            skipWorkspacePersistRef.current = true;
-            if (forceResync) clearPendingServerResync();
+        let chosenSnap: RestoreSnapshotPayload | null =
+          ws?.ok && ws.snapshot ? ws.snapshot : null;
+        let chosenMs = chosenSnap
+          ? ws?.updatedAtMs ||
+            chosenSnap.updatedAtMs ||
+            (chosenSnap.updatedAt ? Date.parse(chosenSnap.updatedAt) : 0) ||
+            0
+          : 0;
+        let chosenSource = ws?.source || 'server-cache';
 
-            if (Array.isArray(st.ports) && st.ports.length > 0) {
-              const savedUplinkCfgs = loadUplinkConfigs();
-              const restoredPorts = (st.ports as OltPort[]).map((p) => {
-                const rawTotalBw = (Number(p.rxMbps) || 0) + (Number(p.txMbps) || 0);
-                const savedLen = savedUplinkCfgs[p.id]?.cableLengthMeters;
-                const candidateLen =
-                  typeof savedLen === 'number' && savedLen > 0
-                    ? Math.round(savedLen)
-                    : p.measuredCableLengthMeters ?? null;
-                const isPollutedLen =
-                  typeof candidateLen === 'number' &&
-                  candidateLen > 2000 &&
-                  rawTotalBw > 2000 &&
-                  Math.abs(candidateLen - Math.round(rawTotalBw)) <= 2;
-                const resolvedLen = isPollutedLen ? null : candidateLen;
-                if (isPollutedLen && savedLen === candidateLen) {
-                  const cfg = savedUplinkCfgs[p.id];
-                  if (cfg) {
-                    saveUplinkConfig(p.id, {
-                      ...cfg,
-                      cableLengthMeters: undefined,
-                      tgHops: undefined,
-                    });
-                  }
-                }
-                const capMbps =
-                  p.group === 'PON'
-                    ? (p.speed || '').includes('2.5G')
-                      ? 2500
-                      : 1250
-                    : isUplinkPort(p)
-                    ? parseUplinkRatedSpeedMbps(p.speed)
-                    : 1000;
-                const peakRate = Math.max(Number(p.rxMbps) || 0, Number(p.txMbps) || 0);
-                const rateScale = capMbps > 0 && peakRate > capMbps ? (capMbps * 0.86) / peakRate : 1;
-                return {
-                  ...p,
-                  rxMbps: Number(((Number(p.rxMbps) || 0) * rateScale).toFixed(1)),
-                  txMbps: Number(((Number(p.txMbps) || 0) * rateScale).toFixed(1)),
-                  measuredCableLengthMeters: resolvedLen,
-                };
-              });
-              setPorts(restoredPorts);
-              try {
-                localStorage.setItem('olt_custom_ports_v1', JSON.stringify(restoredPorts));
-              } catch {
-                // ignore
-              }
-            }
-            if (Array.isArray(st.onus)) {
-              setOnus(st.onus);
-              try {
-                localStorage.setItem('olt_custom_onus_v1', JSON.stringify(st.onus));
-              } catch {
-                // ignore
-              }
-            }
-            if (Array.isArray(st.customers)) {
-              const enhanced = applyLifetimeSpeedPrefs(st.customers);
-              setCustomers(enhanced);
-              try {
-                localStorage.setItem('olt_customers_v1', JSON.stringify(enhanced));
-              } catch {
-                // ignore
-              }
-            }
-            if (Array.isArray(st.fiberSplitters)) {
-              setFiberSplitters(st.fiberSplitters);
-              try {
-                localStorage.setItem('olt_fiber_splitters_v1', JSON.stringify(st.fiberSplitters));
-              } catch {
-                // ignore
-              }
-            }
-            if (Array.isArray(st.vlans) && st.vlans.length > 0) {
-              setVlans(st.vlans);
-              try {
-                localStorage.setItem('olt_vlans_v1', JSON.stringify(st.vlans));
-              } catch {
-                // ignore
-              }
-            }
-            if (Array.isArray(st.dbaProfiles) && st.dbaProfiles.length > 0) {
-              setDbaProfiles(st.dbaProfiles);
-              try {
-                localStorage.setItem('olt_dba_v1', JSON.stringify(st.dbaProfiles));
-              } catch {
-                // ignore
-              }
-            }
-            if (st.ponThresholds) {
-              setPonThresholds(st.ponThresholds);
-              savePonThresholds(st.ponThresholds);
-            }
-            if (st.billingSummary) {
-              persistBillingSummary(st.billingSummary);
-            }
-            if (Array.isArray(st.discoveredOnus)) {
-              const knownMacs = new Set(
-                (Array.isArray(st.onus) ? st.onus : onus)
-                  .map((o) => String(o.mac || '').replace(/[^0-9A-Fa-f]/g, '').toUpperCase())
-                  .filter((h) => h.length === 12)
-              );
-              const filteredPending = st.discoveredOnus.filter((d) => {
-                const hex = String(d.mac || '').replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
-                return hex.length === 12 && !knownMacs.has(hex);
-              });
-              setDiscoveredOnus(filteredPending);
-              try {
-                localStorage.setItem('olt_pending_auth_onus_v1', JSON.stringify(filteredPending));
-              } catch {
-                // ignore
-              }
-            }
-            if (st.oltPortalUrl) setOltPortalUrl(st.oltPortalUrl);
-            if (st.primaryCustomerUrl) {
-              setPrimaryCustomerUrl(st.primaryCustomerUrl);
-              try {
-                localStorage.setItem('olt_primary_customer_url_v1', st.primaryCustomerUrl);
-              } catch {
-                // ignore
-              }
-            }
-            if (st.activeTab) {
-              setActiveTab(st.activeTab);
-              try {
-                localStorage.setItem('olt_active_tab_v1', st.activeTab);
-              } catch {
-                // ignore
-              }
-            }
-            if (st.datasetState) {
-              setDatasetState(st.datasetState);
-              try {
-                localStorage.setItem('olt_clean_slate_v1', st.datasetState);
-              } catch {
-                // ignore
-              }
-            }
-            if (serverMs > 0) {
-              try {
-                localStorage.setItem('olt_workspace_updated_at_v1', String(serverMs));
-              } catch {
-                // ignore
-              }
-            }
-          }
-        )
-        .catch(async (err: unknown) => {
-          if (cancelled || syncAbortController.signal.aborted || isAbortLikeError(err)) {
-            return;
-          }
-          const recoveredFromChunks = await applyChunkedRestoreFallback(
-            'app-workspace-restore-network-error'
-          );
-          if (recoveredFromChunks) return;
-          if (typeof navigator === 'undefined' || navigator.onLine) {
-            recordAppDiagnosticLog({
-              severity: 'ERROR',
-              category: 'sync-failure',
-              module: 'PWA/SYNC',
-              message: `Workspace restore request failed: ${
-                err instanceof Error ? err.message : 'Network error'
-              }`,
-              details: { forceOverride },
+        // Always compare against fresh Firestore client snapshot when signed into Firebase
+        // even if server-cache returned ok: true, so laptop login sees the latest cloud data
+        if (auth.currentUser) {
+          try {
+            const clientSnap = await loadWorkspaceSnapshotClientFromFirestore({
+              preferServer: true,
             });
+            if (cancelled) return undefined;
+            const fsSnap = clientSnap.snapshot as RestoreSnapshotPayload | null;
+            const fsHasCore = Boolean(
+              fsSnap &&
+                ((fsSnap.datasetState && fsSnap.datasetState !== 'demo') ||
+                  (Array.isArray(fsSnap.onus) && fsSnap.onus.length > 0) ||
+                  (Array.isArray(fsSnap.customers) && fsSnap.customers.length > 0) ||
+                  fsSnap.ponThresholds ||
+                  fsSnap.billingSummary)
+            );
+            if (fsSnap && fsHasCore) {
+              if (!chosenSnap || clientSnap.updatedAtMs > chosenMs) {
+                chosenSnap = mergeRemoteSnapshots(fsSnap, chosenSnap);
+                chosenMs = Math.max(clientSnap.updatedAtMs, chosenMs);
+                chosenSource = 'firestore-client';
+              } else {
+                chosenSnap = mergeRemoteSnapshots(chosenSnap, fsSnap);
+              }
+            }
+          } catch {
+            // Ignore client Firestore fallback error if unverified or offline
           }
-        });
+        }
+
+        if (!chosenSnap) {
+          const recoveredFromChunks = await applyChunkedRestoreFallback(
+            ws ? 'app-workspace-snapshot-missing' : 'app-workspace-restore-http-error'
+          );
+          if (!recoveredFromChunks && forceResync && ws?.source === 'none') {
+            clearPendingServerResync();
+          }
+          return undefined;
+        }
+
+        const st = chosenSnap;
+        const serverMs = chosenMs;
+        const hasRestorablePayload = Boolean(
+          (st.datasetState && st.datasetState !== 'demo') ||
+            (Array.isArray(st.onus) && st.onus.length > 0) ||
+            (Array.isArray(st.customers) && st.customers.length > 0) ||
+            st.ponThresholds ||
+            st.billingSummary
+        );
+        if (!hasRestorablePayload) {
+          const recoveredFromChunks = await applyChunkedRestoreFallback(
+            'app-workspace-snapshot-empty-payload'
+          );
+          if (!recoveredFromChunks && forceResync) clearPendingServerResync();
+          return undefined;
+        }
+
+        const isLocalNewer =
+          !forceResync &&
+          !storageEvicted &&
+          localUpdatedMs > 0 &&
+          serverMs > 0 &&
+          serverMs <= localUpdatedMs;
+        if (isLocalNewer) {
+          if (forceResync) clearPendingServerResync();
+          return undefined;
+        }
+
+        // If the chosen cloud snapshot was truncated/overflowed, check chunks for complete records
+        const looksTruncated =
+          chosenSource === 'firestore-client' &&
+          Boolean(
+            st.snapshotOverflowed ||
+              (Array.isArray(st.onus) && st.onus.length >= 450) ||
+              (Array.isArray(st.customers) && st.customers.length >= 550)
+          );
+
+        skipWorkspacePersistRef.current = true;
+        if (forceResync) clearPendingServerResync();
+
+        if (Array.isArray(st.ports) && st.ports.length > 0) {
+          const savedUplinkCfgs = loadUplinkConfigs();
+          const restoredPorts = (st.ports as OltPort[]).map((p) => {
+            const rawTotalBw = (Number(p.rxMbps) || 0) + (Number(p.txMbps) || 0);
+            const savedLen = savedUplinkCfgs[p.id]?.cableLengthMeters;
+            const candidateLen =
+              typeof savedLen === 'number' && savedLen > 0
+                ? Math.round(savedLen)
+                : p.measuredCableLengthMeters ?? null;
+            const isPollutedLen =
+              typeof candidateLen === 'number' &&
+              candidateLen > 2000 &&
+              rawTotalBw > 2000 &&
+              Math.abs(candidateLen - Math.round(rawTotalBw)) <= 2;
+            const resolvedLen = isPollutedLen ? null : candidateLen;
+            if (isPollutedLen && savedLen === candidateLen) {
+              const cfg = savedUplinkCfgs[p.id];
+              if (cfg) {
+                saveUplinkConfig(p.id, {
+                  ...cfg,
+                  cableLengthMeters: undefined,
+                  tgHops: undefined,
+                });
+              }
+            }
+            const capMbps =
+              p.group === 'PON'
+                ? (p.speed || '').includes('2.5G')
+                  ? 2500
+                  : 1250
+                : isUplinkPort(p)
+                ? parseUplinkRatedSpeedMbps(p.speed)
+                : 1000;
+            const peakRate = Math.max(Number(p.rxMbps) || 0, Number(p.txMbps) || 0);
+            const rateScale = capMbps > 0 && peakRate > capMbps ? (capMbps * 0.86) / peakRate : 1;
+            return {
+              ...p,
+              rxMbps: Number(((Number(p.rxMbps) || 0) * rateScale).toFixed(1)),
+              txMbps: Number(((Number(p.txMbps) || 0) * rateScale).toFixed(1)),
+              measuredCableLengthMeters: resolvedLen,
+            };
+          });
+          setPorts(restoredPorts);
+          try {
+            localStorage.setItem('olt_custom_ports_v1', JSON.stringify(restoredPorts));
+          } catch {
+            // ignore
+          }
+        }
+        const isCleared = st.datasetState === 'cleared';
+        let restoredOnusResult: OnuDevice[] | undefined;
+        let restoredCustomersResult: CustomerProfile[] | undefined;
+        if (Array.isArray(st.onus) && (st.onus.length > 0 || isCleared)) {
+          restoredOnusResult = st.onus;
+          setOnus(st.onus);
+          try {
+            localStorage.setItem('olt_custom_onus_v1', JSON.stringify(st.onus));
+          } catch {
+            // ignore
+          }
+        }
+        if (Array.isArray(st.customers) && (st.customers.length > 0 || isCleared)) {
+          const enhanced = applyLifetimeSpeedPrefs(st.customers);
+          restoredCustomersResult = enhanced;
+          setCustomers(enhanced);
+          try {
+            localStorage.setItem('olt_customers_v1', JSON.stringify(enhanced));
+          } catch {
+            // ignore
+          }
+        }
+        if (Array.isArray(st.fiberSplitters)) {
+          setFiberSplitters(st.fiberSplitters);
+          try {
+            localStorage.setItem('olt_fiber_splitters_v1', JSON.stringify(st.fiberSplitters));
+          } catch {
+            // ignore
+          }
+        }
+        if (Array.isArray(st.vlans) && st.vlans.length > 0) {
+          setVlans(st.vlans);
+          try {
+            localStorage.setItem('olt_vlans_v1', JSON.stringify(st.vlans));
+          } catch {
+            // ignore
+          }
+        }
+        if (Array.isArray(st.dbaProfiles) && st.dbaProfiles.length > 0) {
+          setDbaProfiles(st.dbaProfiles);
+          try {
+            localStorage.setItem('olt_dba_v1', JSON.stringify(st.dbaProfiles));
+          } catch {
+            // ignore
+          }
+        }
+        if (st.ponThresholds) {
+          setPonThresholds(st.ponThresholds);
+          savePonThresholds(st.ponThresholds);
+        }
+        if (st.billingSummary) {
+          persistBillingSummary(st.billingSummary);
+        }
+        if (Array.isArray(st.discoveredOnus)) {
+          const knownMacs = new Set(
+            (Array.isArray(st.onus) ? st.onus : onus)
+              .map((o) => String(o.mac || '').replace(/[^0-9A-Fa-f]/g, '').toUpperCase())
+              .filter((h) => h.length === 12)
+          );
+          const filteredPending = st.discoveredOnus.filter((d) => {
+            const hex = String(d.mac || '').replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
+            return hex.length === 12 && !knownMacs.has(hex);
+          });
+          setDiscoveredOnus(filteredPending);
+          try {
+            localStorage.setItem('olt_pending_auth_onus_v1', JSON.stringify(filteredPending));
+          } catch {
+            // ignore
+          }
+        }
+        if (st.oltPortalUrl) setOltPortalUrl(st.oltPortalUrl);
+        if (st.primaryCustomerUrl) {
+          setPrimaryCustomerUrl(st.primaryCustomerUrl);
+          try {
+            localStorage.setItem('olt_primary_customer_url_v1', st.primaryCustomerUrl);
+          } catch {
+            // ignore
+          }
+        }
+        if (st.activeTab) {
+          setActiveTab(st.activeTab);
+          try {
+            localStorage.setItem('olt_active_tab_v1', st.activeTab);
+          } catch {
+            // ignore
+          }
+        }
+        if (st.datasetState) {
+          setDatasetState(st.datasetState);
+          try {
+            localStorage.setItem('olt_clean_slate_v1', st.datasetState);
+          } catch {
+            // ignore
+          }
+        }
+        if (serverMs > 0) {
+          try {
+            localStorage.setItem('olt_workspace_updated_at_v1', String(serverMs));
+          } catch {
+            // ignore
+          }
+        }
+        if (looksTruncated) {
+          void applyChunkedRestoreFallback('app-firestore-snapshot-overflowed');
+        }
+        return { onus: restoredOnusResult, customers: restoredCustomersResult };
+      } catch (err: unknown) {
+        if (cancelled || syncAbortController.signal.aborted || isAbortLikeError(err)) {
+          return undefined;
+        }
+        const recoveredFromChunks = await applyChunkedRestoreFallback(
+          'app-workspace-restore-network-error'
+        );
+        if (recoveredFromChunks) return undefined;
+        if (typeof navigator === 'undefined' || navigator.onLine) {
+          recordAppDiagnosticLog({
+            severity: 'ERROR',
+            category: 'sync-failure',
+            module: 'PWA/SYNC',
+            message: `Workspace restore request failed: ${
+              err instanceof Error ? err.message : 'Network error'
+            }`,
+            details: { forceOverride },
+          });
+        }
+        return undefined;
+      } finally {
+        if (!cancelled) {
+          workspaceHydratedRef.current = true;
+        }
+      }
     };
 
-    void restoreWorkspaceFromServer();
+    const runFullLoginSync = () => {
+      if (cancelled) return;
+      void restoreWorkspaceFromServer(true).then((restored) => {
+        if (!cancelled) {
+          void refreshLatestBillingFromServer(restored?.onus, restored?.customers);
+        }
+      });
+      void fetchOrgStateFromServer().then((srv) => {
+        if (cancelled || !srv) return;
+        if (srv.company) {
+          setCompanySettings(srv.company);
+          saveCompanySettings(srv.company);
+        }
+        if (srv.profiles && srv.profiles.length > 0) {
+          setTeamProfiles(srv.profiles);
+          saveTeamProfiles(srv.profiles);
+        }
+      });
+      if (auth.currentUser) {
+        void loadCompanyProfileFromFirestore()
+          .then((cloudCompany) => {
+            if (!cancelled && cloudCompany) {
+              setCompanySettings(cloudCompany);
+              saveCompanySettings(cloudCompany);
+            }
+          })
+          .catch(() => undefined);
+        void loadTeamProfilesFromFirestore()
+          .then((cloudProfiles) => {
+            if (!cancelled && cloudProfiles && cloudProfiles.length > 0) {
+              setTeamProfiles(cloudProfiles);
+              saveTeamProfiles(cloudProfiles);
+            }
+          })
+          .catch(() => undefined);
+      }
+    };
+    triggerLoginResyncRef.current = runFullLoginSync;
+
+    // Wait for initial workspace restore before running /api/billing/latest
+    void restoreWorkspaceFromServer().then((restored) => {
+      if (!cancelled) {
+        void refreshLatestBillingFromServer(restored?.onus, restored?.customers);
+      }
+    });
+
     const handleServerAwake = () => {
       if (!cancelled) {
         void restoreWorkspaceFromServer();
@@ -1712,10 +2049,14 @@ export default function App() {
     };
     const handleRecoverConnection = () => {
       if (!cancelled) {
-        void restoreWorkspaceFromServer(true);
+        void restoreWorkspaceFromServer(true).then((restored) => {
+          if (!cancelled) {
+            void refreshLatestBillingFromServer(restored?.onus, restored?.customers);
+          }
+        });
       }
     };
-    const handleChunkedRestoreApplied = () => {
+    const handleStorageSyncedFromPremount = () => {
       if (cancelled) return;
       try {
         const rawOnus = localStorage.getItem('olt_custom_onus_v1');
@@ -1734,7 +2075,10 @@ export default function App() {
             setCustomers(safeNormalizeCustomersForRuntime(parsedCusts));
           }
         }
-        setDatasetState('custom');
+        const rawFlag = localStorage.getItem('olt_clean_slate_v1');
+        if (rawFlag === 'custom' || rawFlag === 'cleared') {
+          setDatasetState(rawFlag);
+        }
         setHealthCheckReport(runLocalStorageHealthCheck());
       } catch {
         // Ignore storage parse error
@@ -1742,67 +2086,31 @@ export default function App() {
     };
     window.addEventListener('olt-server-awake', handleServerAwake);
     window.addEventListener('olt-recover-connection', handleRecoverConnection);
-    window.addEventListener('olt-workspace-synced', handleRecoverConnection);
-    window.addEventListener('olt-chunked-restore-applied', handleChunkedRestoreApplied);
+    window.addEventListener('olt-workspace-synced', handleStorageSyncedFromPremount);
+    window.addEventListener('olt-chunked-restore-applied', handleStorageSyncedFromPremount);
 
     let lastRestoredUid: string | null = auth.currentUser?.uid ?? null;
     const unsubAuthRestore = onAuthStateChanged(auth, (fbUser) => {
       if (!cancelled && fbUser && fbUser.uid !== lastRestoredUid) {
         lastRestoredUid = fbUser.uid;
-        void restoreWorkspaceFromServer();
+        void restoreWorkspaceFromServer(true).then((restored) => {
+          if (!cancelled) {
+            void refreshLatestBillingFromServer(restored?.onus, restored?.customers);
+          }
+        });
       } else if (!fbUser) {
         lastRestoredUid = null;
       }
     });
 
-    fetch('/api/billing/latest')
-      .then((r) => r.json())
-      .then(
-        (latest: {
-          ok?: boolean;
-          rawText?: string;
-          sessionUrl?: string;
-          billingSummary?: BillingPortalSummary;
-          syncedAt?: string;
-        }) => {
-          if (cancelled || !latest?.ok || !latest.rawText) return;
-          const targetSessionUrl =
-            latest.sessionUrl || latestSyncRefs.current.primaryCustomerUrl;
-          const parsed = parseBillingCustomersText(latest.rawText, targetSessionUrl);
-          if (parsed.rows.length > 0) {
-            const linked = autoLinkCustomersWithOnus(
-              parsed.rows,
-              latestSyncRefs.current.onus,
-              latestSyncRefs.current.customers
-            );
-            latestSyncRefs.current.applySync({
-              customers: linked.customers,
-              billingSummary: latest.billingSummary || null,
-              mode: 'replace',
-              silent: true,
-            });
-          } else if (latest.billingSummary) {
-            persistBillingSummary(latest.billingSummary);
-          }
-          if (latest.sessionUrl) {
-            setPrimaryCustomerUrl(latest.sessionUrl);
-            try {
-              localStorage.setItem('olt_primary_customer_url_v1', latest.sessionUrl);
-            } catch {
-              // ignore
-            }
-          }
-        }
-      )
-      .catch(() => undefined);
-
     return () => {
       cancelled = true;
+      triggerLoginResyncRef.current = null;
       unsubAuthRestore();
       window.removeEventListener('olt-server-awake', handleServerAwake);
       window.removeEventListener('olt-recover-connection', handleRecoverConnection);
-      window.removeEventListener('olt-workspace-synced', handleRecoverConnection);
-      window.removeEventListener('olt-chunked-restore-applied', handleChunkedRestoreApplied);
+      window.removeEventListener('olt-workspace-synced', handleStorageSyncedFromPremount);
+      window.removeEventListener('olt-chunked-restore-applied', handleStorageSyncedFromPremount);
       syncAbortController.abort();
     };
   }, []);
@@ -4275,6 +4583,7 @@ export default function App() {
 
   // Persist active workspace state to server backup (and throttled Firestore backup) without firing on tab switches
   useEffect(() => {
+    if (!workspaceHydratedRef.current) return;
     if (datasetState === 'demo') return;
     if (hasPendingServerResync()) return;
     if (skipWorkspacePersistRef.current) {
@@ -4468,6 +4777,9 @@ export default function App() {
       }
     }
     setMobileSidebarOpen(false);
+    // Force a fresh server + Firestore workspace/billing/org sync on login
+    // so logging in from a laptop always displays up-to-date information
+    triggerLoginResyncRef.current?.();
     appendSyslog(
       'INFO',
       'AUTH',
@@ -5778,164 +6090,6 @@ export default function App() {
     [fieldHubState.tasks]
   );
 
-  const headerSearchResults = useMemo(() => {
-    const rawQuery = headerQuickSearch.trim();
-    if (!rawQuery) {
-      return {
-        query: '',
-        customers: [] as Array<{
-          customer: CustomerProfile;
-          linkedOnu: OnuDevice | null;
-          matchTag: string;
-        }>,
-        onus: [] as Array<{
-          onu: OnuDevice;
-          linkedCustomer: CustomerProfile | null;
-          matchTag: string;
-        }>,
-        totalCustomers: 0,
-        totalOnus: 0,
-      };
-    }
-
-    const q = rawQuery.toLowerCase();
-    const qCompact = q.replace(/[:\-\s.]/g, '');
-    const qDigits = q.replace(/\D/g, '');
-    const normMac = (v?: string | null) => (v || '').toLowerCase().replace(/[:\-\s.]/g, '');
-
-    const matchText = (val?: string | null): boolean => {
-      if (!val) return false;
-      const lower = val.toLowerCase();
-      if (lower.includes(q)) return true;
-      if (qCompact.length >= 2 && lower.replace(/[:\-\s.]/g, '').includes(qCompact)) return true;
-      return false;
-    };
-
-    const matchPhone = (val?: string | null): boolean => {
-      if (!val) return false;
-      if (val.toLowerCase().includes(q)) return true;
-      if (qDigits.length >= 3 && val.replace(/\D/g, '').includes(qDigits)) return true;
-      return false;
-    };
-
-    const onuById = new Map<string, OnuDevice>();
-    const onuByMac = new Map<string, OnuDevice>();
-    for (const onu of onus) {
-      onuById.set(onu.id, onu);
-      const macKey = normMac(onu.mac);
-      if (macKey) onuByMac.set(macKey, onu);
-      if (onu.clientMacs) {
-        for (const cm of onu.clientMacs) {
-          const cmKey = normMac(cm);
-          if (cmKey && !onuByMac.has(cmKey)) onuByMac.set(cmKey, onu);
-        }
-      }
-    }
-
-    const customerByOnuId = new Map<string, CustomerProfile>();
-    const customerByMac = new Map<string, CustomerProfile>();
-    for (const c of customers) {
-      if (c.linkedOnuId && !customerByOnuId.has(c.linkedOnuId)) {
-        customerByOnuId.set(c.linkedOnuId, c);
-      }
-      const rMac = normMac(c.routerMac);
-      if (rMac && !customerByMac.has(rMac)) {
-        customerByMac.set(rMac, c);
-      }
-    }
-
-    const matchedCustomers: Array<{
-      customer: CustomerProfile;
-      linkedOnu: OnuDevice | null;
-      matchTag: string;
-    }> = [];
-
-    for (const c of customers) {
-      const linkedOnu =
-        (c.linkedOnuId ? onuById.get(c.linkedOnuId) : undefined) ||
-        (c.routerMac ? onuByMac.get(normMac(c.routerMac)) : undefined) ||
-        null;
-
-      let matchTag = '';
-      if (matchPhone(c.phone)) {
-        matchTag = 'Phone';
-      } else if (matchText(c.routerMac)) {
-        matchTag = 'Router MAC';
-      } else if (
-        matchText(c.sessionIp) ||
-        matchText(c.remoteRouter?.accessHost) ||
-        matchText(c.remoteRouter?.lanIp)
-      ) {
-        matchTag = 'IP';
-      } else if (
-        linkedOnu &&
-        (matchText(linkedOnu.mac) ||
-          (linkedOnu.clientMacs || []).some((m) => matchText(m)) ||
-          matchText(linkedOnu.ip) ||
-          matchText(linkedOnu.sn))
-      ) {
-        matchTag = 'ONU Link';
-      } else if (matchText(c.customerCode) || matchText(c.fullName)) {
-        matchTag = 'Customer';
-      }
-
-      if (matchTag) {
-        matchedCustomers.push({ customer: c, linkedOnu, matchTag });
-      }
-    }
-
-    const matchedOnus: Array<{
-      onu: OnuDevice;
-      linkedCustomer: CustomerProfile | null;
-      matchTag: string;
-    }> = [];
-
-    for (const o of onus) {
-      let linkedCustomer = customerByOnuId.get(o.id) || customerByMac.get(normMac(o.mac)) || null;
-      if (!linkedCustomer && o.clientMacs) {
-        for (const cm of o.clientMacs) {
-          const found = customerByMac.get(normMac(cm));
-          if (found) {
-            linkedCustomer = found;
-            break;
-          }
-        }
-      }
-
-      let matchTag = '';
-      if (matchText(o.mac)) {
-        matchTag = 'ONU MAC';
-      } else if ((o.clientMacs || []).some((m) => matchText(m))) {
-        matchTag = 'Router MAC';
-      } else if (matchText(o.ip)) {
-        matchTag = 'IP';
-      } else if (
-        linkedCustomer &&
-        (matchPhone(linkedCustomer.phone) ||
-          matchText(linkedCustomer.sessionIp) ||
-          matchText(linkedCustomer.routerMac))
-      ) {
-        matchTag = matchPhone(linkedCustomer.phone) ? 'Phone' : 'Client';
-      } else if (matchText(o.sn)) {
-        matchTag = 'SN';
-      } else if (matchText(o.name) || matchText(o.ponPortId)) {
-        matchTag = 'ONU';
-      }
-
-      if (matchTag) {
-        matchedOnus.push({ onu: o, linkedCustomer, matchTag });
-      }
-    }
-
-    return {
-      query: rawQuery,
-      customers: matchedCustomers.slice(0, 6),
-      onus: matchedOnus.slice(0, 6),
-      totalCustomers: matchedCustomers.length,
-      totalOnus: matchedOnus.length,
-    };
-  }, [headerQuickSearch, customers, onus]);
-
   if (storeLandingActive) {
     return (
       <Suspense fallback={null}>
@@ -5982,7 +6136,7 @@ export default function App() {
         onOpenProfileSettings={() => handleOpenProfileSettings('my-profile')}
       />
 
-      <div className="flex-1 min-w-0 flex flex-col pb-16">
+      <div className="flex-1 min-w-0 flex flex-col pb-28 lg:pb-16">
         {/* Persistent Company Branding Top Bar (Visible Across All Screens; Editable Only by Admin) */}
         <div
           aria-label="Company information banner"
@@ -6018,11 +6172,102 @@ export default function App() {
                     className="director-green-glow-pulse inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/50 ring-1 ring-emerald-400/25 text-[11.5px] font-semibold text-emerald-300 truncate cursor-help transition-all duration-300 hover:bg-emerald-500/18 hover:border-emerald-300/80 hover:ring-emerald-400/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
                   >
                     <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                      <span className="director-ping-dot absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
                       <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
                     </span>
                     <span className="truncate">পরিচালক: {companySettings.directorName}</span>
                   </span>
+                  <select
+                    value={directorPulseSpeed}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === 'fast' || val === 'normal' || val === 'slow' || val === 'off') {
+                        setDirectorPulseSpeed(val);
+                      }
+                    }}
+                    aria-label="Director glow pulse speed"
+                    title={
+                      lang === 'bn'
+                        ? 'গ্রিন গ্লো পালস স্পিড পরিবর্তন করুন'
+                        : 'Adjust director green glow pulsing frequency'
+                    }
+                    className="h-[22px] pl-1.5 pr-1 rounded-full bg-[#080D1A] border border-emerald-500/35 text-[10.5px] font-mono font-medium text-emerald-300 hover:border-emerald-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 cursor-pointer shrink-0 transition-colors"
+                  >
+                    <option value="fast" className="bg-[#0D1426] text-slate-100">
+                      Fast (1.2s)
+                    </option>
+                    <option value="normal" className="bg-[#0D1426] text-slate-100">
+                      Normal (2.8s)
+                    </option>
+                    <option value="slow" className="bg-[#0D1426] text-slate-100">
+                      Slow (5.2s)
+                    </option>
+                    <option value="off" className="bg-[#0D1426] text-slate-100">
+                      Pulse Off
+                    </option>
+                  </select>
+                  {(() => {
+                    const sec = Math.max(0, Math.floor(systemInfo.uptimeSeconds || 0));
+                    const d = Math.floor(sec / 86400);
+                    const h = Math.floor((sec % 86400) / 3600);
+                    const m = Math.floor((sec % 3600) / 60);
+                    const s = sec % 60;
+                    const pad = (n: number) => String(n).padStart(2, '0');
+                    const uptimeText =
+                      sec > 0 ? `${d}d ${pad(h)}h ${pad(m)}m ${pad(s)}s` : 'Starting';
+
+                    const pingColorClass =
+                      headerPing.status === 'offline'
+                        ? 'text-rose-300'
+                        : headerPing.status === 'degraded' || (headerPing.ms !== null && headerPing.ms >= 100)
+                        ? 'text-amber-300'
+                        : headerPing.status === 'checking'
+                        ? 'text-slate-400'
+                        : 'text-emerald-300';
+                    const pingDotClass =
+                      headerPing.status === 'offline'
+                        ? 'bg-rose-400'
+                        : headerPing.status === 'degraded' || (headerPing.ms !== null && headerPing.ms >= 100)
+                        ? 'bg-amber-400'
+                        : headerPing.status === 'checking'
+                        ? 'bg-slate-400'
+                        : 'bg-emerald-400';
+                    const pingLabel =
+                      headerPing.status === 'offline'
+                        ? 'Offline'
+                        : headerPing.ms !== null
+                        ? `${headerPing.ms} ms`
+                        : '...';
+
+                    return (
+                      <>
+                        <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
+                          ·
+                        </span>
+                        <span
+                          title={
+                            headerPing.status === 'offline'
+                              ? 'Server ping unreachable'
+                              : `Live server round-trip latency: ${pingLabel}`
+                          }
+                          className={`inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums whitespace-nowrap ${pingColorClass}`}
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${pingDotClass}`} aria-hidden="true" />
+                          <span>{pingLabel}</span>
+                        </span>
+                        <span className="text-slate-600" aria-hidden="true">
+                          ·
+                        </span>
+                        <span
+                          title={`Active system uptime (${systemInfo.hostname})`}
+                          className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums text-cyan-300 whitespace-nowrap"
+                        >
+                          <span className="text-slate-400 font-sans text-[10.5px]">Up</span>
+                          <span>{uptimeText}</span>
+                        </span>
+                      </>
+                    );
+                  })()}
                   {isReadOnlyProfile && (
                     <>
                       <span className="text-slate-600 hidden sm:inline" aria-hidden="true">
@@ -6159,7 +6404,7 @@ export default function App() {
                     <div
                       id="director-contact-status-tooltip"
                       role="tooltip"
-                      className="pointer-events-none opacity-0 translate-y-1 group-hover/director:opacity-100 group-hover/director:translate-y-0 group-focus-within/director:opacity-100 group-focus-within/director:translate-y-0 transition-all duration-200 absolute left-0 top-full mt-2 z-50 w-80 sm:w-[410px] max-w-[calc(100vw-2rem)] rounded-xl bg-[#0D1426] border border-emerald-400/50 ring-1 ring-emerald-400/20 shadow-[0_18px_40px_-12px_rgba(16,185,129,0.5)] p-3.5 text-left"
+                      className="director-telemetry-tooltip pointer-events-none opacity-0 translate-y-1.5 scale-[0.98] group-hover/director:opacity-100 group-hover/director:translate-y-0 group-hover/director:scale-100 group-focus-within/director:opacity-100 group-focus-within/director:translate-y-0 group-focus-within/director:scale-100 absolute left-0 top-full mt-2 z-50 w-80 sm:w-[410px] max-w-[calc(100vw-2rem)] rounded-xl bg-[#0D1426] border border-emerald-400/50 ring-1 ring-emerald-400/20 shadow-[0_18px_40px_-12px_rgba(16,185,129,0.5)] p-3.5 text-left before:content-[''] before:absolute before:-top-2.5 before:left-0 before:right-0 before:h-3"
                     >
                       <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800">
                         <div className="min-w-0">
@@ -6328,6 +6573,90 @@ export default function App() {
                         </div>
                       </div>
 
+                      <div className="mt-2.5 pt-2 border-t border-slate-800/80 space-y-2 text-[10px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-400 font-medium">Tooltip Speed</span>
+                          <div className="inline-flex items-center rounded-md bg-[#080D1A] border border-slate-700/80 p-0.5">
+                            {(
+                              [
+                                { id: 'snappy', label: 'Snappy', delayMs: 40, durationMs: 140 },
+                                { id: 'smooth', label: 'Smooth', delayMs: 220, durationMs: 360 },
+                              ] as const
+                            ).map((preset) => {
+                              const isActive =
+                                directorTooltipTiming.delayMs === preset.delayMs &&
+                                directorTooltipTiming.durationMs === preset.durationMs;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  aria-pressed={isActive}
+                                  onClick={() =>
+                                    setDirectorTooltipTiming({
+                                      delayMs: preset.delayMs,
+                                      durationMs: preset.durationMs,
+                                    })
+                                  }
+                                  className={`px-2 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                                    isActive
+                                      ? preset.id === 'snappy'
+                                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                                        : 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/40'
+                                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                                  }`}
+                                >
+                                  {preset.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <label className="space-y-1 text-slate-400">
+                            <span className="flex items-center justify-between font-mono tabular-nums">
+                              <span className="font-sans">Hover Delay</span>
+                              <span className="text-emerald-300">{directorTooltipTiming.delayMs}ms</span>
+                            </span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={800}
+                              step={20}
+                              value={directorTooltipTiming.delayMs}
+                              onChange={(e) =>
+                                setDirectorTooltipTiming((prev) => ({
+                                  ...prev,
+                                  delayMs: Number(e.target.value),
+                                }))
+                              }
+                              aria-label="Tooltip hover delay in milliseconds"
+                              className="w-full h-1.5 rounded-lg bg-slate-800 accent-emerald-400 cursor-pointer"
+                            />
+                          </label>
+                          <label className="space-y-1 text-slate-400">
+                            <span className="flex items-center justify-between font-mono tabular-nums">
+                              <span className="font-sans">Transition</span>
+                              <span className="text-cyan-300">{directorTooltipTiming.durationMs}ms</span>
+                            </span>
+                            <input
+                              type="range"
+                              min={100}
+                              max={700}
+                              step={20}
+                              value={directorTooltipTiming.durationMs}
+                              onChange={(e) =>
+                                setDirectorTooltipTiming((prev) => ({
+                                  ...prev,
+                                  durationMs: Number(e.target.value),
+                                }))
+                              }
+                              aria-label="Tooltip transition duration in milliseconds"
+                              className="w-full h-1.5 rounded-lg bg-slate-800 accent-cyan-400 cursor-pointer"
+                            />
+                          </label>
+                        </div>
+                      </div>
+
                       <p className="mt-2 pt-1.5 border-t border-slate-800/80 text-[10px] text-slate-400">
                         কল করতে মোবাইল নম্বরে বা ইমেইল করতে ঠিকানায় ক্লিক করুন।
                       </p>
@@ -6337,298 +6666,79 @@ export default function App() {
               </div>
             </div>
 
-            {/* Live Inline Search for Customers & ONUs (MAC, IP, Phone) */}
-            <div
-              ref={headerQuickSearchRef}
-              className="relative w-full lg:w-auto lg:flex-1 lg:max-w-md min-w-[220px] order-3 lg:order-2"
-            >
-              <div className="flex items-center gap-2 min-h-[36px] px-2.5 py-1 rounded-xl bg-[#0B1221] border border-slate-700/85 focus-within:border-cyan-400/80 focus-within:ring-2 focus-within:ring-cyan-400/20 transition-all">
-                <Search className="w-3.5 h-3.5 text-cyan-400 shrink-0" aria-hidden="true" />
-                <input
-                  type="text"
-                  value={headerQuickSearch}
-                  onChange={(e) => {
-                    setHeaderQuickSearch(e.target.value);
-                    setHeaderQuickSearchOpen(true);
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="inline-flex items-center rounded-lg overflow-hidden border border-slate-700/80 bg-[#0F172A]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !livePolling;
+                    handleToggleLivePolling();
+                    notify(
+                      next
+                        ? lang === 'bn'
+                          ? 'লাইভ পোলিং চালু করা হয়েছে।'
+                          : 'Live polling mode enabled.'
+                        : lang === 'bn'
+                        ? 'ম্যানুয়াল রিফ্রেশ মোড চালু করা হয়েছে।'
+                        : 'Manual refresh mode enabled.'
+                    );
                   }}
-                  onFocus={() => {
-                    if (headerQuickSearch.trim()) setHeaderQuickSearchOpen(true);
-                  }}
-                  placeholder={
-                    lang === 'bn'
-                      ? 'MAC, IP বা ফোন নম্বর দিয়ে খুঁজুন...'
-                      : 'Search customers & ONUs by MAC, IP, phone...'
+                  aria-pressed={livePolling}
+                  title={
+                    livePolling
+                      ? lang === 'bn'
+                        ? 'ম্যানুয়াল রিফ্রেশ মোডে যেতে ক্লিক করুন'
+                        : 'Switch to manual refresh mode'
+                      : lang === 'bn'
+                      ? 'লাইভ পোলিং চালু করতে ক্লিক করুন'
+                      : 'Switch to live polling mode'
                   }
-                  aria-label="Search customers and ONUs by MAC, IP, or phone number"
-                  className="w-full bg-transparent text-xs text-white placeholder:text-slate-400 focus:outline-none font-mono"
-                />
-                {headerQuickSearch.trim() && (
-                  <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 shrink-0">
-                    {headerSearchResults.totalCustomers + headerSearchResults.totalOnus}
-                  </span>
-                )}
-                {headerQuickSearch && (
+                  className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset ${
+                    livePolling
+                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 focus-visible:ring-emerald-400'
+                      : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 focus-visible:ring-amber-400'
+                  }`}
+                >
+                  {livePolling ? (
+                    <>
+                      <span className="relative flex h-1.5 w-1.5 shrink-0" aria-hidden="true">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                        <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
+                      </span>
+                      <Radio className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>{lang === 'bn' ? 'লাইভ' : 'Live Poll'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>{lang === 'bn' ? 'ম্যানুয়াল' : 'Manual'}</span>
+                    </>
+                  )}
+                </button>
+                {!livePolling && (
                   <button
                     type="button"
                     onClick={() => {
-                      setHeaderQuickSearch('');
-                      setHeaderQuickSearchOpen(false);
+                      setManualSyncTick((t) => t + 1);
+                      notify(
+                        lang === 'bn'
+                          ? 'ডেটা রিফ্রেশ করা হচ্ছে...'
+                          : 'Manual refresh triggered.'
+                      );
                     }}
-                    aria-label="Clear quick search"
-                    className="p-0.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer transition-colors shrink-0"
+                    disabled={autoSyncing}
+                    title={lang === 'bn' ? 'এখনই রিফ্রেশ করুন' : 'Refresh now'}
+                    aria-label={lang === 'bn' ? 'এখনই রিফ্রেশ করুন' : 'Refresh now'}
+                    className="min-h-[34px] px-2 py-1 border-l border-slate-700/80 text-slate-300 hover:text-cyan-300 hover:bg-slate-800 disabled:opacity-50 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-400"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <RefreshCw
+                      className={`w-3 h-3 ${autoSyncing ? 'animate-spin text-cyan-300' : ''}`}
+                      aria-hidden="true"
+                    />
                   </button>
                 )}
               </div>
 
-              {headerQuickSearchOpen && headerSearchResults.query.length > 0 && (
-                <div
-                  role="listbox"
-                  aria-label="Live customer and ONU search results"
-                  className="absolute left-0 right-0 top-full mt-1.5 z-50 rounded-xl bg-[#0D1426] border border-cyan-500/45 shadow-[0_18px_42px_-12px_rgba(0,0,0,0.8)] max-h-[72vh] overflow-y-auto divide-y divide-slate-800/80"
-                >
-                  {headerSearchResults.customers.length === 0 &&
-                  headerSearchResults.onus.length === 0 ? (
-                    <div className="p-4 text-center text-xs text-slate-400">
-                      &ldquo;{headerSearchResults.query}&rdquo; এর সাথে মিলিয়ে কোনো কাস্টমার বা ONU পাওয়া যায়নি।
-                    </div>
-                  ) : (
-                    <>
-                      {headerSearchResults.customers.length > 0 && (
-                        <div className="p-2">
-                          <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
-                            <span className="inline-flex items-center gap-1.5">
-                              <User className="w-3 h-3" />
-                              Customers ({headerSearchResults.totalCustomers})
-                            </span>
-                            {canProfileAccessTab(activeProfile, 'customers') && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setHeaderQuickSearchOpen(false);
-                                  handleSelectTab('customers');
-                                }}
-                                className="text-[10px] font-medium text-sky-300 hover:text-white cursor-pointer"
-                              >
-                                Open Portal →
-                              </button>
-                            )}
-                          </div>
-                          <div className="space-y-1 mt-1">
-                            {headerSearchResults.customers.map(
-                              ({ customer, linkedOnu, matchTag }) => {
-                                const displayIp =
-                                  customer.sessionIp ||
-                                  customer.remoteRouter?.accessHost ||
-                                  linkedOnu?.ip ||
-                                  '—';
-                                const displayMac =
-                                  customer.routerMac || linkedOnu?.mac || '—';
-                                return (
-                                  <div
-                                    key={customer.id}
-                                    role="option"
-                                    aria-selected={false}
-                                    onClick={() => {
-                                      setHeaderQuickSearchOpen(false);
-                                      if (linkedOnu) {
-                                        setInspectedLineOnu(linkedOnu);
-                                      } else if (canProfileAccessTab(activeProfile, 'customers')) {
-                                        handleSelectTab('customers');
-                                      }
-                                    }}
-                                    className="flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 bg-[#080D1A]/70 hover:bg-slate-800/80 border border-slate-800/80 hover:border-cyan-500/40 cursor-pointer transition-colors"
-                                  >
-                                    <div className="min-w-0 flex-1">
-                                      <div className="flex flex-wrap items-center gap-1.5">
-                                        <span className="text-xs font-semibold text-white truncate">
-                                          {customer.fullName}
-                                        </span>
-                                        <span className="text-[10px] font-mono text-slate-400">
-                                          {customer.customerCode}
-                                        </span>
-                                        <span
-                                          className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded ${
-                                            customer.billingStatus === 'Active'
-                                              ? 'bg-emerald-500/15 text-emerald-300'
-                                              : customer.billingStatus === 'Due'
-                                              ? 'bg-amber-500/15 text-amber-300'
-                                              : 'bg-rose-500/15 text-rose-300'
-                                          }`}
-                                        >
-                                          {customer.billingStatus}
-                                        </span>
-                                        <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/25">
-                                          {matchTag}
-                                        </span>
-                                      </div>
-                                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 mt-1 text-[10.5px] font-mono text-slate-300 tabular-nums">
-                                        {customer.phone && (
-                                          <a
-                                            href={`tel:${customer.phone}`}
-                                            onClick={(e) => e.stopPropagation()}
-                                            className="inline-flex items-center gap-1 text-emerald-300 hover:underline"
-                                          >
-                                            <Phone className="w-2.5 h-2.5" />
-                                            {customer.phone}
-                                          </a>
-                                        )}
-                                        <span className="text-sky-300">IP: {displayIp}</span>
-                                        <span className="text-slate-300">MAC: {displayMac}</span>
-                                      </div>
-                                    </div>
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      {linkedOnu && (
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            setHeaderQuickSearchOpen(false);
-                                            setInspectedLineOnu(linkedOnu);
-                                          }}
-                                          className="px-2 py-1 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-semibold text-cyan-200 cursor-pointer"
-                                        >
-                                          Inspect
-                                        </button>
-                                      )}
-                                      {canProfileAccessTab(activeProfile, 'customers') && (
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            setHeaderQuickSearchOpen(false);
-                                            handleSelectTab('customers');
-                                          }}
-                                          className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200 cursor-pointer"
-                                        >
-                                          Profile
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              }
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {headerSearchResults.onus.length > 0 && (
-                        <div className="p-2">
-                          <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                            <span className="inline-flex items-center gap-1.5">
-                              <Cpu className="w-3 h-3" />
-                              ONUs ({headerSearchResults.totalOnus})
-                            </span>
-                            {canProfileAccessTab(activeProfile, 'onu') && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setHeaderQuickSearchOpen(false);
-                                  handleSelectTab('onu');
-                                }}
-                                className="text-[10px] font-medium text-sky-300 hover:text-white cursor-pointer"
-                              >
-                                Open ONUs →
-                              </button>
-                            )}
-                          </div>
-                          <div className="space-y-1 mt-1">
-                            {headerSearchResults.onus.map(({ onu, linkedCustomer, matchTag }) => (
-                              <div
-                                key={onu.id}
-                                role="option"
-                                aria-selected={false}
-                                onClick={() => {
-                                  setHeaderQuickSearchOpen(false);
-                                  setInspectedLineOnu(onu);
-                                }}
-                                className="flex items-start justify-between gap-2 rounded-lg px-2.5 py-2 bg-[#080D1A]/70 hover:bg-slate-800/80 border border-slate-800/80 hover:border-emerald-500/40 cursor-pointer transition-colors"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <span className="text-xs font-semibold text-white truncate">
-                                      {onu.name}
-                                    </span>
-                                    <span className="text-[10px] font-mono text-cyan-300">
-                                      {onu.ponPortId}
-                                    </span>
-                                    <span
-                                      className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded ${
-                                        onu.status === 'Online'
-                                          ? 'bg-emerald-500/15 text-emerald-300'
-                                          : onu.status === 'LOS'
-                                          ? 'bg-rose-500/15 text-rose-300'
-                                          : 'bg-amber-500/15 text-amber-300'
-                                      }`}
-                                    >
-                                      {onu.status}
-                                    </span>
-                                    {onu.rxPowerDbm !== null && (
-                                      <span
-                                        className={`text-[10px] font-mono tabular-nums font-semibold ${
-                                          onu.rxPowerDbm <= -23
-                                            ? 'text-amber-300'
-                                            : 'text-emerald-300'
-                                        }`}
-                                      >
-                                        {onu.rxPowerDbm.toFixed(2)} dBm
-                                      </span>
-                                    )}
-                                    <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
-                                      {matchTag}
-                                    </span>
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 mt-1 text-[10.5px] font-mono text-slate-300 tabular-nums">
-                                    <span>MAC: {onu.mac}</span>
-                                    <span className="text-sky-300">IP: {onu.ip || '—'}</span>
-                                    {linkedCustomer?.phone && (
-                                      <span className="text-emerald-300">
-                                        Tel: {linkedCustomer.phone}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setHeaderQuickSearchOpen(false);
-                                      setInspectedLineOnu(onu);
-                                    }}
-                                    className="px-2 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[10px] font-semibold text-emerald-200 cursor-pointer"
-                                  >
-                                    Inspect
-                                  </button>
-                                  {canProfileAccessTab(activeProfile, 'onu') && (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setHeaderQuickSearchOpen(false);
-                                        setPendingInspectOnuId(onu.id);
-                                        handleSelectTab('onu');
-                                      }}
-                                      className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200 cursor-pointer"
-                                    >
-                                      ONU
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0 order-2 lg:order-3">
               <button
                 type="button"
                 onClick={() => setStoreModalOpen(true)}
@@ -7827,9 +7937,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Persistent Responsive Bottom Navigation Bar (Mobile 5-Slot Dock + Desktop Back/Home Bar) */}
+      {/* Persistent Responsive Bottom Dock (Always-Visible Quick Search + Navigation Bar) */}
       <nav
-        aria-label="Mobile and Desktop Bottom Navigation"
+        aria-label="Mobile and Desktop Bottom Navigation and Quick Search"
         className={`fixed bottom-0 right-0 left-0 ${
           sidebarCollapsed ? 'lg:left-[58px]' : 'lg:left-72'
         } z-40 bg-[#080D1A]/92 backdrop-blur-xl border-t border-slate-800/80 shadow-[0_-8px_30px_rgba(2,6,23,0.55)] pb-[env(safe-area-inset-bottom)]`}
@@ -7854,151 +7964,168 @@ export default function App() {
               : 'ERP Home'
             : getErpNavLabel(activeTab, lang);
 
-          return (
-            <>
-              {/* Mobile & Tablet (< lg) 5-Slot Quick Navigation Dock */}
-              <div className="lg:hidden grid grid-cols-5 items-center h-14 px-1.5 gap-1">
+          const mobileNavDock = (
+            <div className="grid grid-cols-5 items-center h-[52px] px-1.5 gap-1">
+              <button
+                type="button"
+                onClick={handleGoBack}
+                disabled={!canGoBack}
+                aria-label={lang === 'bn' ? 'পিছনে যান' : 'Go Back'}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                  canGoBack
+                    ? 'text-slate-200 hover:bg-slate-800/80 cursor-pointer'
+                    : 'text-slate-500 opacity-45 cursor-not-allowed'
+                }`}
+              >
+                <ArrowLeft className="w-4 h-4 shrink-0" />
+                <span>{lang === 'bn' ? 'ব্যাক' : 'Back'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleGoHomeBar}
+                aria-label={lang === 'bn' ? 'হোম হাব' : 'Home Hub'}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                  showErpHub
+                    ? 'bg-sky-500/15 text-sky-300'
+                    : 'text-slate-300 hover:bg-slate-800/80'
+                }`}
+              >
+                <Home className="w-4 h-4 shrink-0" />
+                <span>{lang === 'bn' ? 'হাব' : 'Hub'}</span>
+              </button>
+
+              {canProfileAccessTab(activeProfile, 'overview') ? (
                 <button
                   type="button"
-                  onClick={handleGoBack}
-                  disabled={!canGoBack}
-                  aria-label={lang === 'bn' ? 'পিছনে যান' : 'Go Back'}
-                  className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                    canGoBack
-                      ? 'text-slate-200 hover:bg-slate-800/80 cursor-pointer'
-                      : 'text-slate-500 opacity-45 cursor-not-allowed'
+                  onClick={() => handleSelectTab('overview')}
+                  className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                    !showErpHub && activeTab === 'overview'
+                      ? 'bg-cyan-500/15 text-cyan-300'
+                      : 'text-slate-300 hover:bg-slate-800/80'
                   }`}
                 >
-                  <ArrowLeft className="w-4 h-4 shrink-0" />
-                  <span>{lang === 'bn' ? 'ব্যাক' : 'Back'}</span>
+                  <LayoutGrid className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'bn' ? 'ড্যাশবোর্ড' : 'Dashboard'}</span>
                 </button>
-
+              ) : (
                 <button
                   type="button"
-                  onClick={handleGoHomeBar}
-                  aria-label={lang === 'bn' ? 'হোম হাব' : 'Home Hub'}
+                  onClick={() => handleSelectTab('my-dashboard')}
+                  className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    !showErpHub && activeTab === 'my-dashboard'
+                      ? 'bg-cyan-500/15 text-cyan-300'
+                      : 'text-slate-300 hover:bg-slate-800/80'
+                  }`}
+                >
+                  <LayoutGrid className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'bn' ? 'আমার কাজ' : 'My Work'}</span>
+                </button>
+              )}
+
+              {canProfileAccessTab(activeProfile, 'onu') ? (
+                <button
+                  type="button"
+                  onClick={() => handleSelectTab('onu')}
                   className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                    showErpHub
+                    !showErpHub && activeTab === 'onu'
                       ? 'bg-sky-500/15 text-sky-300'
                       : 'text-slate-300 hover:bg-slate-800/80'
                   }`}
                 >
-                  <Home className="w-4 h-4 shrink-0" />
-                  <span>{lang === 'bn' ? 'হাব' : 'Hub'}</span>
+                  <Radio className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'bn' ? 'ONU' : 'ONUs'}</span>
                 </button>
-
-                {canProfileAccessTab(activeProfile, 'overview') ? (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectTab('overview')}
-                    className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                      !showErpHub && activeTab === 'overview'
-                        ? 'bg-cyan-500/15 text-cyan-300'
-                        : 'text-slate-300 hover:bg-slate-800/80'
-                    }`}
-                  >
-                    <LayoutGrid className="w-4 h-4 shrink-0" />
-                    <span>{lang === 'bn' ? 'ড্যাশবোর্ড' : 'Dashboard'}</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectTab('my-dashboard')}
-                    className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                      !showErpHub && activeTab === 'my-dashboard'
-                        ? 'bg-cyan-500/15 text-cyan-300'
-                        : 'text-slate-300 hover:bg-slate-800/80'
-                    }`}
-                  >
-                    <LayoutGrid className="w-4 h-4 shrink-0" />
-                    <span>{lang === 'bn' ? 'আমার কাজ' : 'My Work'}</span>
-                  </button>
-                )}
-
-                {canProfileAccessTab(activeProfile, 'onu') ? (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectTab('onu')}
-                    className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                      !showErpHub && activeTab === 'onu'
-                        ? 'bg-sky-500/15 text-sky-300'
-                        : 'text-slate-300 hover:bg-slate-800/80'
-                    }`}
-                  >
-                    <Radio className="w-4 h-4 shrink-0" />
-                    <span>{lang === 'bn' ? 'ONU' : 'ONUs'}</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleSelectTab('field-staff')}
-                    className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                      !showErpHub && activeTab === 'field-staff'
-                        ? 'bg-sky-500/15 text-sky-300'
-                        : 'text-slate-300 hover:bg-slate-800/80'
-                    }`}
-                  >
-                    <Radio className="w-4 h-4 shrink-0" />
-                    <span>{lang === 'bn' ? 'কাজ' : 'Tasks'}</span>
-                  </button>
-                )}
-
+              ) : (
                 <button
                   type="button"
-                  onClick={handleOpenMobileSidebar}
-                  aria-label={lang === 'bn' ? 'সব মেনু খুলুন' : 'Open all modules menu'}
-                  className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold text-slate-200 hover:bg-slate-800/80 transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-                >
-                  <Menu className="w-4 h-4 shrink-0 text-sky-400" />
-                  <span>{lang === 'bn' ? 'মেনু' : 'Menu'}</span>
-                </button>
-              </div>
-
-              {/* Desktop (>= lg) Contextual Back / Location / Home Strip */}
-              <div className="hidden lg:flex max-w-[1440px] mx-auto h-14 px-6 items-center justify-between gap-3">
-                <button
-                  type="button"
-                  onClick={handleGoBack}
-                  disabled={!canGoBack}
-                  aria-label={lang === 'bn' ? 'পিছনে যান' : 'Go Back'}
-                  className={`min-h-[40px] px-4 py-1.5 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                    canGoBack
-                      ? 'bg-[#0F172A] hover:bg-slate-800 border-slate-700/80 text-white cursor-pointer active:scale-[0.98]'
-                      : 'bg-[#0B1120] border-slate-800 text-slate-500 opacity-50 cursor-not-allowed'
+                  onClick={() => handleSelectTab('field-staff')}
+                  className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    !showErpHub && activeTab === 'field-staff'
+                      ? 'bg-sky-500/15 text-sky-300'
+                      : 'text-slate-300 hover:bg-slate-800/80'
                   }`}
                 >
-                  <ArrowLeft className="w-4 h-4 text-sky-400 shrink-0" />
-                  <span>{lang === 'bn' ? 'ব্যাক' : 'Back'}</span>
+                  <Radio className="w-4 h-4 shrink-0" />
+                  <span>{lang === 'bn' ? 'কাজ' : 'Tasks'}</span>
                 </button>
+              )}
 
-                <div className="min-w-0 text-center px-2">
-                  <span className="font-display block text-xs font-medium text-slate-400 truncate">
-                    {currentLocationLabel}
-                  </span>
-                </div>
+              <button
+                type="button"
+                onClick={handleOpenMobileSidebar}
+                aria-label={lang === 'bn' ? 'সব মেনু খুলুন' : 'Open all modules menu'}
+                className="min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-xl text-[10.5px] font-semibold text-slate-200 hover:bg-slate-800/80 transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+              >
+                <Menu className="w-4 h-4 shrink-0 text-sky-400" />
+                <span>{lang === 'bn' ? 'মেনু' : 'Menu'}</span>
+              </button>
+            </div>
+          );
 
-                <button
-                  type="button"
-                  onClick={handleGoHomeBar}
-                  aria-label={lang === 'bn' ? 'হোম স্ক্রিনে যান' : 'Go to Home'}
-                  className={`min-h-[40px] px-4 py-1.5 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-                    showErpHub
-                      ? 'bg-sky-500 hover:bg-sky-400 border-sky-400 text-slate-950 font-bold shadow-sm'
-                      : 'bg-[#0F172A] hover:bg-slate-800 border-sky-500/40 text-sky-300'
-                  }`}
-                >
-                  <Home className="w-4 h-4 shrink-0" />
-                  <span>{lang === 'bn' ? 'হোম' : 'Home'}</span>
-                </button>
-              </div>
-            </>
+          const desktopBackButton = (
+            <button
+              type="button"
+              onClick={handleGoBack}
+              disabled={!canGoBack}
+              aria-label={lang === 'bn' ? 'পিছনে যান' : 'Go Back'}
+              className={`min-h-[40px] px-4 py-1.5 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                canGoBack
+                  ? 'bg-[#0F172A] hover:bg-slate-800 border-slate-700/80 text-white cursor-pointer active:scale-[0.98]'
+                  : 'bg-[#080D1A] border-slate-800 text-slate-500 opacity-50 cursor-not-allowed'
+              }`}
+            >
+              <ArrowLeft className="w-4 h-4 text-sky-400 shrink-0" />
+              <span>{lang === 'bn' ? 'ব্যাক' : 'Back'}</span>
+            </button>
+          );
+
+          const desktopHomeButton = (
+            <button
+              type="button"
+              onClick={handleGoHomeBar}
+              aria-label={lang === 'bn' ? 'হোম স্ক্রিনে যান' : 'Go to Home'}
+              className={`min-h-[40px] px-4 py-1.5 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                showErpHub
+                  ? 'bg-sky-500 hover:bg-sky-400 border-sky-400 text-slate-950 font-bold shadow-sm'
+                  : 'bg-[#0F172A] hover:bg-slate-800 border-sky-500/40 text-sky-300'
+              }`}
+            >
+              <Home className="w-4 h-4 shrink-0" />
+              <span>{lang === 'bn' ? 'হোম' : 'Home'}</span>
+            </button>
+          );
+
+          return (
+            <BottomQuickSearchBar
+              lang={lang}
+              systemInfo={systemInfo}
+              customers={customers}
+              onus={onus}
+              lowRxThresholdDbm={ponThresholds.defaultMinRxDbm}
+              canAccessCustomers={canProfileAccessTab(activeProfile, 'customers')}
+              canAccessOnu={canProfileAccessTab(activeProfile, 'onu')}
+              canAccessFiberAudit={canProfileAccessTab(activeProfile, 'cable-auditor')}
+              onInspectLine={(onu) => setInspectedLineOnu(onu)}
+              onOpenCustomersTab={() => handleSelectTab('customers')}
+              onOpenOnuById={(onuId) => {
+                setPendingInspectOnuId(onuId);
+                handleSelectTab('onu');
+              }}
+              onOpenOnuTab={() => handleSelectTab('onu')}
+              onOpenFiberAudit={handleAuditOnu}
+              desktopLeftSlot={desktopBackButton}
+              desktopRightSlot={desktopHomeButton}
+              currentLocationLabel={currentLocationLabel}
+              mobileNavSlot={mobileNavDock}
+            />
           );
         })()}
       </nav>
 
       {/* Subtle Toast Notification */}
       {toast && (
-        <div className="fixed bottom-20 right-4 sm:right-5 z-50 flex items-center gap-2.5 rounded-xl bg-[#0D1426]/95 backdrop-blur-md border border-slate-700/80 px-4 py-2.5 shadow-2xl text-xs text-white">
+        <div className="fixed bottom-28 lg:bottom-20 right-4 sm:right-5 z-50 flex items-center gap-2.5 rounded-xl bg-[#0D1426]/95 backdrop-blur-md border border-slate-700/80 px-4 py-2.5 shadow-2xl text-xs text-white">
           <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{toast}</span>
         </div>
